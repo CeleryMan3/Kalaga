@@ -124,7 +124,7 @@ struct View {
     uint8_t gen = 0, gone = 0;
     uint32_t meta_ver = 0;
     Detail detail;
-    bool detail_used = false, detail_repeat = false, meta_repeat = false, meta_look = false;
+    bool detail_used = false, detail_repeat = false, meta_repeat = false;
     // Players: the reliable message that introduces the target to this viewer. Nothing about
     // the target is sent until the viewer has acknowledged it: a record that got there first
     // would be thrown away, and its description with it.
@@ -1223,14 +1223,13 @@ struct Server::Impl final : ScriptApi {
         // What this viewer was shown and is no more: said twice, then forgotten.
         if (!ev.empty())
             for (const Tomb& t : tombs) {
+                if (w.left() < kRecordSize || count >= 255) break; // the rest are still due next tick
                 auto it = ev.find(t.id);
-                if (it == ev.end() || it->second.gen != t.gen) continue;
-                if (it->second.valid && w.left() >= kRecordSize && count < 255) {
-                    EntityRecord e;
-                    e.id = t.id; e.gen = t.gen; e.flags = kFlagGone; e.pos = it->second.s.pos; e.heading = it->second.s.heading;
-                    encode(e, w);
-                    count++;
-                }
+                if (it == ev.end() || !it->second.valid || it->second.gen != t.gen) continue;
+                EntityRecord e;
+                e.id = t.id; e.gen = t.gen; e.flags = kFlagGone; e.pos = it->second.s.pos; e.heading = it->second.s.heading;
+                encode(e, w);
+                count++;
                 if (++it->second.gone >= 2) ev.erase(it);
             }
         for (const Cand& cand : eligible) {
@@ -1261,8 +1260,7 @@ struct Server::Impl final : ScriptApi {
                 st.s = ns;
             } else st.s.flags = ns.flags;
             if (e.has_meta) { st.meta_us = now; st.meta_ver = t.meta_ver; }
-            st.meta_repeat = new_meta && (t.meta.look.known || st.meta_look);
-            st.meta_look = t.meta.look.known != 0;
+            st.meta_repeat = new_meta; // the description has to survive one lost packet too
             st.detail = t.detail; st.detail_used = used_detail; st.detail_repeat = new_detail;
             st.gen = t.gen;
             st.valid = true;

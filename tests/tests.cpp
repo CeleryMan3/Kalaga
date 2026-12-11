@@ -368,11 +368,15 @@ struct Rig {
             c[i].core = std::make_unique<ClientCore>(cc, 500 + i, [this, i, s, a](const uint8_t* d, size_t n) { if (i == 0 && tap) tap(d, n); s->send(d, n, a); });
         }
     }
-    void io(int i) {
+    void io(int i, size_t drop_size = 0, bool* dropped = nullptr) {
         uint64_t now = now_us();
         c[i].core->update(now);
         Addr from;
-        for (int n; (n = c[i].sock.recv(buf, sizeof buf, from)) >= 0;) c[i].core->on_packet(buf, static_cast<size_t>(n), now);
+        for (int n; (n = c[i].sock.recv(buf, sizeof buf, from)) >= 0;) {
+            if (dropped && !*dropped && static_cast<size_t>(n) == drop_size &&
+                buf[3] == static_cast<uint8_t>(Msg::Snapshot)) { *dropped = true; continue; }
+            c[i].core->on_packet(buf, static_cast<size_t>(n), now);
+        }
     }
     void hold(Vec3 p0, Vec3 p1, Vec3 v0, int ms) {
         uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
@@ -428,15 +432,19 @@ static void test_missions() {
     struct Got { int k; uint8_t gen; uint16_t attacker; int amount; };
     std::vector<Got> got[2];
     for (int i = 0; i < 2; ++i) r.c[i].core->set_harm_hook([&got, i](int k, uint8_t gen, uint16_t attacker, int amount) { got[i].push_back({k, gen, attacker, amount}); });
+    uint64_t next_entities = 0;
     auto run = [&](int ms) {
         uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
         while (now_us() < until) {
+            const uint64_t now = now_us();
+            const bool share = now >= next_entities;
+            if (share) next_entities = now + 100'000;
             for (int i = 0; i < 2; ++i) {
                 r.io(i);
-                r.c[i].core->send_state(now_us(), pos[i], {}, 0, 0);
-                r.c[i].core->send_entities(now_us(), list[i], count[i]);
+                r.c[i].core->send_state(now, pos[i], {}, 0, 0);
+                if (share) r.c[i].core->send_entities(now, list[i], count[i]);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     };
     run(500);
@@ -548,6 +556,67 @@ static void test_missions() {
         CHECK(off.c[0].core->connected() && off.c[1].core->connected());
         CHECK(!off.seen(0, entity_id(off.c[1].core->id(), kMissionK0)) && !off.seen(1, entity_id(off.c[0].core->id(), kMissionK0)));
     }
+}
+
+// A full snapshot must not retire a removal that did not fit in it.
+static void test_mission_removals_under_budget() {
+    Rig r(5000, [](ServerConfig& c) { c.max_client_kbps = 64; });
+    constexpr int n = 20;
+    OwnedEntity list[n];
+    for (int i = 0; i < n; ++i) {
+        list[i].k = static_cast<uint8_t>(kMissionK0 + i);
+        list[i].kind = Kind::Ped; list[i].model = 0x6300 + i;
+        list[i].pos.x = static_cast<float>(i);
+    }
+    uint64_t next_share = 0;
+    auto run = [&](bool share, int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            for (int i = 0; i < 2; ++i) {
+                r.io(i);
+                r.c[i].core->send_state(now_us(), {static_cast<float>(i) * 10.0f, 0, 0}, {}, 0, 0);
+            }
+            const uint64_t now = now_us();
+            if (share && now >= next_share) {
+                next_share = now + 100'000;
+                r.c[0].core->send_entities(now, list, n);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    run(true, 1000);
+    const auto owner = r.c[0].core->id();
+    auto seen = [&] {
+        int count = 0;
+        for (int i = 0; i < n; ++i)
+            if (r.seen(1, entity_id(owner, kMissionK0 + i))) ++count;
+        return count;
+    };
+    CHECK(seen() == n);
+    run(false, 1750); // gone well before the client's inactivity timeout, with the owner still connected
+    CHECK(seen() == 0 && r.c[0].core->connected());
+}
+
+// Plain metadata (this player's model) gets the same loss protection as vehicle look.
+static void test_metadata_first_copy_lost() {
+    Rig r;
+    r.hold({}, {10, 0, 0}, {}, 500);
+    CHECK(r.seen0() && r.seen0()->has_meta && r.seen0()->meta.model == 0);
+    constexpr size_t with_meta = kSealOverhead + kSnapshotHeaderSize + kRecordSize + kMetaSize;
+    Meta meta;
+    meta.model = 0x8642;
+    bool dropped = false;
+    const uint64_t until = now_us() + 550'000;
+    while (now_us() < until) {
+        r.io(0);
+        r.io(1, with_meta, &dropped); // only one replica is in this viewer's snapshots
+        const uint64_t now = now_us();
+        r.c[0].core->send_state(now, {}, {}, 0, 0, meta);
+        r.c[1].core->send_state(now, {10, 0, 0}, {}, 0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(dropped);
+    CHECK(r.seen0() && r.seen0()->has_meta && r.seen0()->meta.model == meta.model);
 }
 
 static void test_sync2_wire() {
@@ -1663,6 +1732,8 @@ int main() {
     test_portmap();
     test_entities();
     test_missions();
+    test_mission_removals_under_budget();
+    test_metadata_first_copy_lost();
     test_sync2_wire();
     test_sync2();
     test_hit_before_respawn_snapshot();
