@@ -1,0 +1,477 @@
+// mp-bench: N headless clients against a real server over real UDP sockets, with
+// simulated latency, jitter and loss on every client's link, and ground truth for
+// every player (they all live in this process), so prediction error is measured,
+// not guessed.
+//
+//   mp-bench --clients 100 --scenario city|crowd --duration 60 --warmup 10
+//            --rtt-ms 20 --jitter-ms 2 --loss 0.1 --seed 42 --predict auto|accel|vel|none
+//            [--server IP:PORT]   (default: a server started inside this process)
+//            [--send-rate 60] [--tick-rate 60] [--out report.json]
+//            [--burst-ms 0]   loss comes in bursts this long on average (0: each packet on its own)
+//            [--churn 0]      this many percent of the players leave and join again every minute
+//            [--shooters 0]   this many percent of the players fire twice a second at the nearest player
+//            [--npcs 0]       every player's game shares this many street pedestrians (at most 40)
+#include "client_core.hpp"
+#include "server.hpp"
+#include "udp.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <queue>
+#include <random>
+#include <thread>
+#include <unistd.h>
+
+using namespace mp;
+
+namespace {
+
+struct Hist {
+    double bucket; // width
+    std::vector<uint64_t> counts;
+    uint64_t n = 0;
+    double max = 0;
+    Hist(double bucket_width, size_t buckets) : bucket(bucket_width), counts(buckets + 1, 0) {}
+    void add(double v) {
+        size_t i = std::min(static_cast<size_t>(v / bucket), counts.size() - 1);
+        counts[i]++; n++; max = std::max(max, v);
+    }
+    double pct(double p) const {
+        if (!n) return 0;
+        uint64_t want = static_cast<uint64_t>(p * static_cast<double>(n - 1)), seen = 0;
+        for (size_t i = 0; i < counts.size(); ++i) { seen += counts[i]; if (seen > want) return (static_cast<double>(i) + 1) * bucket; }
+        return max;
+    }
+};
+
+struct Agent {
+    Vec3 pos, wp;
+    float heading = 0, speed = 0, cruise = 0, pause = 0;
+    bool driver = false;
+    Vec3 vel() const { return {speed * std::cos(heading), speed * std::sin(heading), 0}; }
+};
+
+struct Delayed {
+    uint64_t at;
+    std::vector<uint8_t> data;
+    bool operator>(const Delayed& o) const { return at > o.at; }
+};
+using DelayQueue = std::priority_queue<Delayed, std::vector<Delayed>, std::greater<Delayed>>;
+
+// One direction of one client's connection. Loss is either independent per packet, or
+// (burst_us > 0) the line goes dead for a while: bursts start at the rate that gives the
+// same average loss.
+struct Link {
+    uint64_t bad_until = 0, last = 0;
+    template <typename Rng> bool drop(uint64_t now, double loss, double burst_us, Rng& rng) {
+        if (loss <= 0) return false;
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        if (burst_us <= 0) return u(rng) < loss;
+        if (now < bad_until) return true;
+        double dt = last ? static_cast<double>(now - last) : 0.0;
+        last = now;
+        double rate = loss / (burst_us * (1.0 - std::min(loss, 0.9))); // bursts per microsecond of good time
+        if (u(rng) < rate * dt) { bad_until = now + static_cast<uint64_t>(std::exponential_distribution<double>(1.0 / burst_us)(rng)); return true; }
+        return false;
+    }
+};
+
+struct SimClient {
+    UdpSocket sock;
+    std::unique_ptr<ClientCore> core;
+    DelayQueue out, in;
+    Link up, down;
+    bool was_connected = false, shooter = false;
+    uint64_t measure_from_us = 0; // others' pictures of this player count from here (a moment after it joined)
+    uint64_t next_fire_us = 0, next_npc_us = 0;
+    uint64_t shots = 0, hits = 0;
+    std::vector<Agent> npcs;
+    std::vector<uint8_t> npc_gen;
+    int64_t clock_skew_us = 0; // this client's own clock is off by this much
+    uint64_t next_send_us = 0;
+    uint64_t connect_at_us = 0;
+    uint64_t local(uint64_t true_now) const { return static_cast<uint64_t>(static_cast<int64_t>(true_now) + clock_skew_us); }
+};
+
+struct Args {
+    int clients = 100, duration = 60, warmup = 10, send_rate = 60, tick_rate = 60;
+    double rtt_ms = 20, jitter_ms = 2, loss_pct = 0.1;
+    uint64_t seed = 42;
+    std::string scenario = "city", predict = "auto", server, out, send = "change";
+    double burst_ms = 0, churn_pct = 0, shooters_pct = 0;
+    int npcs = 0;
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Args a;
+    for (int i = 1; i < argc; ++i) {
+        auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0 && i + 1 < argc; };
+        if (arg("--clients")) a.clients = std::atoi(argv[++i]);
+        else if (arg("--duration")) a.duration = std::atoi(argv[++i]);
+        else if (arg("--warmup")) a.warmup = std::atoi(argv[++i]);
+        else if (arg("--send-rate")) a.send_rate = std::atoi(argv[++i]);
+        else if (arg("--tick-rate")) a.tick_rate = std::atoi(argv[++i]);
+        else if (arg("--rtt-ms")) a.rtt_ms = std::atof(argv[++i]);
+        else if (arg("--jitter-ms")) a.jitter_ms = std::atof(argv[++i]);
+        else if (arg("--loss")) a.loss_pct = std::atof(argv[++i]);
+        else if (arg("--seed")) a.seed = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--scenario")) a.scenario = argv[++i];
+        else if (arg("--predict")) a.predict = argv[++i];
+        else if (arg("--server")) a.server = argv[++i];
+        else if (arg("--send")) a.send = argv[++i]; // change (default) or always
+        else if (arg("--out")) a.out = argv[++i];
+        else if (arg("--burst-ms")) a.burst_ms = std::atof(argv[++i]);
+        else if (arg("--churn")) a.churn_pct = std::atof(argv[++i]);
+        else if (arg("--shooters")) a.shooters_pct = std::atof(argv[++i]);
+        else if (arg("--npcs")) a.npcs = std::clamp(std::atoi(argv[++i]), 0, kMissionK0);
+        else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
+    }
+    Model model = a.predict == "none" ? Model::None : a.predict == "vel" ? Model::Velocity : a.predict == "accel" ? Model::Accel : Model::Auto;
+    const bool crowd = a.scenario == "crowd";
+    const float area = crowd ? 120.0f : 2000.0f; // side of the square everyone stays in
+
+    // --- server ---
+    std::unique_ptr<Server> server;
+    std::thread server_thread;
+    std::atomic<bool> stop{false};
+    Addr server_addr;
+    if (a.server.empty()) {
+        ServerConfig sc;
+        sc.bind = "127.0.0.1"; sc.port = 0; sc.tick_rate = a.tick_rate; sc.max_players = std::max(a.clients, 1);
+        sc.send_on_change = a.send != "always";
+        sc.hit_damage = 0; // shots are measured, nobody dies of them
+        server = std::make_unique<Server>(sc);
+        if (!server->start()) { std::fprintf(stderr, "cannot start the server\n"); return 1; }
+        parse_addr("127.0.0.1", server->port(), server_addr);
+        server_thread = std::thread([&] { server->run(stop); });
+    } else {
+        if (!parse_endpoint(a.server, server_addr)) { std::fprintf(stderr, "--server wants IP:PORT\n"); return 2; }
+    }
+
+    // --- clients and their ground truth ---
+    std::mt19937_64 rng(a.seed);
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+    std::normal_distribution<double> gauss(0.0, 1.0);
+    auto pick_waypoint = [&](Agent& g) {
+        float reach = g.driver ? 600.0f : 60.0f;
+        g.wp.x = std::clamp(g.pos.x + (uni(rng) * 2 - 1) * reach, 0.0f, area);
+        g.wp.y = std::clamp(g.pos.y + (uni(rng) * 2 - 1) * reach, 0.0f, area);
+        g.cruise = g.driver ? 15.0f + uni(rng) * 30.0f : 1.5f + uni(rng) * 4.5f;
+    };
+    std::vector<Agent> agents(static_cast<size_t>(a.clients));
+    std::vector<std::unique_ptr<SimClient>> clients;
+    const uint64_t start = now_us();
+    for (int i = 0; i < a.clients; ++i) {
+        Agent& g = agents[static_cast<size_t>(i)];
+        g.driver = uni(rng) < (crowd ? 0.1f : 0.3f);
+        g.pos = {uni(rng) * area, uni(rng) * area, 0};
+        g.heading = uni(rng) * 6.28f - 3.14f;
+        pick_waypoint(g);
+        auto c = std::make_unique<SimClient>();
+        if (!c->sock.open("127.0.0.1", 0)) { std::fprintf(stderr, "cannot open client socket %d\n", i); return 1; }
+        c->clock_skew_us = static_cast<int64_t>((uni(rng) - 0.5f) * 20e6f); // up to +/-10 s wrong
+        c->connect_at_us = start + static_cast<uint64_t>(i) * 5000;         // a connection storm, not all in one instant
+        c->shooter = uni(rng) * 100.0f < static_cast<float>(a.shooters_pct);
+        c->npcs.resize(static_cast<size_t>(a.npcs));
+        c->npc_gen.assign(static_cast<size_t>(a.npcs), 0);
+        for (Agent& n : c->npcs) {
+            n.pos = {g.pos.x + (uni(rng) * 2 - 1) * 40.0f, g.pos.y + (uni(rng) * 2 - 1) * 40.0f, 0};
+            n.wp = n.pos; n.cruise = 1.0f + uni(rng) * 1.5f; n.heading = uni(rng) * 6.28f - 3.14f;
+        }
+        clients.push_back(std::move(c));
+    }
+    const double half_rtt = a.rtt_ms * 500.0, jit = a.jitter_ms * 1000.0, loss = a.loss_pct / 100.0, burst_us = a.burst_ms * 1000.0;
+    // A new session for client i: at the start, and again each time it leaves and comes back.
+    auto make_core = [&](int i) {
+        SimClient* raw = clients[static_cast<size_t>(i)].get();
+        ClientConfig cc;
+        cc.name = "bot" + std::to_string(i);
+        cc.model = model;
+        raw->core = std::make_unique<ClientCore>(cc, rng(), [raw, &rng, &gauss, half_rtt, jit, loss, burst_us](const uint8_t* d, size_t n) {
+            uint64_t t = now_us();
+            if (raw->up.drop(t, loss, burst_us, rng)) return;
+            raw->out.push({t + static_cast<uint64_t>(half_rtt + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(d, d + n)});
+        });
+        raw->core->set_hit_hook([raw](uint16_t shooter, uint16_t) { if (shooter == raw->core->id()) raw->hits++; });
+        raw->was_connected = false;
+    };
+    for (int i = 0; i < a.clients; ++i) make_core(i);
+
+    // --- measurements ---
+    Hist err_walk(0.01, 5000), err_drive(0.01, 5000);   // metres, rendered position against the truth at the same instant
+    Hist age(0.0001, 5000);                             // seconds: sample to arrival at the remote client
+    Hist near_gap(0.001, 2000);                         // seconds between updates of a player closer than 60 m
+    Hist err_npc(0.01, 5000);                           // metres, shared street pedestrians
+    Hist rejoin(0.001, 10000);                          // seconds from asking to join again to being in
+    uint64_t churns = 0, rejoin_failed = 0, shots_sent = 0, shot_hits = 0;
+    auto rss_mb = [] {
+        long pages = 0, res = 0;
+        if (FILE* f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld", &pages, &res) != 2) res = 0; std::fclose(f); }
+        return static_cast<double>(res) * static_cast<double>(sysconf(_SC_PAGESIZE)) / 1048576.0;
+    };
+    double rss_start = 0;
+    std::vector<int> index_of_id(65536, -1);
+    uint64_t measuring_from = start + static_cast<uint64_t>(a.warmup) * 1'000'000;
+    bool measuring = false;
+    auto hook_records = [&](int i) {
+        SimClient* c = clients[static_cast<size_t>(i)].get();
+        c->core->set_record_hook([&, c, i](uint16_t id, const Replica& rep, uint64_t prev_local) {
+            if (!measuring || !c->core->clock_ready() || is_entity(id)) return;
+            uint64_t t = now_us(); // the server shares this machine's monotonic clock, so sample times are comparable
+            if (t > rep.sample.t_us) age.add(static_cast<double>(t - rep.sample.t_us) * 1e-6);
+            int ti = index_of_id[id];
+            if (ti >= 0 && prev_local && (agents[static_cast<size_t>(ti)].pos - agents[static_cast<size_t>(i)].pos).length() < 60.0f)
+                near_gap.add(static_cast<double>(c->local(t) - prev_local) * 1e-6);
+        });
+    };
+    for (int i = 0; i < a.clients; ++i) hook_records(i);
+
+    // --- main loop: 1000 steps a second (truth and network), clients send at --send-rate ---
+    const uint64_t step_us = 1000;
+    const float dt = static_cast<float>(step_us) * 1e-6f;
+    const uint64_t end = measuring_from + static_cast<uint64_t>(a.duration) * 1'000'000;
+    const uint64_t send_period = 1'000'000u / static_cast<uint64_t>(std::max(a.send_rate, 1));
+    const double churn_per_step = a.churn_pct / 100.0 / 60.0 / 1000.0;
+    uint64_t next_step = start, steps = 0, late_steps = 0;
+    uint64_t next_rss_us = measuring_from + 60'000'000;
+    uint8_t buf[2048];
+    while (true) {
+        uint64_t now = now_us();
+        if (now >= end) break;
+        if (now < next_step) { std::this_thread::sleep_for(std::chrono::microseconds(next_step - now)); now = now_us(); }
+        if (now - next_step > 1000) late_steps++;
+        steps++;
+        next_step += step_us;
+        if (now > next_step + 20 * step_us) next_step = now;
+        if (!measuring && now >= measuring_from) rss_start = rss_mb();
+        if (now >= next_rss_us) { // a long run shows its memory once a minute: a leak is a line that keeps climbing
+            if (now > measuring_from) { std::printf("memory after %llu min: %.1f MB\n", static_cast<unsigned long long>((now - measuring_from) / 60'000'000), rss_mb()); std::fflush(stdout); }
+            next_rss_us += 60'000'000;
+        }
+        measuring = now >= measuring_from;
+
+        for (Agent& g : agents) { // ground truth
+            Vec3 to = g.wp - g.pos;
+            float dist = std::sqrt(to.x * to.x + to.y * to.y);
+            if (dist < (g.driver ? 15.0f : 2.0f)) {
+                pick_waypoint(g);
+                if (!g.driver && uni(rng) < 0.2f) g.pause = 1.0f + uni(rng) * 3.0f;
+            }
+            float want = wrap_angle(std::atan2(to.y, to.x) - g.heading);
+            float max_turn = g.driver ? std::min(1.2f, 8.0f / std::max(g.speed, 1.0f)) : 3.0f;
+            g.heading = wrap_angle(g.heading + std::clamp(want, -max_turn * dt, max_turn * dt));
+            float target = g.cruise;
+            if (g.pause > 0) { g.pause -= dt; target = 0; }
+            else if (g.driver && std::fabs(want) > 0.5f) target = 8.0f;
+            float up = g.driver ? 4.0f : 8.0f, down = g.driver ? 9.0f : 8.0f;
+            g.speed += std::clamp(target - g.speed, -down * dt, up * dt);
+            g.pos = g.pos + g.vel() * dt;
+        }
+
+        for (int i = 0; i < a.clients; ++i) {
+            SimClient& c = *clients[static_cast<size_t>(i)];
+            Agent& me = agents[static_cast<size_t>(i)];
+            if ((steps + static_cast<uint64_t>(i)) % 10 == 0) // this game's street: slow walkers around their player, moved 100 times a second
+                for (Agent& n : c.npcs) {
+                    const float ndt = dt * 10.0f;
+                    Vec3 to = n.wp - n.pos;
+                    if (to.x * to.x + to.y * to.y < 1.0f) n.wp = {me.pos.x + (uni(rng) * 2 - 1) * 50.0f, me.pos.y + (uni(rng) * 2 - 1) * 50.0f, 0};
+                    float want = wrap_angle(std::atan2(to.y, to.x) - n.heading);
+                    n.heading = wrap_angle(n.heading + std::clamp(want, -3.0f * ndt, 3.0f * ndt));
+                    n.speed += std::clamp(n.cruise - n.speed, -8.0f * ndt, 8.0f * ndt);
+                    n.pos = n.pos + n.vel() * ndt;
+                }
+            if (now < c.connect_at_us) continue;
+            uint64_t local = c.local(now);
+            c.core->update(local);
+            Addr from;
+            for (int n; (n = c.sock.recv(buf, sizeof buf, from)) >= 0;) {
+                if (c.down.drop(now, loss, burst_us, rng)) continue;
+                c.in.push({now + static_cast<uint64_t>(half_rtt + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(buf, buf + n)});
+            }
+            while (!c.in.empty() && c.in.top().at <= now) {
+                c.core->on_packet(c.in.top().data.data(), c.in.top().data.size(), local);
+                c.in.pop();
+            }
+            if (c.core->connected()) {
+                if (!c.was_connected) {
+                    c.was_connected = true;
+                    index_of_id[c.core->id()] = i;
+                    c.measure_from_us = now + 1'500'000;
+                    if (c.connect_at_us > start + static_cast<uint64_t>(a.clients) * 5000) rejoin.add(static_cast<double>(now - c.connect_at_us) * 1e-6);
+                }
+                const Agent& g = me;
+                if (now >= c.next_send_us) {
+                    c.next_send_us = std::max(c.next_send_us + send_period, now - send_period);
+                    c.core->send_state(local, g.pos, g.vel(), g.heading, g.driver ? kFlagVehicle : 0);
+                }
+                if (!c.npcs.empty() && now >= c.next_npc_us && c.core->authority()) { // ten lists a second, as the game plugin sends them
+                    c.next_npc_us = now + 100'000;
+                    OwnedEntity list[kMaxOwned];
+                    for (size_t k = 0; k < c.npcs.size(); ++k) {
+                        Agent& n = c.npcs[k];
+                        if ((n.pos - g.pos).length() > 150.0f) { // left behind: the game removes it and makes another near the player
+                            n.pos = {g.pos.x + (uni(rng) * 2 - 1) * 40.0f, g.pos.y + (uni(rng) * 2 - 1) * 40.0f, 0};
+                            n.wp = n.pos; n.speed = 0;
+                            c.npc_gen[k] = static_cast<uint8_t>((c.npc_gen[k] + 1) & 15);
+                        }
+                        OwnedEntity& e = list[k];
+                        e.k = static_cast<uint8_t>(k); e.gen = c.npc_gen[k]; e.kind = Kind::Ped; e.model = 0x5000 + k;
+                        e.pos = n.pos; e.vel = n.vel(); e.heading = n.heading;
+                    }
+                    c.core->send_entities(local, list, static_cast<int>(c.npcs.size()));
+                }
+                if (c.shooter && measuring && now >= c.next_fire_us && c.core->clock_ready()) { // at the nearest player, where this client draws it
+                    c.next_fire_us = now + 500'000;
+                    const auto& reps = c.core->replicas();
+                    float best = 80.0f * 80.0f;
+                    Vec3 aim;
+                    bool found = false;
+                    for (uint16_t id : c.core->live()) {
+                        if (is_entity(id) || local - reps[id].updated_local_us > 1'000'000) continue;
+                        Vec3 p = c.core->render_pos(reps[id], local);
+                        float d2 = (p - g.pos).length2();
+                        if (d2 < best && d2 > 1.0f) { best = d2; aim = p; found = true; }
+                    }
+                    if (found) { c.core->send_fire(local, g.pos, aim - g.pos); c.shots++; }
+                }
+                // Leaving and joining again: the session ends, and a second later a new one starts from the same address.
+                if (churn_per_step > 0 && measuring && now + 8'000'000 < end && uni(rng) < churn_per_step) {
+                    index_of_id[c.core->id()] = -1;
+                    c.core->disconnect();
+                    make_core(i);
+                    hook_records(i);
+                    c.connect_at_us = now + 1'000'000;
+                    churns++;
+                }
+            } else if (c.connect_at_us > start + static_cast<uint64_t>(a.clients) * 5000 && now > c.connect_at_us + 5'000'000 && !c.was_connected) {
+                c.was_connected = true; // counted once
+                rejoin_failed++;
+            }
+            while (!c.out.empty() && c.out.top().at <= now) {
+                c.sock.send(c.out.top().data.data(), c.out.top().data.size(), server_addr);
+                c.out.pop();
+            }
+        }
+
+        if (measuring && steps % 16 == 0) { // about 60 times a second: what every client draws against the truth right now
+            for (int i = 0; i < a.clients; ++i) {
+                SimClient& c = *clients[static_cast<size_t>(i)];
+                if (!c.core->connected() || !c.core->clock_ready()) continue;
+                uint64_t local = c.local(now);
+                const auto& reps = c.core->replicas();
+                for (uint16_t id : c.core->live()) {
+                    const Replica& r = reps[id];
+                    if (local - r.updated_local_us > 1'000'000) continue;
+                    if (is_entity(id)) { // someone's street pedestrian
+                        int oi = index_of_id[owner_of(id)];
+                        size_t k = (id - kEntityBase) % kMaxOwned;
+                        if (oi < 0 || now < clients[static_cast<size_t>(oi)]->measure_from_us || k >= clients[static_cast<size_t>(oi)]->npcs.size()) continue;
+                        const Agent& n = clients[static_cast<size_t>(oi)]->npcs[k];
+                        if (r.sample.pos.x == 0 && r.sample.pos.y == 0) continue;
+                        float e = (c.core->render_pos(r, local) - n.pos).length();
+                        if (e < 30.0f) err_npc.add(e); // further off is one just removed and made again elsewhere
+                        continue;
+                    }
+                    int ti = index_of_id[id];
+                    if (ti < 0 || now < clients[static_cast<size_t>(ti)]->measure_from_us) continue;
+                    const Agent& g = agents[static_cast<size_t>(ti)];
+                    // Only players the server still replicates to this client (interest radius 400 m, with a margin).
+                    if ((g.pos - agents[static_cast<size_t>(i)].pos).length() > 380.0f) continue;
+                    double e = (c.core->render_pos(r, local) - g.pos).length();
+                    (g.driver ? err_drive : err_walk).add(e);
+                }
+            }
+        }
+    }
+
+    int connected = 0, rejoining = 0;
+    double rtt_sum = 0;
+    const double rss_end = rss_mb();
+    const uint64_t at_end = now_us();
+    for (auto& c : clients) {
+        shots_sent += c->shots; shot_hits += c->hits;
+        if (!c->core->connected() && at_end < c->connect_at_us + 5'000'000) rejoining++; // left a moment ago: not a failure
+        if (c->core->connected()) { connected++; rtt_sum += c->core->rtt_ms(); }
+        c->core->disconnect();
+        while (!c->out.empty()) { c->sock.send(c->out.top().data.data(), c->out.top().data.size(), server_addr); c->out.pop(); }
+    }
+    ServerStats ss;
+    if (server) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stop = true;
+        server_thread.join();
+        ss = server->stats();
+    }
+    // Only the measured part of the run counts for tick times.
+    std::vector<uint32_t> ticks;
+    size_t skip = std::min(ss.tick_us.size(), static_cast<size_t>(a.warmup) * static_cast<size_t>(a.tick_rate));
+    ticks.assign(ss.tick_us.begin() + static_cast<long>(skip), ss.tick_us.end());
+    std::sort(ticks.begin(), ticks.end());
+    auto tp = [&](double p) { return ticks.empty() ? 0.0 : ticks[static_cast<size_t>(p * static_cast<double>(ticks.size() - 1))] / 1000.0; };
+    double secs = static_cast<double>(a.warmup + a.duration);
+    double kbps = ss.pkts_out ? (static_cast<double>(ss.bytes_out + ss.pkts_out * 28) * 8 / 1000.0) / secs / std::max(connected, 1) : 0; // +28: UDP/IPv4 headers
+    double late_pct = steps ? 100.0 * static_cast<double>(late_steps) / static_cast<double>(steps) : 0;
+
+    std::printf("scenario %s, %d clients (%d connected), rtt %.0f ms, jitter %.1f ms, loss %.2f%%%s, predict %s, %d s after %d s warm-up\n",
+                a.scenario.c_str(), a.clients, connected, a.rtt_ms, a.jitter_ms, a.loss_pct,
+                a.burst_ms > 0 ? (" in bursts of " + std::to_string(static_cast<int>(a.burst_ms)) + " ms").c_str() : "", a.predict.c_str(), a.duration, a.warmup);
+    if (server) {
+        std::printf("server tick ms      p50 %.3f  p99 %.3f  p99.9 %.3f  max %.3f   late ticks %llu of %llu\n", tp(0.5), tp(0.99), tp(0.999), tp(1.0),
+                    static_cast<unsigned long long>(ss.late_ticks), static_cast<unsigned long long>(ss.ticks));
+        std::printf("server upload       %.1f kbit/s per client, %.2f Mbit/s in total; refused moves %llu, bad packets %llu\n", kbps, kbps * connected / 1000.0,
+                    static_cast<unsigned long long>(ss.violations), static_cast<unsigned long long>(ss.bad_packets));
+        std::printf("entity updates      %llu sent, %llu skipped as predictable (%.0f%%)\n", static_cast<unsigned long long>(ss.records),
+                    static_cast<unsigned long long>(ss.suppressed),
+                    ss.records + ss.suppressed ? 100.0 * static_cast<double>(ss.suppressed) / static_cast<double>(ss.records + ss.suppressed) : 0.0);
+    }
+    std::printf("measured rtt        %.1f ms mean over clients\n", connected ? rtt_sum / connected : 0.0);
+    std::printf("state age at arrival ms  p50 %.1f  p95 %.1f  p99 %.1f\n", age.pct(0.5) * 1e3, age.pct(0.95) * 1e3, age.pct(0.99) * 1e3);
+    std::printf("near-player update gap ms  p50 %.1f  p95 %.1f  p99 %.1f\n", near_gap.pct(0.5) * 1e3, near_gap.pct(0.95) * 1e3, near_gap.pct(0.99) * 1e3);
+    std::printf("position error, on foot  cm  p50 %.1f  p95 %.1f  p99 %.1f  p99.9 %.1f  (%llu samples)\n", err_walk.pct(0.5) * 100, err_walk.pct(0.95) * 100,
+                err_walk.pct(0.99) * 100, err_walk.pct(0.999) * 100, static_cast<unsigned long long>(err_walk.n));
+    std::printf("position error, driving  cm  p50 %.1f  p95 %.1f  p99 %.1f  p99.9 %.1f  (%llu samples)\n", err_drive.pct(0.5) * 100, err_drive.pct(0.95) * 100,
+                err_drive.pct(0.99) * 100, err_drive.pct(0.999) * 100, static_cast<unsigned long long>(err_drive.n));
+    if (a.npcs > 0)
+        std::printf("position error, street   cm  p50 %.1f  p95 %.1f  p99 %.1f  (%llu samples; %d shared at the peak, %llu updates sent)\n", err_npc.pct(0.5) * 100,
+                    err_npc.pct(0.95) * 100, err_npc.pct(0.99) * 100, static_cast<unsigned long long>(err_npc.n), ss.peak_entities,
+                    static_cast<unsigned long long>(ss.entity_records));
+    if (a.shooters_pct > 0)
+        std::printf("shots               %llu fired at where the target was drawn, %llu hit (%.1f%%); the server judged %llu\n", static_cast<unsigned long long>(shots_sent),
+                    static_cast<unsigned long long>(shot_hits), shots_sent ? 100.0 * static_cast<double>(shot_hits) / static_cast<double>(shots_sent) : 0.0,
+                    static_cast<unsigned long long>(ss.shots));
+    if (a.churn_pct > 0)
+        std::printf("leave and rejoin    %llu times, back in after ms p50 %.0f  p99 %.0f, %llu not back within 5 s\n", static_cast<unsigned long long>(churns),
+                    rejoin.pct(0.5) * 1e3, rejoin.pct(0.99) * 1e3, static_cast<unsigned long long>(rejoin_failed));
+    std::printf("memory              %.1f MB at the start of the measurement, %.1f MB at the end (%+.1f MB), server and all clients\n", rss_start, rss_end, rss_end - rss_start);
+    std::printf("load generator      %.2f%% of steps late\n", late_pct);
+
+    bool gen_ok = late_pct < 1.0 && connected + rejoining == a.clients && rejoin_failed == 0;
+    bool tick_ok = !server || tp(0.99) <= 8.0;
+    bool walk_ok = err_walk.pct(0.95) <= 0.15, drive_ok = err_drive.pct(0.95) <= 0.50;
+    std::printf("targets: generator %s, tick p99<=8ms %s, on-foot p95<=15cm %s, driving p95<=50cm %s\n", gen_ok ? "ok" : "INVALID RUN", tick_ok ? "pass" : "FAIL",
+                walk_ok ? "pass" : "FAIL", drive_ok ? "pass" : "FAIL");
+
+    if (!a.out.empty()) {
+        if (FILE* f = std::fopen(a.out.c_str(), "w")) {
+            std::fprintf(f,
+                         "{\"scenario\":\"%s\",\"clients\":%d,\"connected\":%d,\"rtt_ms\":%.1f,\"jitter_ms\":%.1f,\"loss_pct\":%.2f,\"predict\":\"%s\",\"seed\":%llu,"
+                         "\"duration_s\":%d,\"tick_ms\":{\"p50\":%.3f,\"p99\":%.3f,\"max\":%.3f},\"late_ticks\":%llu,\"kbps_per_client\":%.1f,"
+                         "\"state_age_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"near_gap_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
+                         "\"err_walk_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"err_drive_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
+                         "\"late_steps_pct\":%.2f,\"valid\":%s}\n",
+                         a.scenario.c_str(), a.clients, connected, a.rtt_ms, a.jitter_ms, a.loss_pct, a.predict.c_str(), static_cast<unsigned long long>(a.seed),
+                         a.duration, tp(0.5), tp(0.99), tp(1.0), static_cast<unsigned long long>(ss.late_ticks), kbps, age.pct(0.5) * 1e3, age.pct(0.95) * 1e3,
+                         age.pct(0.99) * 1e3, near_gap.pct(0.5) * 1e3, near_gap.pct(0.95) * 1e3, near_gap.pct(0.99) * 1e3, err_walk.pct(0.5) * 100,
+                         err_walk.pct(0.95) * 100, err_walk.pct(0.99) * 100, err_drive.pct(0.5) * 100, err_drive.pct(0.95) * 100, err_drive.pct(0.99) * 100,
+                         late_pct, gen_ok ? "true" : "false");
+            std::fclose(f);
+        }
+    }
+    return gen_ok ? 0 : 3;
+}

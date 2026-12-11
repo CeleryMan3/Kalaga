@@ -1,0 +1,8 @@
+build/
+build-asan/
+native/out/
+build*/
+native/out/
+*.key
+*.log
+*.orig

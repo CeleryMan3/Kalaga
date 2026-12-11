@@ -1,0 +1,19 @@
+memory after 1 min: 10.7 MB
+memory after 2 min: 11.0 MB
+memory after 3 min: 11.1 MB
+memory after 4 min: 11.1 MB
+scenario crowd, 100 clients (100 connected), rtt 20 ms, jitter 2.0 ms, loss 0.50% in bursts of 100 ms, predict auto, 240 s after 10 s warm-up
+server tick ms      p50 3.050  p99 5.933  p99.9 7.666  max 9.929   late ticks 24 of 15003
+server upload       229.8 kbit/s per client, 22.98 Mbit/s in total; refused moves 0, bad packets 0
+entity updates      26467924 sent, 135273433 skipped as predictable (84%)
+measured rtt        27.0 ms mean over clients
+state age at arrival ms  p50 37.3  p95 43.8  p99 47.1
+near-player update gap ms  p50 164.0  p95 170.0  p99 252.0
+position error, on foot  cm  p50 1.0  p95 2.0  p99 9.0  p99.9 62.0  (126516781 samples)
+position error, driving  cm  p50 2.0  p95 6.0  p99 8.0  p99.9 184.0  (12517483 samples)
+position error, street   cm  p50 1.0  p95 6.0  p99 12.0  (52296997 samples; 60 shared at the peak, 5638964 updates sent)
+shots               8554 fired at where the target was drawn, 8472 hit (99.0%); the server judged 8504
+leave and rejoin    240 times, back in after ms p50 53  p99 307, 0 not back within 5 s
+memory              10.0 MB at the start of the measurement, 11.1 MB at the end (+1.1 MB), server and all clients
+load generator      0.96% of steps late
+targets: generator ok, tick p99<=8ms pass, on-foot p95<=15cm pass, driving p95<=50cm pass

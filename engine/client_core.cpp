@@ -1,0 +1,433 @@
+#include "client_core.hpp"
+
+#include <cstring>
+
+namespace mp {
+
+ClientCore::ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send) : cfg_(std::move(cfg)), nonce_(nonce), send_(std::move(send)) {
+    random_bytes(secret_, sizeof secret_); // a new key pair for every connection
+    x25519_public(pub_, secret_);
+}
+
+void ClientCore::send_sealed(const uint8_t* plain, size_t n, size_t prefix) {
+    uint8_t out[kMaxDatagram + 64];
+    size_t k = seal(sess_, false, plain, n, prefix, out, sizeof out);
+    if (k) send_(out, k);
+}
+
+bool ClientCore::send_chat(const std::string& text) {
+    if (!connected() || chat_tries_ != 0 || !valid_chat(text)) return false;
+    if (++chat_seq_ == 0) ++chat_seq_;
+    chat_text_ = text;
+    chat_tries_ = 3;
+    chat_sent_us_ = 0;
+    return true;
+}
+
+bool ClientCore::DetailOut::due(uint64_t now, uint64_t body, uint64_t vehicle, uint8_t generation, const Detail& d, const VehicleLook& l) {
+    if (detail != d || look != l || ((used || d != Detail{} || l.known) && (model != body || car != vehicle || gen != generation))) {
+        detail = d; look = l; model = body; car = vehicle; gen = generation;
+        used = true; tries = 3; sent_us = 0;
+    }
+    if (!used || (sent_us && now - sent_us < (tries ? 100'000 : 2'000'000))) return false;
+    if (tries) --tries;
+    sent_us = now;
+    return true;
+}
+
+void ClientCore::set_var(const std::string& key, const std::string& value) {
+    if (state_ != St::Active || !valid_name(key) || !valid_value(value)) return;
+    auto have = vars_.find(key);
+    if (have != vars_.end() && have->second == value) { asks_.erase(key); return; }
+    Ask& a = asks_[key];
+    if (a.value != value) a = Ask{value, 0, 0};
+}
+
+void ClientCore::harm(uint16_t id, int amount, bool killed) {
+    if (state_ != St::Active || !is_entity(id) || (amount <= 0 && !killed)) return;
+    const Replica& r = replicas_[id];
+    if (!r.valid) return;
+    if (harmed_.size() >= 512 && !harmed_.count(id)) {
+        for (auto it = harmed_.begin(); it != harmed_.end();) {
+            const Replica& old = replicas_[it->first];
+            it = !old.valid && old.gen != it->second.gen ? harmed_.erase(it) : std::next(it);
+        }
+        if (harmed_.size() >= 512) return;
+    }
+    Harmed& h = harmed_[id];
+    if (h.gen != r.gen) h = Harmed{r.gen, 0, 0, 0};
+    if (h.total == kHarmKilled) return;
+    h.total = killed ? kHarmKilled : static_cast<uint16_t>(h.total + std::min(amount, kHarmKilled - 1 - h.total));
+    h.tries = 0; h.sent_us = 0;
+}
+
+void ClientCore::update(uint64_t now) {
+    if (state_ == St::Active) {
+        if (chat_tries_ && (!chat_sent_us_ || now - chat_sent_us_ >= 100'000)) {
+            uint8_t b[128];
+            send_sealed(b, encode(ChatMsg{token_, chat_seq_, chat_text_}, id_, b, sizeof b), kClientPrefix);
+            chat_sent_us_ = now;
+            --chat_tries_;
+        }
+        for (auto& [id, h] : harmed_) {
+            if (h.tries >= 5 || (h.sent_us && now - h.sent_us < 100'000)) continue;
+            h.tries++; h.sent_us = now;
+            HarmMsg m{token_, id, h.gen, h.total};
+            uint8_t b[64];
+            send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+        }
+        for (auto it = asks_.begin(); it != asks_.end();) {
+            Ask& a = it->second;
+            if (now - a.sent_us < 250'000 && a.sent_us) { ++it; continue; }
+            if (a.tries >= 8) { it = asks_.erase(it); continue; } // refused, or lost eight times over
+            a.tries++; a.sent_us = now;
+            SetVarMsg m{token_, it->first, a.value};
+            uint8_t b[256];
+            send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+            ++it;
+        }
+    }
+    if (state_ != St::Hello && state_ != St::Connect) return;
+    if (last_handshake_us_ && now - last_handshake_us_ < 250'000) return;
+    last_handshake_us_ = now;
+    // No Welcome for 3 s: the cookie is stale (the server restarted mid-handshake). Start over.
+    // A new key pair with it: a session key is never used for two handshakes.
+    if (state_ == St::Connect && now - connect_since_us_ > 3'000'000) {
+        state_ = St::Hello; have_key_ = false;
+        random_bytes(secret_, sizeof secret_);
+        x25519_public(pub_, secret_);
+    }
+    uint8_t b[128];
+    if (state_ == St::Hello) {
+        send_(b, encode_hello(nonce_, b, sizeof b));
+    } else {
+        ConnectMsg m;
+        m.nonce = nonce_; m.cookie = cookie_; m.name = cfg_.name;
+        std::memcpy(m.client_pub, pub_, 32);
+        send_sealed(b, encode(m, b, sizeof b), kConnectPrefix);
+    }
+}
+
+void ClientCore::disconnect() {
+    if (state_ == St::Active) {
+        uint8_t b[16];
+        send_sealed(b, encode_client_token(Msg::Disconnect, id_, token_, b, sizeof b), kClientPrefix);
+    }
+    state_ = St::Closed;
+}
+
+void ClientCore::send_state(uint64_t now, Vec3 pos, Vec3 vel, float heading, uint8_t flags, const Meta& meta, const Detail& detail) {
+    if (state_ != St::Active) return;
+    StateMsg m;
+    m.token = token_; m.seq = ++seq_; m.client_time = now; m.sample_time = server_time(now); m.rel_ack = rel_ack_;
+    m.pos = pos; m.vel = vel; m.heading = heading; m.flags = flags; m.meta = meta; m.detail = detail;
+    m.has_detail = player_detail_.due(now, meta.model, meta.model2, static_cast<uint8_t>(flags & (kFlagDead | kFlagVehicle)), detail, meta.look);
+    uint8_t b[128];
+    send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+}
+
+void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count) {
+    if (state_ != St::Active) return;
+    count = std::clamp(count, 0, kMaxOwned);
+    int at = 0;
+    OwnedEntity entry;
+    bool pending = false;
+    do { // an empty list is still said once
+        EntitiesMsg m;
+        m.token = token_; m.sample_time = server_time(now);
+        size_t used = kClientPrefix + 13 + kSealOverhead;
+        while (at < count && m.count < kMaxEntitiesPerMsg) {
+            if (!pending) {
+                entry = list[at];
+                if (entry.k >= kMaxOwned) { ++at; continue; }
+                entry.has_detail = owned_detail_[entry.k].due(now, entry.model, entry.model2, entry.gen, entry.detail, entry.look);
+                pending = true;
+            }
+            size_t bytes = kOwnedSize + (entry.has_detail ? detail_size(entry.detail) + look_size(entry.look) : 0);
+            if (used + bytes > kMaxDatagram) break;
+            m.e[m.count++] = entry;
+            used += bytes;
+            pending = false;
+            ++at;
+        }
+        uint8_t b[kMaxDatagram];
+        send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+    } while (at < count);
+}
+
+void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir) {
+    if (state_ != St::Active) return;
+    FireMsg m;
+    m.token = token_; m.view_time = server_time(now); m.origin = origin; m.dir = dir;
+    uint8_t b[64];
+    send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+}
+
+void ClientCore::send_projectile(Vec3 pos) {
+    if (!connected() || !world_pos(pos)) return;
+    if (++projectile_seq_ == 0) ++projectile_seq_;
+    uint8_t b[32];
+    send_sealed(b, encode(ProjectileMsg{token_, projectile_seq_, pos}, id_, b, sizeof b), kClientPrefix);
+}
+
+Vec3 ClientCore::render_pos(const Replica& r, uint64_t now) const {
+    Vec3 p = predict(r.sample, server_time(now), cfg_.model, horizon());
+    float age = static_cast<float>(now - r.offset_local_us) * 1e-6f;
+    return p + r.offset * std::exp(-cfg_.smoothing_rate * age);
+}
+
+float ClientCore::render_heading(const Replica& r, uint64_t now) const {
+    float h = predict_heading(r.sample, server_time(now), cfg_.model, horizon());
+    float age = static_cast<float>(now - r.offset_local_us) * 1e-6f;
+    return wrap_angle(h + r.heading_offset * std::exp(-cfg_.smoothing_rate * age));
+}
+
+void ClientCore::on_packet(const uint8_t* data, size_t len, uint64_t now) {
+    if (len > kMaxDatagram) return;
+    // The server speaks another version of the protocol and says so. Nothing proves who
+    // sent this, so it only ever becomes a line in a log: the client keeps trying.
+    if (uint8_t v = other_version(data, len)) {
+        if (len == 4 && data[3] == kVersionReply && state_ != St::Active) server_protocol_ = v;
+        return;
+    }
+    Reader clear(data, len);
+    Msg type;
+    if (!parse_header(clear, type)) return;
+    if (type == Msg::Challenge) {
+        ChallengeMsg m;
+        if (state_ != St::Hello || !decode(m, clear) || m.nonce != nonce_) return;
+        if (!cfg_.server_key.empty()) {
+            uint8_t want[32];
+            Session a, b;
+            if (!from_hex(cfg_.server_key, want, 32)) { pin_failed_ = true; return; }
+            std::memcpy(a.key, want, 32); std::memcpy(b.key, m.server_pub, 32);
+            if (!same_key(a, b)) { pin_failed_ = true; return; } // not the server we were told to trust
+        }
+        std::memcpy(server_pub_, m.server_pub, 32);
+        sess_ = Session{};
+        if (!derive_key(sess_.key, secret_, server_pub_, pub_, server_pub_, cfg_.password)) return;
+        have_key_ = true;
+        cookie_ = m.cookie;
+        state_ = St::Connect;
+        connect_since_us_ = now;
+        last_handshake_us_ = 0;
+        update(now);
+        return;
+    }
+    if (!have_key_) return;
+    uint8_t plain[kMaxDatagram + 64];
+    size_t n = open(sess_, true, data, len, kPrefix, plain, sizeof plain);
+    if (!n) return; // not from our server, damaged, or a replay
+    last_recv_us_ = now;
+    Reader r(plain, n);
+    if (!parse_header(r, type)) return;
+    Reader sealed(data + kPrefix, len - kPrefix);
+    const uint64_t ctr = sealed.u64(); // authenticated by open above
+    switch (type) {
+    case Msg::Welcome: {
+        WelcomeMsg m;
+        if (state_ != St::Connect || !decode(m, r)) return;
+        id_ = m.id; token_ = m.token;
+        offset_us_ = static_cast<int64_t>(m.server_time) - static_cast<int64_t>(now); // rough until the first echo
+        has_spawn_ = m.has_spawn; spawn_ = m.spawn; spawn_heading_ = m.spawn_heading;
+        max_street_ = std::min<int>(m.max_street, kMissionK0);
+        state_ = St::Active;
+        break;
+    }
+    case Msg::Reject: if (state_ == St::Connect) state_ = St::Rejected; break;
+    case Msg::Snapshot: if (state_ == St::Active) on_snapshot(r, now, ctr); break;
+    case Msg::Shots: {
+        ShotsMsg m;
+        if (state_ != St::Active || !on_shot_ || !decode(m, r)) break;
+        for (int i = 0; i < m.count; ++i) {
+            const Shot& s = m.shots[i];
+            const Replica& who = replicas_[s.shooter];
+            if (s.shooter == id_ || !who.joined || who.intro_ctr >= ctr || who.gen != s.gen) continue;
+            if (!s.reach_dm) {
+                if (who.projectile_ctr >= ctr) continue;
+                replicas_.make(s.shooter).projectile_ctr = ctr;
+            }
+            on_shot_(s, now);
+        }
+        break;
+    }
+    case Msg::Reliable: if (state_ == St::Active) on_reliable(r, ctr); break;
+    case Msg::Disconnect: {
+        uint32_t token = r.u32(); uint8_t why = r.u8();
+        if (state_ != St::Active || token != token_ || !r.ok()) break;
+        bye_ = why <= static_cast<uint8_t>(Bye::Closing) ? static_cast<Bye>(why) : Bye::Gone;
+        state_ = St::Closed;
+        break;
+    }
+    case Msg::PathCheck: { // the server saw us at a new address: the answer, from here, proves it is ours
+        uint32_t token = r.u32(); uint64_t check = r.u64();
+        if (state_ != St::Active || token != token_ || !r.ok()) break;
+        uint8_t b[32];
+        send_sealed(b, encode_path_reply(id_, token_, check, b, sizeof b), kClientPrefix);
+        break;
+    }
+    default: break;
+    }
+}
+
+// Empties a replica. `forget` also frees an owned entity's entry: only where the caller
+// holds no reference to it any more.
+void ClientCore::clear_replica(uint16_t id, bool forget) {
+    if (replicas_[id].valid) {
+        auto it = std::find(live_.begin(), live_.end(), id);
+        if (it != live_.end()) { *it = live_.back(); live_.pop_back(); }
+    }
+    if (forget && is_entity(id)) replicas_.owned_.erase(id);
+    else replicas_.make(id) = Replica{};
+}
+
+void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
+    ReliableMsg m;
+    if (!decode(m, r) || m.id != static_cast<uint16_t>(rel_ack_ + 1)) return; // in order only; the server resends
+    rel_ack_ = m.id;
+    if (m.kind == RelKind::Hit) {
+        if (m.player == id_ && m.damage && on_damage_) {
+            if (have_health_ && m.life == life_) on_damage_(life_, m.damage);
+            else if (!have_health_ || static_cast<int8_t>(m.life - life_) > 0) {
+                // A reliable hit can beat the snapshot that introduces this life.
+                if (pending_hit_life_ != m.life) { pending_hit_life_ = m.life; pending_hit_damage_ = 0; }
+                pending_hit_damage_ = std::min(100, pending_hit_damage_ + m.damage);
+            }
+        }
+        if (on_hit_) on_hit_(m.other, m.player);
+        return;
+    }
+    if (m.kind == RelKind::Text) { if (on_text_) on_text_(m.text); return; }
+    if (m.kind == RelKind::Harm) {
+        if (on_harm_ && m.player < kParkedK && m.value) on_harm_(m.player, static_cast<uint8_t>(m.other >> 12), m.other & 0x0FFF, m.value);
+        return;
+    }
+    if (m.kind == RelKind::Var) {
+        if (!valid_name(m.name) || !valid_value(m.text)) return;
+        if (vars_.size() >= 256 && !vars_.count(m.name)) return;
+        vars_[m.name] = m.text;
+        auto a = asks_.find(m.name);
+        if (a != asks_.end() && a->second.value == m.text) asks_.erase(a);
+        if (on_var_) on_var_(m.name, m.text);
+        return;
+    }
+    if (m.player >= kEntityBase) return;
+    // A leave also ends ownership of mission actors and parked cars, even if the
+    // snapshot with their tombstones was lost or the viewer is now out of range.
+    if (m.kind == RelKind::PlayerLeft || replicas_[m.player].joined) {
+        for (int k = 0; k < kMaxOwned; ++k) {
+            const uint16_t id = entity_id(m.player, k);
+            replicas_.owned_.erase(id);
+            harmed_.erase(id);
+        }
+        live_.erase(std::remove_if(live_.begin(), live_.end(), [&](uint16_t id) {
+            return is_entity(id) && owner_of(id) == m.player;
+        }), live_.end());
+    }
+    clear_replica(m.player); // whoever had this slot before is not this player
+    Replica& rep = replicas_.make(m.player);
+    if (m.kind == RelKind::PlayerJoined) { rep.name = m.name; rep.joined = true; rep.gen = m.other & 7; rep.intro_ctr = ctr; }
+}
+
+void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
+    SnapshotHeader h;
+    if (!decode(h, r)) return;
+    if (last_snap_seq_ && static_cast<int32_t>(h.seq - last_snap_seq_) <= 0) return; // old or duplicated
+    // Check the whole packet before its sequence, health or replicas take effect.
+    EntityRecord records[kMaxRecords];
+    if (h.count > kMaxRecords) return;
+    for (int i = 0; i < h.count; ++i)
+        if (!decode(records[i], r) || static_cast<uint64_t>(records[i].age_ms) * 1000 > h.server_time) return;
+    if (r.left()) return;
+    last_snap_seq_ = h.seq;
+    authority_ = (h.you & kYouAuthority) != 0;
+    host_ = (h.you & kYouHost) != 0;
+    if (have_health_ && life_ != h.life) player_detail_ = {};
+    health_ = std::min<int>(h.health, 100); have_health_ = true; life_ = h.life;
+    if (pending_hit_damage_ && static_cast<int8_t>(life_ - pending_hit_life_) >= 0) {
+        const int damage = pending_hit_damage_;
+        pending_hit_damage_ = 0;
+        if (life_ == pending_hit_life_ && on_damage_) on_damage_(life_, damage);
+    }
+    // Street life this client walked away from is never said to be gone: forget what has
+    // not been heard of for 10 s, one look every few seconds.
+    if (h.seq % 256 == 0)
+        for (size_t i = live_.size(); i-- > 0;) {
+            uint16_t id = live_[i];
+            if (is_entity(id) && now - replicas_[id].updated_local_us > 10'000'000) clear_replica(id, true);
+        }
+    // Keep harm totals while the same ped is out of view. It can come back with
+    // the same generation, and the server still remembers what it heard.
+
+    if (h.echo_client_time && h.echo_client_time <= now) {
+        int64_t rtt = static_cast<int64_t>(now - h.echo_client_time) - static_cast<int64_t>(h.hold_us);
+        if (rtt >= 0) {
+            int64_t off = static_cast<int64_t>(h.server_time) + rtt / 2 - static_cast<int64_t>(now);
+            clock_[clock_n_++ % 16] = {rtt, off};
+            int n = std::min(clock_n_, 16);
+            ClockSample best = clock_[0];
+            for (int i = 1; i < n; ++i) if (clock_[i].rtt < best.rtt) best = clock_[i];
+            if (!clock_ready_) { offset_us_ = best.offset; clock_ready_ = true; }
+            else offset_us_ += (best.offset - offset_us_) / 8; // slew: time never jumps
+            rtt_ms_ = rtt_ms_ == 0 ? static_cast<float>(rtt) / 1000.0f : rtt_ms_ * 0.9f + static_cast<float>(rtt) / 10000.0f;
+        }
+    }
+
+    for (int i = 0; i < h.count; ++i) {
+        const EntityRecord& e = records[i];
+        if (e.id == id_) continue;
+        const Replica& owner = replicas_[is_entity(e.id) ? static_cast<uint16_t>(owner_of(e.id)) : e.id];
+        if (!owner.joined || owner.intro_ctr >= ctr) continue; // not introduced yet, or this is from before the introduction
+        if (is_entity(e.id) && (e.flags & kFlagGone)) {
+            const Replica& old = replicas_[e.id];
+            if (old.valid && old.gen == e.gen) clear_replica(e.id, true);
+            auto harmed = harmed_.find(e.id);
+            if (harmed != harmed_.end() && harmed->second.gen == e.gen) harmed_.erase(harmed);
+            continue;
+        }
+        Replica& rep = replicas_.make(e.id);
+        if (is_entity(e.id)) {
+            if (rep.gen != e.gen || (!rep.valid && !rep.joined)) {
+                auto harmed = harmed_.find(e.id);
+                if (harmed != harmed_.end() && harmed->second.gen != e.gen) harmed_.erase(harmed);
+                clear_replica(e.id); rep.gen = e.gen; rep.joined = true;
+            } // the id holds something new
+        } else if (!rep.joined || rep.gen != e.gen) {
+            continue; // not introduced yet, or a late record of whoever had the slot before
+        }
+        if (e.has_meta) { rep.meta = e.meta; rep.has_meta = true; }
+        if (e.has_detail) rep.detail = e.detail;
+        if (e.flags & kFlagDead) rep.detail = {};
+        if (!(e.flags & kFlagVehicle)) { rep.detail.known = rep.detail.on = rep.detail.open = 0; rep.meta.look = {}; }
+        MotionSample s;
+        s.pos = e.pos; s.vel = e.vel; s.heading = e.heading; s.flags = e.flags;
+        s.t_us = h.server_time - static_cast<uint64_t>(e.age_ms) * 1000;
+        uint64_t prev_update = rep.valid ? rep.updated_local_us : 0;
+        if (rep.valid) {
+            if (s.t_us <= rep.sample.t_us) {
+                rep.sample.flags = e.flags; // death and details can change without a new movement sample
+                rep.updated_local_us = now;
+                continue;
+            }
+            Vec3 before = render_pos(rep, now);
+            float heading_before = render_heading(rep, now);
+            estimate_derivatives(rep.sample, s);
+            rep.sample = s;
+            Vec3 after = predict(rep.sample, server_time(now), cfg_.model, horizon());
+            rep.offset = before - after;
+            rep.heading_offset = wrap_angle(heading_before - predict_heading(rep.sample, server_time(now), cfg_.model, horizon()));
+            if (rep.offset.length2() > 25.0f || (s.flags & kFlagTeleport)) { rep.offset = {}; rep.heading_offset = 0; } // a jump: do not glide
+        } else {
+            rep.valid = true;
+            live_.push_back(e.id);
+            rep.sample = s;
+            rep.offset = {};
+            rep.heading_offset = 0;
+        }
+        rep.offset_local_us = now;
+        rep.updated_local_us = now;
+        if (on_record_) on_record_(e.id, rep, prev_update);
+    }
+}
+
+} // namespace mp

@@ -1,0 +1,81 @@
+// The dedicated server: sessions, validation of client-owned movement, and replication
+// with spatial interest management. Needs no game files and no GPU.
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mp {
+
+struct ServerConfig {
+    std::string bind;               // "": every address, IPv4 and IPv6. Or one address of either kind
+    uint16_t port = 30120;
+    int tick_rate = 60;
+    int max_players = 100;
+    float cell_size = 128.0f;       // metres: the spatial grid
+    float interest_radius = 400.0f; // players further than this are not replicated
+    int max_client_kbps = 800;      // outbound budget per client
+    float max_speed = 120.0f;       // m/s: faster movement is refused
+    int timeout_ms = 5000;
+    std::string password;           // clients must know it to join (empty: open server)
+    std::string key_file;           // where the server's key pair lives (empty: a new key every start)
+    bool send_on_change = true;     // skip updates the viewer can already predict
+    float send_error_m = 0.03f;     // ...to within this, plus 0.5 mm per metre of distance
+    float fire_range = 300.0f;      // metres: how far a shot reaches
+    bool entities = true;           // clients may share street pedestrians and vehicles
+    float authority_radius = 80.0f;  // metres: of players this close, the lowest slot's game populates the street
+    int max_street = 40;            // street things taken from one player (0..40); fewer on big servers: each is replicated to everyone near
+    bool mission_entities = true;   // what a mission of a player's game made is taken from any player (indices 40..62), not only the street's authority
+    float entity_reach = 400.0f;    // metres: how far from its owner a shared entity may be (its parked car: anywhere)
+    // Health is the server's: a player starts with 100, a hit takes hit_damage (0: hits are
+    // only reported), at 0 the player is dead for everyone until respawn_ms have passed and
+    // its own game shows it alive again. Unhurt for regen_after_ms, it gains regen_per_s.
+    int hit_damage = 20;
+    int respawn_ms = 5000;
+    int regen_per_s = 2;
+    int regen_after_ms = 10000;
+    std::string world_file;         // players' last places, world variables and scripts' data live here (empty: nothing is kept)
+    std::string ban_file;           // banned addresses, one per line (empty: bans last until the server stops)
+    std::vector<std::string> scripts; // Lua files (script.hpp)
+    std::string script_text;        // Lua source given directly (tests)
+    std::function<void(const std::string&)> log; // joins, leaves, answers to commands, scripts' lines (empty: nowhere)
+};
+
+struct ServerStats {
+    std::vector<uint32_t> tick_us; // work per tick (packets in + simulation + replication)
+    uint64_t ticks = 0, late_ticks = 0;
+    uint64_t pkts_in = 0, pkts_out = 0, bytes_out = 0;
+    uint64_t bad_packets = 0, violations = 0, rejected = 0, rate_limited = 0;
+    uint64_t records = 0, suppressed = 0; // entity updates sent, and skipped as predictable
+    uint64_t bad_auth = 0;                // Connects sealed with the wrong key (wrong password)
+    uint64_t shots = 0, hits = 0;
+    uint64_t migrations = 0;    // sessions that carried on from a new address
+    uint64_t wrong_version = 0; // datagrams of another protocol version (answered with ours)
+    uint64_t entity_msgs = 0, entity_records = 0;
+    uint64_t deaths = 0, kicks = 0, refused_banned = 0, saves = 0, harms = 0;
+    int peak_players = 0, peak_entities = 0;
+};
+
+class Server {
+public:
+    explicit Server(ServerConfig cfg);
+    ~Server();
+    bool start();                             // binds the socket, reads the world and the scripts
+    std::string error() const;                // when start() said no: why
+    // An admin command, from any thread: players, kick, ban, unban, bans, say, vars, set, save, help.
+    // The answer goes to the log, on the server's next tick.
+    void command(const std::string& line);
+    void run(const std::atomic<bool>& stop);  // blocks until `stop`
+    const ServerStats& stats() const;         // read after run() returns
+    uint16_t port() const;
+    std::string public_key() const;           // hex, after start(): clients can pin it
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};
+
+} // namespace mp

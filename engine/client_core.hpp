@@ -1,0 +1,214 @@
+// The game-independent half of a client: handshake, clock sync, sending the local
+// player's state, and keeping predicted replicas of the others. The benchmark's
+// headless clients and the future game adapter both sit on this class; it does no
+// I/O of its own (the owner passes packets in and gives it a send function).
+#pragma once
+#include "messages.hpp"
+#include "predictor.hpp"
+
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace mp {
+
+struct ClientConfig {
+    std::string name = "player";
+    Model model = Model::Auto;
+    float max_extrapolation_s = 0.25f; // beyond the connection's own delay (see horizon())
+    float smoothing_rate = 12.0f; // 1/s: how fast a correction's visual offset decays
+    std::string password;         // the server's password, if it has one
+    std::string server_key;       // the server's public key in hex: when set, no other server is accepted
+};
+
+// A player (index = its slot) or something a player owns (index = its id, from kEntityBase up).
+struct Replica {
+    bool valid = false;
+    bool joined = false;   // players: the server has introduced it (its name and generation are known)
+    bool has_meta = false; // what it is (model, vehicle, seat) has arrived
+    uint8_t gen = 0;
+    MotionSample sample;
+    Vec3 offset;                // rendered minus predicted at the last correction
+    float heading_offset = 0;   // the same for the heading
+    uint64_t offset_local_us = 0;
+    uint64_t updated_local_us = 0;
+    Meta meta;
+    Detail detail;
+    uint64_t projectile_ctr = 0;
+    uint64_t intro_ctr = 0;     // the sealed packet that introduced this player
+    std::string name;
+};
+
+// The replicas by id. Players sit in a small array; what players own (ids from kEntityBase
+// up, a wide and mostly empty range) in a map that holds only what is near. Reading any id
+// is safe: one that is not there reads as an empty replica.
+class Replicas {
+public:
+    size_t size() const { return 65536; }
+    const Replica& operator[](size_t id) const {
+        if (id < kEntityBase) return id < players_.size() ? players_[id] : empty_;
+        auto it = owned_.find(static_cast<uint16_t>(id));
+        return it == owned_.end() ? empty_ : it->second;
+    }
+
+private:
+    friend class ClientCore;
+    Replica& make(uint16_t id) {
+        if (id >= kEntityBase) return owned_[id];
+        if (players_.size() <= id) players_.resize(static_cast<size_t>(id) + 1);
+        return players_[id];
+    }
+    std::vector<Replica> players_;
+    std::unordered_map<uint16_t, Replica> owned_;
+    Replica empty_;
+};
+
+class ClientCore {
+public:
+    using SendFn = std::function<void(const uint8_t*, size_t)>;
+    // Called for every accepted record: id, the replica after the update, the previous update's local time (0: first).
+    using RecordFn = std::function<void(uint16_t, const Replica&, uint64_t)>;
+    using HitFn = std::function<void(uint16_t shooter, uint16_t victim)>;
+    using DamageFn = std::function<void(uint8_t life, int damage)>;
+    using ShotFn = std::function<void(const Shot&, uint64_t)>;
+    using TextFn = std::function<void(const std::string& text)>;
+    using VarFn = std::function<void(const std::string& key, const std::string& value)>;
+    // A ped this game owns (its index, its generation as we listed it) was hurt in `attacker`'s game: `amount` health, kHarmKill: killed.
+    using HarmFn = std::function<void(int k, uint8_t gen, uint16_t attacker, int amount)>;
+
+    ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send);
+
+    void on_packet(const uint8_t* data, size_t len, uint64_t local_now_us);
+    void update(uint64_t local_now_us); // drives the handshake's resends
+    void send_state(uint64_t local_now_us, Vec3 pos, Vec3 vel, float heading, uint8_t flags, const Meta& meta = {}, const Detail& detail = {});
+    // The street pedestrians and vehicles this game owns, all of them each time (at most
+    // kMaxOwned; sent in as many datagrams as that takes): what is left out is gone within a
+    // second. The server listens only while authority() is true, except for index kParkedK
+    // (the car this player left), which it always hears.
+    void send_entities(uint64_t local_now_us, const OwnedEntity* list, int count);
+    // A shot along `dir` from `origin`. The server decides what it hit, against where the
+    // others were when this client saw them, and answers with a hit event if any.
+    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir);
+    void send_projectile(Vec3 pos);
+    void disconnect();
+    bool send_chat(const std::string& text);
+    // Proposes a world variable (the host's time of day, weather). Asked again a few times
+    // until the server says the same; the server may refuse (not the host, a script's veto).
+    void set_var(const std::string& key, const std::string& value);
+    // This game hurt another player's ped (a street pedestrian, a mission's actor) it shows
+    // as replica `id`: `amount` health, or killed. The server tells the owner, whose game
+    // does it to the real one. Said five times over half a second; totals, so repeats are safe.
+    void harm(uint16_t id, int amount, bool killed);
+
+    bool connected() const { return state_ == St::Active; }
+    bool rejected() const { return state_ == St::Rejected; }
+    bool closed() const { return state_ == St::Closed; }
+    bool wrong_server_key() const { return pin_failed_; }
+    bool authority() const { return authority_; }           // this game populates its street; otherwise it shows another's
+    bool host() const { return host_; }                     // the session's host: its time and weather are everyone's
+    uint8_t life() const { return life_; }
+    int health() const { return health_; }                  // 0..100 as the server keeps it
+    bool dead() const { return state_ == St::Active && have_health_ && health_ == 0; }
+    Bye bye() const { return bye_; }                        // once closed(): why the server ended it
+    int max_street() const { return max_street_; }          // how many street things the server takes from us (indices below this)
+    bool has_spawn() const { return has_spawn_; }           // the server's saved world knew this name
+    Vec3 spawn_pos() const { return spawn_; }
+    float spawn_heading() const { return spawn_heading_; }
+    const std::map<std::string, std::string>& vars() const { return vars_; }
+    uint8_t server_protocol() const { return server_protocol_; } // not 0: the server speaks this other version
+    uint64_t last_recv_us() const { return last_recv_us_; } // local time of the last packet the server proved it sent
+    uint16_t id() const { return id_; }
+    float rtt_ms() const { return rtt_ms_; }
+    bool clock_ready() const { return clock_ready_; }
+    uint64_t server_time(uint64_t local_now_us) const { return static_cast<uint64_t>(static_cast<int64_t>(local_now_us) + offset_us_); }
+
+    const Replicas& replicas() const { return replicas_; }             // by id
+    const std::vector<uint16_t>& live() const { return live_; }        // the ids whose replica is valid: walk these
+    // Where to draw a replica now: prediction plus the decaying correction offset.
+    Vec3 render_pos(const Replica& r, uint64_t local_now_us) const;
+    float render_heading(const Replica& r, uint64_t local_now_us) const;
+    void set_record_hook(RecordFn fn) { on_record_ = std::move(fn); }
+    void set_hit_hook(HitFn fn) { on_hit_ = std::move(fn); }
+    void set_damage_hook(DamageFn fn) { on_damage_ = std::move(fn); }
+    void set_shot_hook(ShotFn fn) { on_shot_ = std::move(fn); }
+    void set_text_hook(TextFn fn) { on_text_ = std::move(fn); }
+    void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
+    void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
+
+private:
+    enum class St { Hello, Connect, Active, Rejected, Closed };
+    void on_snapshot(Reader& r, uint64_t now, uint64_t ctr);
+    void on_reliable(Reader& r, uint64_t ctr);
+    void send_sealed(const uint8_t* plain, size_t n, size_t prefix);
+    // How far past its sample time a replica is carried forward. A state is already a
+    // round trip old when it is drawn, through nobody's fault: that much is allowed on top,
+    // or every viewer on a slow line would see the others freeze between updates.
+    float horizon() const { return cfg_.max_extrapolation_s + std::min(rtt_ms_ * 0.001f, 0.35f); }
+    void clear_replica(uint16_t id, bool forget = false);
+
+    ClientConfig cfg_;
+    uint64_t nonce_;
+    SendFn send_;
+    RecordFn on_record_;
+    HitFn on_hit_;
+    DamageFn on_damage_;
+    ShotFn on_shot_;
+    TextFn on_text_;
+    VarFn on_var_;
+    HarmFn on_harm_;
+    // Two more copies of a change, then a refresh in case all three were lost. No
+    // extra bytes for a client that has never sent details.
+    struct DetailOut {
+        Detail detail;
+        VehicleLook look;
+        uint64_t model = 0, car = 0, sent_us = 0;
+        uint8_t gen = 0, tries = 0;
+        bool used = false;
+        bool due(uint64_t now, uint64_t model, uint64_t car, uint8_t gen, const Detail& d, const VehicleLook& l);
+    };
+    DetailOut player_detail_, owned_detail_[kMaxOwned];
+    std::string chat_text_;
+    uint32_t chat_seq_ = 0;
+    uint64_t chat_sent_us_ = 0;
+    int chat_tries_ = 0;
+    struct Harmed { uint8_t gen = 0; uint16_t total = 0; int tries = 0; uint64_t sent_us = 0; };
+    std::unordered_map<uint16_t, Harmed> harmed_; // by replica id: what we did to it
+    std::map<std::string, std::string> vars_;
+    struct Ask { std::string value; int tries = 0; uint64_t sent_us = 0; };
+    std::map<std::string, Ask> asks_; // world variables proposed and not yet confirmed
+    bool host_ = false, have_health_ = false, has_spawn_ = false;
+    uint8_t life_ = 0;
+    uint8_t pending_hit_life_ = 0;
+    int pending_hit_damage_ = 0;
+    int health_ = 100, max_street_ = kMissionK0;
+    Bye bye_ = Bye::Gone;
+    Vec3 spawn_;
+    float spawn_heading_ = 0;
+    uint8_t secret_[32] = {}, pub_[32] = {}, server_pub_[32] = {};
+    Session sess_;
+    bool have_key_ = false, pin_failed_ = false, authority_ = false;
+    uint8_t server_protocol_ = 0;
+    uint64_t last_recv_us_ = 0;
+    St state_ = St::Hello;
+    uint64_t cookie_ = 0;
+    uint64_t last_handshake_us_ = 0;
+    uint64_t connect_since_us_ = 0;
+    uint16_t id_ = 0;
+    uint32_t token_ = 0;
+    uint32_t seq_ = 0, projectile_seq_ = 0;
+    uint32_t last_snap_seq_ = 0;
+    uint16_t rel_ack_ = 0;
+    // clock: the offset of the lowest-RTT sample of the last 16, slewed in
+    struct ClockSample { int64_t rtt; int64_t offset; };
+    ClockSample clock_[16] = {};
+    int clock_n_ = 0;
+    int64_t offset_us_ = 0;
+    bool clock_ready_ = false;
+    float rtt_ms_ = 0;
+    Replicas replicas_;
+    std::vector<uint16_t> live_;
+};
+
+} // namespace mp

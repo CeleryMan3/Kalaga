@@ -1,0 +1,167 @@
+# mpengine
+
+A game-independent multiplayer engine in C++20: a dedicated server for up to 100 players on an
+ordinary PC, a client core, and a benchmark that drives 100 headless clients over real UDP.
+No game files, no GPU, no dependencies beyond a C++ compiler, CMake and Ninja (Linux).
+
+## Build, test, run
+
+    cmake -S . -B build -G Ninja && cmake --build build
+    ./build/mp-tests
+    ./build/mp-server --port 30120 --max-players 100 --password SECRET --key-file server.key
+    ./build/mp-bot --password SECRET          # a test player that walks beside the first real one
+    ./build/mp-bench --clients 100 --scenario crowd --rtt-ms 20 --jitter-ms 2 --loss 0.1 --duration 60
+
+`mp-bench` starts its own server unless `--server IP:PORT` is given. `--scenario city` spreads the
+players over 2 km; `crowd` puts all of them within 120 m. It exits non-zero when the load generator
+itself could not keep up, so a slow generator cannot make the server look fast.
+`--send always` turns off send-on-change for a comparison.
+Stress options: `--burst-ms 200` (loss in bursts, not per packet), `--churn 30` (percent of the
+players who leave and rejoin per minute), `--shooters 20` (percent who fire at the nearest player),
+`--npcs 12` (street pedestrians every player's game shares). It prints p99.9 and, once a minute, its
+memory, so a long `--duration` is a soak test.
+The server listens on IPv4 and IPv6 unless `--bind` names one address; `--server` and `vicemp.ini`
+take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
+`cmake -DMP_SANITIZE=ON` builds with ASan and UBSan.
+`native/build.sh` cross-builds `vicemp.dll`, the game plugin, with clang-cl.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 7): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
+| `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
+| `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
+| `engine/crypto.cpp` | Packet encryption on Monocypher (vendored in `third_party/`): X25519 key exchange, XChaCha20-Poly1305, replay window |
+| `engine/predictor.hpp` | Constant velocity, constant acceleration and constant-turn-rate prediction |
+| `apps/` | `mp-server`, `mp-bench`, `mp-bot` |
+| `native/` | `vicemp.dll`: our own native hook into the game (`hook.cpp`) and the adapter on `ClientCore` (`plugin.cpp`) |
+| `tests/` | Wire, messages, predictor, decoder fuzzing, and a real server with clients over loopback |
+
+## How it works
+
+- Each client owns its own player and sends its state 60 times a second. The server refuses
+  impossible movement and wrong tokens. Movement is a distance budget that fills at the speed
+  limit (half a second of it at most); a move beyond it is a jump, allowed once every 2 s and
+  shown to viewers as a jump. That bounds a speed cheat; it cannot tell a cheat's jump from fast travel.
+- The server ticks at 60 Hz. For each client it sends the players within 400 m: every tick when
+  closer than 60 m or closing fast, 30 Hz to 200 m, 10 Hz beyond. When a packet is full, what was
+  left out has the highest priority next tick.
+- Clients agree on server time (the lowest-RTT sample of the last 16), so every state has a sample
+  time, and a replica is drawn where the player is now, not where it was.
+  A replica is carried forward at most 250 ms plus the viewer's own round trip past its sample;
+  the server paces its updates to each viewer's delay so that limit is not reached.
+
+- Send on change: the server remembers what each viewer was last told about each player and
+  predicts from it exactly as the viewer does. It sends again only when that prediction is off
+  (3 cm plus 0.5 mm per metre of distance, 0.03 rad of heading, 0.3 m/s of velocity), twice per
+  change in case one packet is lost, and at least twice a second.
+- Encryption: every message after the key exchange is sealed. A server password, when set, is
+  mixed into the session key, so a client without it never gets an answer. A client can pin the
+  server's public key (`server_key` in `vicemp.ini`, the `server key` line `mp-server` prints with
+  `--key-file`). Without a password or a pinned key the traffic is hidden from listeners but a
+  machine in the middle could still pose as the server.
+- Shots (lag compensation): the server keeps about a second of each player's accepted positions.
+  A `Fire` message names the server time the shooter saw; the server rewinds the others to that
+  time (300 ms at most), tests the ray against a standing capsule and sends a `Hit` event to the
+  shooter and the victim. The plugin sends a `Fire` per round along the way the player faces and
+  uses the damage in the server's Hit event. Nearby viewers draw the accepted shot as a tracer.
+- Address changes: sealed client messages carry the player's slot in clear, so the server finds
+  the session by slot and key. A packet that proves itself and is the newest seen moves the
+  session to the address it came from (a NAT rebinding, Wi-Fi to mobile): no reconnect.
+- Versions: a datagram of another protocol version is answered with 4 bytes naming the server's;
+  the client reports it ("update the older of the two") instead of timing out in silence.
+- Ids and generations: players are their slot; what a player owns is `1024 + slot * 24 + index`.
+  Every record carries a 3-bit generation, so a late record of whoever held an id before is
+  dropped. Nothing about a player is sent to a viewer before the viewer has acknowledged its
+  introduction (name, generation).
+- Descriptions: what a thing is (ped model, the car a player sits in, whose car, which seat)
+  travels with its first record, on every change and every 2 s.
+- The street: a client can list up to 24 pedestrians and vehicles its game owns (`Entities`,
+  ten times a second). They are replicated like players, at a lower rate. Of players within
+  80 m of each other only the lowest slot is the *authority* whose list is heard; the server
+  tells each client which it is. In the game the authority shares the 24 things nearest to it
+  and the others hold their own population at zero and draw the authority's.
+- In the game (`native/plugin.cpp`): remote peds walk on a walk task aimed ahead (the only way
+  this build animates legs) while being placed each frame; a player in a car is shown in a car
+  of that model, passengers in the driver's car; each of these has a switch in `vicemp.ini`.
+  Headings are radians from +Y, anticlockwise.
+
+## Not built yet
+
+Player accounts (a name is not proof of who it is), a mission's own state (objectives,
+cutscenes, pass and fail: one game runs the mission, the others only take part in it, see
+protocol 6 below), handing street entities to another player when their owner leaves, vehicle pitch and roll, wanted level,
+hole punching or a relay for players behind a NAT the router will not open, a Windows build of
+the server. The server is one thread: at 100 players a tick takes about 4 ms of its 16.7 ms.
+
+Everything in `native/` compiles and is unit-tested where it can be (`model_key`), but the
+walking, vehicle, shot and street code has not yet been run in the game.
+
+## Added 2026-12-11 (protocol 4)
+
+- **Address changes are checked.** A session moves to a new address only after that address answers a sealed `PathCheck` (test: `test_address_takeover`).
+- **Router port forwarding.** `mp-server --open-port` asks the router (NAT-PMP, then UPnP) to forward the UDP port while the server runs and prints the address friends use. `--check-router` only looks. Tested against a pretend router (`test_portmap`), not a real one.
+- **Plugin (untested in game):** removes this game's own street life while another game is the street authority (`clear_street=0` switches it off); a car a player leaves stays parked; passengers sit in the seat they report; a thread keeps the session alive while the game runs no frames; a goodbye is sent when the game closes cleanly.
+
+## Added 2026-12-12 (protocol 5)
+
+Server, bots and plugin must all be protocol 5.
+
+- **Bigger shared street.** One player's game shares up to 63 street pedestrians and vehicles (was 24); the list goes out in as many datagrams as it needs. `--max-street N` lowers it and the clients are told. Measured on a busy machine: 100 players sharing 12 each, tick p99 7.0 ms; sharing 40 each (3360 at once), tick p99 13 ms, over the 8 ms target, so use about 24 on a full 100-player server.
+- **Parked cars for late arrivals.** The car a player left is index `kParkedK` of what it owns: heard from every player, authority or not, and from anywhere. Whoever arrives later sees it; whoever drives off in it says whose it was and it becomes theirs.
+- **Health is the server's.** 100 at the start, `--hit-damage` (20) per hit, slow mending when unhurt. At 0 the player is dead for everyone (`kFlagDead` on its record), cannot shoot, and is back after `--respawn-ms` once its own game shows it alive. A death in a player's own game counts too. A changed client can still refuse to fall over on its own screen; for everyone else it is dead.
+- **Console.** Type at the server's terminal: `players`, `kick WHO`, `ban WHO-or-ADDRESS`, `unban ADDRESS`, `bans`, `say TEXT`, `tell WHO TEXT`, `health WHO N`, `vars`, `set KEY VALUE`, `save`, `quit`. A kicked address is not let back in for a minute; bans are by address and kept in `--ban-file`.
+- **Saved world.** `--world FILE` keeps each name's last place, health and time played, the world's variables and scripts' data: saved every minute when changed, on `save`, and when the server stops. Names are not accounts: anyone can use a name.
+- **Lua scripts.** `--script FILE.lua` (Lua 5.4.7, vendored, MIT). Events and functions are listed in `engine/script.hpp`; `scripts/example.lua` greets, keeps score and adds two console commands. Scripts cannot reach files or processes; one that never returns is stopped.
+- **Time and weather follow the host.** World variables (`time`, `weather`, anything a script sets) are told reliably to every client and to whoever joins. The lowest slot is the host: its plugin says its game's clock and weather every 10 s, the others set theirs. This is all of "story sync" there is: missions, cutscenes and mission state are not synchronized. The host's mission actors near it are shared like any street life, so a guest sees them, but the guest's game does not run the mission.
+- **A forwarding never outlives the server.** `--open-port` starts a small watcher process that removes the forwarding if the server dies without cleaning up, and records it in `~/.local/state/mp-server/` so the next start (or `--close-port`) removes what a power cut left.
+- **Plugin (untested in game):** all of the above on the game's side: `world=1`, `restore_position=0` in `vicemp.ini`; a dead player's puppet is killed and replaced when it is back; kicked or banned, the plugin waits 65 s or 10 minutes before trying again.
+
+## Added 2026-12-12 (protocol 6): one player's mission for everyone
+
+What RAGECOOP-V does for story co-op was read first (MIT, C#): it has no mission sync either.
+It keeps mission-made peds and vehicles out of its traffic clean-up, shares them like any
+other entity, fires real bullets in every game and sends a kill event. That is the model here:
+one game runs the mission, the others are in it.
+
+- **Mission actors from any player.** Indices `kMissionK0` (40) to 62 of what a player owns are for what a script of its game made. The server hears them from every player, not only the street's authority (`mission_entities`, on by default); viewers never hide them behind their own street. Street life now has indices 0 to 39 (`--max-street` up to 40).
+- **Damage and kills on shared peds.** A viewer's copy of another game's ped can be hurt. What it loses is sent as a running total (`Harm`, five copies over half a second, so a lost or repeated one changes nothing); the server checks range and passes only what is new to the owner (`RelKind::Harm`), whose game takes it off the real ped. Lua sees `harm(attacker, owner, amount)` (-1: killed) and can refuse it.
+- **Dead is dead everywhere.** A ped that dies stays listed with `kFlagDead` for ten seconds; the others see it fall instead of vanish.
+- **Real drivers.** A shared car carries its real driver's model, not a stand-in.
+- **Following the host.** When the host's game jumps (a mission moves it), it says where in the world variable `warp`; a player who was within 60 m of it in the last five seconds is taken along (`follow_host`).
+- **`hold_missions`** (off): a guest's game is told a mission is running, so its own story starts none. The native is inferred and has never been seen working in this build.
+
+Tests: `test_missions` (465 checks in all, with the review fixes below). None of the plugin side has run in the game.
+
+
+### Review fixes, same day
+
+An independent read of the code found these; each is fixed and, where a test can reach it, tested.
+
+- **Handshake cookie** was an invertible mix: one Hello gave away the secret, and with it Connects from spoofed addresses. Now a keyed BLAKE2b tag.
+- **Memory growth**: grid cells were never freed (a parked car moved cell by cell filled the map); an index re-made in a loop flooded the tomb list. Empty cells are let go; an index is made anew at most four times a second.
+- **Lua**: a script that caught the "ran too long" error could loop on; a pattern match could run for hours inside one library call. The error now fires again at once; pattern steps are counted (`lstrlib.c` is patched, two lines).
+- **World variables**: a host's `SetVar` is limited to five a second and cannot fill the table (clients may create keys only while fewer than 32 exist). A client that never acks is dropped instead of silently losing events.
+- **Passwords**: 200 wrong passwords a second no longer lock out addresses that had none.
+- **Saved world**: long script values were cut on reload; health was saved but never applied, so leaving and coming back healed and revived.
+- **Parked car taken by someone far from its owner**: the server now takes it off the owner's list itself.
+- **Console**: `kick 4294967295` read outside the player table.
+- **NAT-PMP**: a late duplicate answer was read as a refusal.
+- **Plugin**: `give()` could release a turn it did not hold, and a frame longer than 2 s lost its turn to the keep-alive thread (now 10 s); a driver made after its car was replaced stood in the road.
+
+Left as it is: an unwritable port-forward record is not reported (`portmap.cpp`).
+
+
+## Added 2026-12-12 (protocol 7)
+
+Build the server, bots and plugin from this tree.
+
+- **Shots.** Viewers within 120 m of the shooter see a short tracer from its puppet, whether the shot hit or missed. It is drawn on the overlay and cannot hurt anyone. The server sends the damage it actually scored, including zero in practice mode. The plugin also shows the latest projectile the game can identify for each nearby shooter as a moving marker. Projectile samples never score hits. Throws that the game's projectile lookup does not report are omitted.
+- **Ped details.** Aiming, direction, ragdoll and weapon-drawn state travel in packed fields for players and shared peds. A change gets two more copies and an occasional refresh in case they all went missing. The local player uses camera aim once the plugin can identify its rotation units; shared peds use their forward direction. The plugin uses a ragdoll task on invincible puppets and draws indicators for damageable shared peds, aim and weapons in hand. This build's cover queries are stubs, so only the protocol carries the cover bit.
+- **Vehicle details.** Driven, shared and parked cars carry engine, low beams, siren, horn and open-door state. Body health, broken doors and recognized paint-shop items travel with `kFlagMeta`. Stock and custom colours that the paint slots do not expose are omitted. Applying paint-shop items outside the shop still needs an in-game check.
+- **Chat.** Press **T** to type, **Enter** to send and **Esc** to cancel. Lines are limited to 98 UTF-8 bytes, one per player per second and eight per second across the server. Lua can refuse a line with `on("chat", function(player, text) return false end)`. Player names are supplied by the server. Console `say` and script messages use the same display. The overlay polls the keyboard while the game is focused, so the game can also see those keys.
+- **Name tags.** The plugin projects other players' names within 30 m and checks line of sight when the native is bound. The Windows overlay, native calls, and projectile reporting still need in-game testing under larp/Wine.
+
+Set `visible_shots`, `ped_states`, `vehicle_details`, `chat`, or `name_tags` to `0` in `vicemp.ini` to turn off that feature. All five default on.
