@@ -117,6 +117,7 @@ public:
     // others were when this client saw them, and answers with a hit event if any.
     // reach_m: how far the bullet went before the world stopped it, as the game says (0: not known).
     void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir, float reach_m = 0, uint32_t weapon = 0);
+    void lose_next(int n) { lose_ = n; } // for tests: the next n packets sent are lost on the way
     // One step in the life of a thrown or launched thing: `pid` is this game's number for it
     // (1..255, not used again while the last eight are remembered), Flying with its velocity
     // while it lasts, then once Ended or Exploded (`aux`: the explosion's type).
@@ -189,6 +190,7 @@ private:
     void on_snapshot(Reader& r, uint64_t now, uint64_t ctr);
     void on_reliable(Reader& r, uint64_t ctr);
     void send_sealed(const uint8_t* plain, size_t n, size_t prefix);
+    int lose_ = 0;
     // How far past its sample time a replica is carried forward. A state is already a
     // round trip old when it is drawn, through nobody's fault: that much is allowed on top,
     // or every viewer on a slow line would see the others freeze between updates.
@@ -258,6 +260,8 @@ private:
     uint16_t id_ = 0;
     uint32_t token_ = 0;
     uint32_t seq_ = 0, projectile_seq_ = 0;
+    FireMsg fire_again_; // a shot is sent twice, 20 ms apart: one lost packet does not lose it (the server takes the first)
+    uint64_t fire_again_us_ = 0;
     uint32_t last_snap_seq_ = 0;
     uint64_t next_replica_sweep_us_ = 0;
     uint16_t rel_ack_[kLanes] = {};

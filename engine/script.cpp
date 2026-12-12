@@ -172,7 +172,7 @@ struct Script::Impl {
         const Vec3 at = vec(L, 3);
         const auto radius = static_cast<float>(luaL_optnumber(L, 6, 2.0));
         const std::string label = lua_isnoneornil(L, 7) ? std::string{} : str(L, 7);
-        lua_pushboolean(L, self(L)->api.script_mark_set(id, kind, at, radius, label, static_cast<int>(luaL_optinteger(L, 8, 0)), static_cast<int>(luaL_optinteger(L, 9, -1))));
+        lua_pushboolean(L, self(L)->api.script_mark_set(id, kind, at, radius, label, lua_isnoneornil(L, 8) ? 0 : num(L, 8), lua_isnoneornil(L, 9) ? -1 : num(L, 9)));
         return 1;
     }
     static int l_mark_clear(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mark_clear(num(L, 1))); return 1; }
@@ -190,7 +190,7 @@ struct Script::Impl {
         uint64_t m = 0;
         const std::string kind = str(L, 1);
         if (!model(L, 2, m)) { lua_pushnil(L); return 1; }
-        const int id = self(L)->api.script_thing_create(kind, m, vec(L, 3), static_cast<float>(luaL_optnumber(L, 6, 0.0)), static_cast<int>(luaL_optinteger(L, 7, 0)));
+        const int id = self(L)->api.script_thing_create(kind, m, vec(L, 3), static_cast<float>(luaL_optnumber(L, 6, 0.0)), lua_isnoneornil(L, 7) ? 0 : num(L, 7));
         if (id < 0) lua_pushnil(L); else lua_pushinteger(L, id);
         return 1;
     }
@@ -242,13 +242,12 @@ struct Script::Impl {
 
     // Calls the function on the stack top with `nargs` arguments under it... (function, args) -> nresults.
     bool call(int nargs, int nresults, std::string& error) {
-        budget = kBudget;
-        mp_match_steps = 0;
+        const bool outer = !guarded;
+        if (outer) { budget = kBudget; mp_match_steps = 0; } // one budget for a handler and all it sets off
         lua_sethook(L, hook, LUA_MASKCOUNT, kHookEvery);
         int base = lua_gettop(L) - nargs;
         lua_pushcfunction(L, l_traceback);
         lua_insert(L, base);
-        const bool outer = !guarded;
         guarded = true;
         int rc = lua_pcall(L, nargs, nresults, base);
         if (outer) guarded = false;

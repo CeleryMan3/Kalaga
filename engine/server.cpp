@@ -16,7 +16,10 @@
 #include <poll.h>
 #include <unistd.h>
 #include <map>
+#include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <thread>
 #include <random>
 #include <set>
 #include <unordered_map>
@@ -229,6 +232,9 @@ struct Client {
     uint64_t car_model = 0, left_model = 0, left_until_us = 0;
     Vec3 left_pos;
     uint64_t last_teleport_us = 0, last_fire_us = 0, last_chat_us = 0;
+    uint64_t state_window_us = 0; int state_pkts = 0;
+    struct Fired { uint64_t view = 0; Vec3 from, dir; } fired[4]; // the last shots taken: their second copies are known by these
+    uint8_t fired_n = 0;
     uint32_t chat_seq = 0, projectile_seq = 0, mission_seq = 0;
     uint64_t projectile_us = 0, end_window_us = 0, mission_window_us = 0;
     int end_n = 0, mission_n = 0, ended_n = 0;
@@ -552,12 +558,47 @@ struct Server::Impl final : ScriptApi {
         p.pos = c.b.pos; p.heading = c.b.heading; p.health = c.dead ? 0 : c.health;
         p.seconds += static_cast<double>(now - std::min(now, c.joined_us)) * 1e-6;
         p.last_seen = wall_us() / 1'000'000;
-        if (!c.ident.empty()) p.owner = c.ident;
+        if (!c.ident.empty() && p.owner.empty()) p.owner = c.ident;
         world_dirty = true;
     }
-    bool save_world(uint64_t now) {
+    // The world is written by a thread of its own: a slow disk never holds up a tick. `wait`:
+    // the caller wants it on the disk before it goes on (an admin's save, the server stopping).
+    struct SaveJob { World w; std::string path; };
+    std::thread saver;
+    std::mutex save_mu;
+    std::condition_variable save_cv, save_done_cv;
+    std::optional<SaveJob> save_job;
+    bool save_busy = false, save_quit = false, save_ok = true;
+    int save_failed = 0;
+    void saver_run() {
+        std::unique_lock<std::mutex> lock(save_mu);
+        for (;;) {
+            save_cv.wait(lock, [&] { return save_job || save_quit; });
+            if (!save_job) break; // told to stop, and nothing left to write
+            SaveJob job = std::move(*save_job);
+            save_job.reset(); save_busy = true;
+            lock.unlock();
+            const bool ok = job.w.save(job.path);
+            lock.lock();
+            save_busy = false; save_ok = ok;
+            if (!ok) ++save_failed;
+            save_done_cv.notify_all();
+        }
+    }
+    ~Impl() {
+        if (saver.joinable()) {
+            { std::lock_guard<std::mutex> lock(save_mu); save_quit = true; }
+            save_cv.notify_all();
+            saver.join();
+        }
+    }
+    bool save_world(uint64_t now, bool wait = false) {
         last_save_us = now;
         if (cfg.world_file.empty()) return false;
+        { // a write that failed since: said once, and the world is still to be saved
+            std::lock_guard<std::mutex> lock(save_mu);
+            if (save_failed) { logf("could not write the world to %s", cfg.world_file.c_str()); stats.saves -= std::min<uint64_t>(stats.saves, static_cast<uint64_t>(save_failed)); save_failed = 0; world_dirty = true; }
+        }
         World w = world; // players still here are saved where they are now, their time counted once
         for (const Client& c : clients) {
             if (!c.active || !c.b.has_state) continue;
@@ -567,12 +608,20 @@ struct Server::Impl final : ScriptApi {
             p.pos = c.b.pos; p.heading = c.b.heading; p.health = c.dead ? 0 : c.health;
             p.seconds += static_cast<double>(now - std::min(now, c.joined_us)) * 1e-6;
             p.last_seen = wall_us() / 1'000'000;
-            if (!c.ident.empty()) p.owner = c.ident;
+            if (!c.ident.empty() && p.owner.empty()) p.owner = c.ident;
         }
-        if (!w.save(cfg.world_file)) { logf("could not write the world to %s", cfg.world_file.c_str()); return false; }
+        std::unique_lock<std::mutex> lock(save_mu);
+        save_job = SaveJob{std::move(w), cfg.world_file}; // one not yet written is replaced: this one is newer
+        if (!saver.joinable()) saver = std::thread([this] { saver_run(); });
+        save_cv.notify_all();
         world_dirty = false;
         stats.saves++;
-        return true;
+        if (!wait) return true;
+        save_done_cv.wait(lock, [&] { return !save_job && !save_busy; });
+        if (save_ok) return true;
+        logf("could not write the world to %s", cfg.world_file.c_str());
+        stats.saves--; save_failed = 0; world_dirty = true;
+        return false;
     }
 
     // ---- text and world variables -------------------------------------------------
@@ -924,7 +973,7 @@ struct Server::Impl final : ScriptApi {
                       mission.stage, mission.cut ? ", in a cutscene" : "", mission.goal.empty() ? "" : ": ", mission.goal.c_str());
         } else if (name == "save") {
             if (cfg.world_file.empty()) say_log("no world file: start the server with --world FILE");
-            else if (save_world(now)) logf("saved to %s", cfg.world_file.c_str());
+            else if (save_world(now, true)) logf("saved to %s", cfg.world_file.c_str());
         } else if (!script || script->emit("command", {name, rest}) != 1) {
             logf("unknown command '%s': try help", name.c_str());
         }
@@ -1021,6 +1070,7 @@ struct Server::Impl final : ScriptApi {
         remember(c, now);
         const std::string name = c.name;
         if (mission.state == MissionSt::Running && mission.owner == slot) mission_set(slot, MissionSt::Failed, mission.stage, false, mission.name, "its host left", now, true);
+        if (mission.owner == slot) mission.owner = -1; // whoever takes this place next is not its owner
         by_addr.erase(c.addr);
         c = Client{};
         player_count--;
@@ -1070,6 +1120,14 @@ struct Server::Impl final : ScriptApi {
             send(out, seal(fresh, true, buf, w.size(), kPrefix, out, sizeof out), from);
             return;
         }
+        // And a name in use now is its user's: nobody else speaks under it.
+        for (const Client& o : clients)
+            if (o.active && o.name == m.name && o.ident != ident && !(o.addr == from)) {
+                stats.rejected++; stats.name_taken++;
+                Writer w(buf, sizeof buf); begin(w, Msg::Reject);
+                send(out, seal(fresh, true, buf, w.size(), kPrefix, out, sizeof out), from);
+                return;
+            }
         int slot = -1;
         bool joined = false;
         auto it = by_addr.find(from);
@@ -1138,6 +1196,9 @@ struct Server::Impl final : ScriptApi {
     void on_fire(Client& c, int slot, Reader& r, uint64_t now) {
         FireMsg m;
         if (!decode(m, r) || m.token != c.token) { stats.bad_packets++; return; }
+        // A client sends each shot twice, so that one lost packet does not lose it: the copy is dropped here.
+        auto same = [](Vec3 x, Vec3 y) { return x.x == y.x && x.y == y.y && x.z == y.z; };
+        for (const auto& f : c.fired) if (f.view && f.view == m.view_time && same(m.origin, f.from) && same(m.dir, f.dir)) return;
         if (!within_rate(c, now) || !c.b.has_state || c.dead || c.away) return; // the dead do not shoot
         if (now - std::min(now, c.last_fire_us) < 50'000) { stats.rate_limited++; return; } // 20 shots a second at most
         c.last_fire_us = now;
@@ -1152,6 +1213,7 @@ struct Server::Impl final : ScriptApi {
         if (!position_at(c, t, from) || (m.origin - from).length2() > 25.0f) { stats.violations++; return; } // not fired from where the shooter was
         stats.shots++;
         c.shot_us = now;
+        c.fired[c.fired_n++ % 4] = {m.view_time ? m.view_time : 1, m.origin, m.dir};
         // What stopped the bullet in the shooter's game stops it here, with a body's width to
         // spare: the server has no map, so a wall is only known to the game that drew it.
         const float range = m.reach_dm ? std::min(cfg.fire_range, static_cast<float>(m.reach_dm) * 0.1f + 1.0f) : cfg.fire_range;
@@ -1213,7 +1275,8 @@ struct Server::Impl final : ScriptApi {
         if (m.kind == ShotKind::Flying) {
             if (now - c.projectile_us < 30'000) { stats.rate_limited++; return; }
             c.projectile_us = now;
-            if ((m.pos - c.b.pos).length2() <= 150.0f * 150.0f) {
+            // A thing starts its flight at the hand that threw it, and is not heard of first far off.
+            if ((m.pos - c.b.pos).length2() <= (flew ? 150.0f * 150.0f : 30.0f * 30.0f)) {
                 if (!flew) flew = &*std::min_element(std::begin(c.flew), std::end(c.flew), [](const auto& a, const auto& b) { return a.us < b.us; });
                 *flew = {m.pid, m.pos, now};
             }
@@ -1227,7 +1290,8 @@ struct Server::Impl final : ScriptApi {
         if (shot_count < static_cast<int>(std::size(shots)))
             shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel, 0};
         if (m.kind == ShotKind::Flying) return;
-        const bool flown = flew && now - flew->us < 30'000'000 && (m.pos - flew->pos).length2() <= 60.0f * 60.0f;
+        // It blew where it could have flown to since it was last seen: no faster than anything flies.
+        const bool flown = flew && now - flew->us < 30'000'000 && (m.pos - flew->pos).length() <= std::min(60.0f, 10.0f + 290.0f * static_cast<float>(now - flew->us) * 1e-6f);
         if (flew) flew->us = 0;
         if (m.kind == ShotKind::Exploded && flown) { c.blast_us = now; c.blast_pos = m.pos; } // what it may say this hurt (on_harm)
         if (m.kind != ShotKind::Exploded || !flown || cfg.hit_damage <= 0 || cfg.blast_damage <= 0 || cfg.blast_radius <= 0) return;
@@ -1507,7 +1571,9 @@ struct Server::Impl final : ScriptApi {
     void on_state(Client& c, int slot, Reader& r, uint64_t now) {
         StateMsg m;
         if (!decode(m, r) || m.token != c.token) { stats.bad_packets++; return; }
-        if (!within_rate(c, now)) return;
+        // States have a budget of their own: a burst of anything else (a blast in a crowd, told ped by ped) never freezes the player.
+        if (now - c.state_window_us > 1'000'000) { c.state_window_us = now; c.state_pkts = 0; }
+        if (++c.state_pkts > 250) { stats.rate_limited++; return; }
         c.last_recv_us = now;
         if (c.b.has_state && static_cast<int32_t>(m.seq - c.last_seq) <= 0) return; // old or duplicated
         // Acks free the reliable queue.
@@ -1527,7 +1593,7 @@ struct Server::Impl final : ScriptApi {
         bool ok = m.pos.finite() && m.vel.finite() && std::fabs(m.pos.x) <= kWorldXY && std::fabs(m.pos.y) <= kWorldXY &&
                   std::fabs(m.pos.z) <= kWorldZ && m.vel.length() <= cfg.max_speed * 1.5f;
         bool jump = false;
-        if (ok && c.b.has_state) {
+        if (ok && c.b.has_state && !(m.flags & kFlagAway)) { // (a game that is not running is kept where it was, below)
             // A distance budget: it fills at the speed limit and holds half a second of it,
             // so late or bunched packets pass and a sustained speed above the limit does not.
             // Time that did not advance (the same stamp again) adds nothing.
@@ -1538,7 +1604,8 @@ struct Server::Impl final : ScriptApi {
             if (moved <= budget) c.move_budget = budget - moved;
             // Further than that is a jump (fast travel, a loaded save): once every 2 s, whether
             // the client flagged it or not; its flag can be lost and a cheat would set it anyway.
-            else if (now - c.last_teleport_us > 2'000'000) { c.last_teleport_us = now; c.move_budget = 5.0f; jump = true; }
+            // A game back from a loading screen is where the loading put it.
+            else if (now - c.last_teleport_us > 2'000'000 || (c.away && now - c.away_since_us > 500'000)) { c.last_teleport_us = now; c.move_budget = 5.0f; jump = true; }
             else ok = false;
         }
         if (!ok) { stats.violations++; return; }
@@ -1817,6 +1884,7 @@ struct Server::Impl final : ScriptApi {
                 const bool ent = is_entity(id);
                 int owner = -1;
                 if (ent) {
+                    if (by_sid[id] < 0) return; // gone since the grid was drawn (a script took it away this tick)
                     owner = owner_at(static_cast<size_t>(by_sid[id]));
                     if (owner == vi || (stats.ticks + id) % ent_period != 0) return;
                 } else if (id == vi) return;
@@ -2149,7 +2217,7 @@ void Server::run(const std::atomic<bool>& stop) {
     for (int i = 0; i < d_->cfg.max_players; ++i) d_->drop(i, true, Bye::Closing);
     d_->sock.flush();
     if (d_->script) d_->script->emit("stop");
-    if (!d_->cfg.world_file.empty()) d_->save_world(now_us());
+    if (!d_->cfg.world_file.empty()) d_->save_world(now_us(), true);
 }
 
 } // namespace mp

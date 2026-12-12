@@ -195,6 +195,7 @@ uint64_t g_parked_at_us = 0;
 // id the server has for it (learned a second into driving it, so the id is this car's).
 struct OwnCar { Entity e; uint16_t sid = mp::kNoLink; } g_own;
 Entity g_drive_e, g_my_car;
+int g_quiet = -1; // 1: trains, boats and cops are switched off here (another game's street)
 uint64_t g_drive_us = 0;
 // Between holders (its driver's puppet went, the parked entry is a moment away): kept by id
 // for two seconds, for whoever shows it next.
@@ -422,7 +423,7 @@ void remove_puppet(uint16_t id, uint64_t now = 0) {
     Puppet& pu = it->second;
     delete_entity(pu.driver);
     if (mp::is_entity(id) && pu.stands) let_go(id, pu.body, pu.body_model, now);
-    else delete_entity(pu.body);
+    else if (!(pu.body == g_my_car)) delete_entity(pu.body); // not from under us: a car whose wheel we took stays
     let_go(pu.car_sid, pu.car, pu.car_model, now);
     g_puppets.erase(it);
     if (g_spawning == id) g_spawning = -2; // its creation is still running: what comes out is deleted
@@ -1557,6 +1558,12 @@ void frame() {
             g_loose.clear();
             if (g_weather_forced) { native::CLEAR_WEATHER_TYPE_PERSIST(); g_weather_forced = false; } // the weather is the game's own again
             if (g_mission_flag_set) { native::SET_MISSION_FLAG(0); g_mission_flag_set = false; }       // and so are its missions
+            if (g_quiet == 1) { // and its trains, boats and police
+                if (g_can.trains) native::SET_RANDOM(native::kRandomTrains, true);
+                if (g_can.boats) native::SET_RANDOM(native::kRandomBoats, true);
+                if (g_can.cops) native::SET_RANDOM(native::kRandomCops, true);
+            }
+            g_quiet = -1;
             g_was_connected = false;
             g_retry_at_us = now + (g_core->rejected() ? 5'000'000 : why == mp::Bye::Kicked ? 65'000'000 : why == mp::Bye::Banned ? 600'000'000 : 500'000);
         }
@@ -1840,9 +1847,8 @@ void frame() {
         for (int k = 0; k < mp::kMissionK0; ++k) { Mine& m = g_mine[k]; uint8_t gen = m.gen; m = Mine{}; m.gen = gen; } // a mission's things stay listed
     }
     if (g_cfg.street && g_cfg.quiet_street) { // what else this game would put on a street that is another's
-        static int quiet = -1;
-        if (quiet != int(!authority)) {
-            quiet = int(!authority);
+        if (g_quiet != int(!authority)) {
+            g_quiet = int(!authority);
             if (g_can.trains) native::SET_RANDOM(native::kRandomTrains, authority);
             if (g_can.boats) native::SET_RANDOM(native::kRandomBoats, authority);
             if (g_can.cops) native::SET_RANDOM(native::kRandomCops, authority);
@@ -1914,7 +1920,12 @@ void frame() {
                 if ((mp::Vec3{c.x, c.y, c.z} - at).length2() > 0.25f || std::fabs(mp::wrap_angle(native::GET_ENTITY_HEADING(pu.body) - h)) > 0.1f) place_vehicle(pu.body, r, at, h, fresh);
                 continue;
             }
+            if (pu.body == my_car) continue; // we took its wheel: it is ours to drive, not pulled along its old road
             place_vehicle(pu.body, r, at, h, fresh, &pu);
+            if (pu.driver.valid() && now >= pu.check_us) { // once a second: a driver the game took away is asked for again
+                pu.check_us = now + 1'000'000;
+                if (!native::DOES_ENTITY_EXIST(pu.driver)) pu.driver = Entity{};
+            }
             if (r.meta.model2 && !pu.driver.valid()) want(id, Part::Driver, r.meta.model2, at, h, now);
             else if (!r.meta.model2 && pu.driver.valid()) delete_entity(pu.driver);
             continue;
@@ -2058,11 +2069,12 @@ void frame() {
         }
         g_use_down = down;
     }
+    const uint64_t worked_us = mp::now_us() - now; // before the drawing: its cost is the screen's size, not the street's
     draw_scene(me, pos, now);
     // What all this cost the game's frame, smoothed. Over the budget: street life is shown
     // less far; well under it: further again.
     {
-        const float ms = static_cast<float>(mp::now_us() - now) * 1e-3f;
+        const float ms = static_cast<float>(worked_us) * 1e-3f;
         g_frame_ms += (ms - g_frame_ms) * 0.05f;
         g_frame_max_ms = std::max(g_frame_max_ms, ms);
         if (now >= g_next_budget_us) {

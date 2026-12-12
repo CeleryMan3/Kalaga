@@ -266,10 +266,41 @@ Server, bot and plugin must all be from this build. Engine side tested (736 chec
 - Marks are drawn by the overlay with their distance.
 
 **Review (independent read of the diff), fixed:** the away shield could be renewed and the player could move while away; coming back from away dropped the held things; an away state wiped the player's car details; signals could fill every client's variable table; a world change duplicated the parked car; rocket harm was reported as a bullet and refused; the steering push was unbounded; an unreliable loading native could flap; Lua ids above 2^32 wrapped; a cut last line in the world file was parsed.
-**Not fixed:** a lost Fire packet makes the harm of that one shot refused; the autosave's fsync runs on the tick thread.
+**Not fixed then, fixed in the second review below:** a lost Fire packet made the harm of that one shot refused; the autosave's fsync ran on the tick thread.
 
 **RAGECOOP has, we still lack:** taking over death and respawn; real aiming tasks and ragdoll bone sync; clothes, weapon components, more vehicle appearance; server-to-client custom events, native calls and file download; exact weather blending; objects and map blips (this build has no known object-creation native; marks are drawn by our overlay instead).
 
 **Still not possible here:** checking shots against the map on the server (it has no map); reading the game's own mission script; running the host's mission in a guest's game.
 
 Benchmark, 100 players, 20 ms RTT (busy machine, generator marked the run invalid): tick p50 3.3 ms, p99 4.6 ms.
+
+## Added 2026-12-12 (second review, still protocol 10)
+
+**Fixed, engine**
+- A shot is sent twice, 20 ms apart; the server takes the first copy it sees and drops the other (it remembers the last four shots it took). One lost packet no longer loses a shot or the harm it did.
+- The world is written by a thread of its own. An admin's `save` and the server stopping still wait for the disk.
+- A script that removes things or moves a player between worlds from inside an event (a mission ending, a player leaving) no longer makes that tick read a record that is gone.
+- A game that reports itself loading is not measured for movement; when it is back it may be anywhere, once.
+- A thrown thing must first be heard of within 30 m of its thrower, and may only blow up where it could have flown to since it was last seen. A client can no longer place an explosion on a player 150 m away.
+- A name in use is its user's: a second player with another key is turned away, and a saved name's key is never replaced.
+- States have a packet budget of their own (250 a second), so a burst of harm reports cannot freeze a player for the others.
+- Whoever takes a mission owner's place after it left is not the mission's owner.
+- Scripts: one instruction budget for a handler and everything it sets off; mark and thing world numbers are range-checked.
+
+**Fixed, plugin**
+- A street car whose wheel we took is not pulled along its old road and not deleted from under us.
+- Trains, boats and police are switched back on when the session ends.
+- The frame budget measures the plugin's work, not the cost of drawing the overlay.
+- A puppet car whose driver the game took away gets a new one.
+- The tick hook's own entry is set before the hook is enabled; after 300 faulted frames the plugin switches itself off and says so.
+
+**Found, not fixed**
+- Taking the wheel of another game's street car does not hand the car over: the owner's game still drives its copy, so the others see two cars. (RAGECOOP hands ownership over.) Needs a server transfer like the one for parked cars.
+- Models asked for are never released: no release native is known for this build.
+- A wrecked or burning car is not shown wrecked in the other games.
+- Cars carry heading and tilt, not full rotation and spin: rolls and bikes look stiff. Getting in and out is a warp, not an animation.
+- The session's host can overwrite any world variable unless a script refuses it in `on("var")`.
+- The overlay window is made on the game's script thread; a host name (not an address) for the server is resolved on the first frame.
+- No voice chat.
+
+Benchmark, 100 players, 20 ms RTT (busy machine, generator marked the run invalid): tick p50 3.3 ms, p99 4.9 ms.

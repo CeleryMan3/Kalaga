@@ -12,6 +12,7 @@ ClientCore::ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send) : cfg_(std
 void ClientCore::send_sealed(const uint8_t* plain, size_t n, size_t prefix) {
     uint8_t out[kMaxDatagram + 64];
     size_t k = seal(sess_, false, plain, n, prefix, out, sizeof out);
+    if (lose_ > 0) { --lose_; return; }
     if (k) send_(out, k);
 }
 
@@ -65,6 +66,11 @@ void ClientCore::harm(uint16_t id, int amount, bool killed, Cause cause) {
 
 void ClientCore::update(uint64_t now) {
     if (state_ == St::Active) {
+        if (fire_again_us_ && now >= fire_again_us_) {
+            uint8_t b[64];
+            if (fire_again_.token == token_) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix);
+            fire_again_us_ = 0;
+        }
         // Street life can stop being heard when we walk away. Use the local clock so a
         // lost snapshot, or a run of them, cannot put off the sweep.
         if (now >= next_replica_sweep_us_) {
@@ -208,7 +214,9 @@ void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, u
     m.token = token_; m.view_time = server_time(now); m.origin = origin; m.dir = dir; m.weapon = weapon;
     if (reach_m > 0 && std::isfinite(reach_m)) m.reach_dm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 10.0f), 1l, 4000l));
     uint8_t b[64];
+    if (fire_again_us_ && fire_again_.token == token_) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix); // the shot before this one, its second time
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+    fire_again_ = m; fire_again_us_ = now + 20'000;
 }
 
 void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32_t weapon, Vec3 pos, Vec3 vel) {

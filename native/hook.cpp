@@ -178,7 +178,10 @@ void stage(int n, const char* what, long long v = 0) {
     if (n < 8 && !said[n]) { said[n] = true; log("tick stage %d: %s (%lld)", n, what, v); }
 }
 
+bool g_fault_off = false; // the frame function faulted too often: it is not called again
+
 void tick_guarded() {
+    if (g_fault_off) return;
     __try {
         stage(0, "the tick native was called, reading the frame counter");
         int64_t frame = call_int(g_frame_count);
@@ -195,6 +198,7 @@ void tick_guarded() {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static int faults = 0;
         if (faults++ < 10) log("frame faulted (0x%08lX)", GetExceptionCode());
+        if (faults == 300) { g_fault_off = true; log("300 frames faulted: the plugin is off until the game restarts"); }
     }
     g_tick_thread = 0;
 }
@@ -249,9 +253,9 @@ DWORD WINAPI start_thread(void*) {
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) { log("MinHook did not start (%s)", MH_StatusToString(st)); return 0; }
     st = MH_CreateHook(target, reinterpret_cast<void*>(&hk_player_ped_id), reinterpret_cast<void**>(&g_orig_player_ped));
+    if (st == MH_OK) g_natives[kPlayerPedId] = reinterpret_cast<void*>(g_orig_player_ped); // our own calls skip our detour (set before the game can run it)
     if (st == MH_OK) st = MH_EnableHook(target);
     if (st != MH_OK) { log("hooking the tick failed (%s)", MH_StatusToString(st)); return 0; }
-    g_natives[kPlayerPedId] = reinterpret_cast<void*>(g_orig_player_ped); // our own calls skip our detour
     log("tick on PLAYER_PED_ID at game+0x%llX", static_cast<unsigned long long>(static_cast<uint8_t*>(target) - g_base));
     g_ready = true;
     return 0;

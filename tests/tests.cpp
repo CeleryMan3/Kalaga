@@ -2279,6 +2279,30 @@ static void test_health() {
 
 // The console: the list of players, a line of text to everyone, kick (not let back in at
 // once), ban (kept in a file, read again by the next run), unban.
+// A shot goes out twice: the server counts it once, and still hears it when the first copy is lost.
+static void test_fire_twice() {
+    Rig r(5000, [](ServerConfig& c) { c.hit_damage = 30; c.regen_after_ms = 60000; });
+    Vec3 p[2] = {{10, 10, 0}, {20, 10, 0}};
+    auto run = [&](int ms) {
+        uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            for (int i = 0; i < 2; ++i) { r.io(i); r.c[i].core->send_state(now_us(), p[i], {}, 0, 0); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    run(400);
+    CHECK(r.c[0].core->connected() && r.c[1].core->health() == 100);
+    r.c[0].core->send_fire(now_us(), p[0], {1, 0, 0});
+    run(200);
+    CHECK(r.c[1].core->health() == 70); // both copies arrived: one hit
+    r.c[0].core->lose_next(1);
+    r.c[0].core->send_fire(now_us(), p[0], {1, 0, 0});
+    run(200);
+    CHECK(r.c[1].core->health() == 40); // the first was lost: the second is the shot
+    const ServerStats& st = r.finish();
+    CHECK(st.shots == 2 && st.hits == 2 && st.rate_limited == 0);
+}
+
 static void test_admin() {
     const std::string ban_file = temp_dir() + "/bans";
     {
@@ -2513,6 +2537,7 @@ int main() {
     test_ids_health_mission();
     test_blast();
     test_away_worlds_marks();
+    test_fire_twice();
     test_mission_removals_under_budget();
     test_metadata_first_copy_lost();
     test_sync2_wire();
