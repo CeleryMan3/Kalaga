@@ -7,6 +7,7 @@
 #pragma once
 #include "types.hpp"
 
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -20,6 +21,7 @@ struct SavedPlayer {
     int health = 100;
     double seconds = 0;     // played in all
     uint64_t last_seen = 0; // unix time
+    std::string owner;      // the key (hex) of the player this name's record belongs to; empty: whoever uses the name
 };
 
 struct World {
@@ -68,8 +70,10 @@ struct World {
             if (kind == "player") {
                 SavedPlayer p;
                 unsigned long long seen = 0;
-                if (std::sscanf(val.c_str(), "%f %f %f %f %d %lf %llu", &p.pos.x, &p.pos.y, &p.pos.z, &p.heading, &p.health, &p.seconds, &seen) == 7 && p.pos.finite() && players.size() < kMaxPlayers && !key.empty() && key.size() <= 20) {
+                char owner[65] = "";
+                if (std::sscanf(val.c_str(), "%f %f %f %f %d %lf %llu %64[0-9a-f]", &p.pos.x, &p.pos.y, &p.pos.z, &p.heading, &p.health, &p.seconds, &seen, owner) >= 7 && p.pos.finite() && players.size() < kMaxPlayers && !key.empty() && key.size() <= 20) {
                     p.last_seen = seen;
+                    if (std::strlen(owner) == 64) p.owner = owner;
                     players[key] = p;
                 }
             } else if (kind == "var") { if (vars.size() < 64) vars[key] = val; }
@@ -85,8 +89,8 @@ struct World {
         if (!f) return false;
         std::fputs("mpworld 1\n", f);
         for (const auto& [name, p] : players)
-            std::fprintf(f, "player %s %.3f %.3f %.3f %.4f %d %.1f %llu\n", name.c_str(), static_cast<double>(p.pos.x), static_cast<double>(p.pos.y), static_cast<double>(p.pos.z),
-                         static_cast<double>(p.heading), p.health, p.seconds, static_cast<unsigned long long>(p.last_seen));
+            std::fprintf(f, "player %s %.3f %.3f %.3f %.4f %d %.1f %llu%s%s\n", name.c_str(), static_cast<double>(p.pos.x), static_cast<double>(p.pos.y), static_cast<double>(p.pos.z),
+                         static_cast<double>(p.heading), p.health, p.seconds, static_cast<unsigned long long>(p.last_seen), p.owner.empty() ? "" : " ", p.owner.c_str());
         for (const auto& [k, v] : vars) std::fprintf(f, "var %s %s\n", k.c_str(), v.c_str());
         for (const auto& [k, v] : store) std::fprintf(f, "store %s %s\n", escape(k).c_str(), escape(v).c_str());
         bool ok = std::fflush(f) == 0 && !std::ferror(f);

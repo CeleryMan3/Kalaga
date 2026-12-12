@@ -51,12 +51,16 @@ struct ServerStats {
     uint64_t bad_packets = 0, violations = 0, rejected = 0, rate_limited = 0;
     uint64_t records = 0, suppressed = 0; // entity updates sent, and skipped as predictable
     uint64_t bad_auth = 0;                // Connects sealed with the wrong key (wrong password)
-    uint64_t shots = 0, hits = 0;
+    uint64_t shots = 0, hits = 0, shed_shots = 0; // shed: tracers a full line went without
     uint64_t migrations = 0;    // sessions that carried on from a new address
     uint64_t wrong_version = 0; // datagrams of another protocol version (answered with ours)
     uint64_t entity_msgs = 0, entity_records = 0;
     uint64_t deaths = 0, kicks = 0, refused_banned = 0, saves = 0, harms = 0;
+    uint64_t name_taken = 0; // Connects refused: the name's saved record belongs to another player's key
     int peak_players = 0, peak_entities = 0;
+    // Where a tick's time goes, in microseconds summed over all ticks: packets in, the grid,
+    // replication (interest and encoding), shots and the reliable lane, the socket flush.
+    uint64_t phase_us[5] = {};
 };
 
 class Server {

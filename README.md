@@ -72,16 +72,16 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
   session to the address it came from (a NAT rebinding, Wi-Fi to mobile): no reconnect.
 - Versions: a datagram of another protocol version is answered with 4 bytes naming the server's;
   the client reports it ("update the older of the two") instead of timing out in silence.
-- Ids and generations: players are their slot; what a player owns is `1024 + slot * 24 + index`.
+- Ids and generations: players are their slot; what a player owns is `1024 + slot * 64 + index` (indices 0-39 street life, 40-62 what a mission made, 63 the car it left).
   Every record carries a 3-bit generation, so a late record of whoever held an id before is
   dropped. Nothing about a player is sent to a viewer before the viewer has acknowledged its
   introduction (name, generation).
 - Descriptions: what a thing is (ped model, the car a player sits in, whose car, which seat)
   travels with its first record, on every change and every 2 s.
-- The street: a client can list up to 24 pedestrians and vehicles its game owns (`Entities`,
+- The street: a client can list up to 40 street pedestrians and vehicles its game owns (`Entities`,
   ten times a second). They are replicated like players, at a lower rate. Of players within
   80 m of each other only the lowest slot is the *authority* whose list is heard; the server
-  tells each client which it is. In the game the authority shares the 24 things nearest to it
+  tells each client which it is. In the game the authority shares the things nearest to it
   and the others hold their own population at zero and draw the authority's.
 - In the game (`native/plugin.cpp`): remote peds walk on a walk task aimed ahead (the only way
   this build animates legs) while being placed each frame; a player in a car is shown in a car
@@ -165,3 +165,18 @@ Build the server, bots and plugin from this tree.
 - **Name tags.** The plugin projects other players' names within 30 m and checks line of sight when the native is bound. The Windows overlay, native calls, and projectile reporting still need in-game testing under larp/Wine.
 
 Set `visible_shots`, `ped_states`, `vehicle_details`, `chat`, or `name_tags` to `0` in `vicemp.ini` to turn off that feature. All five default on.
+
+## Added 2026-12-12 (protocol 8): the backlog's gaps
+
+Server, bots and plugin must be from this build. Release and ASan + UBSan: 608 checks, 0 failed. `vicemp.dll` cross-builds without warnings. Nothing in the plugin has run in the game yet.
+
+- **Slow ticks after a join: fixed.** A client used to drop every reliable message that came before its turn, so after a join the server resent 16 messages to every client every 100 ms for seconds, and those ticks took 10 to 15 ms. The client now keeps up to 32 early ones and applies them in order. 100 players, 12 street things each: tick p99 4.5 ms (was 13.4), p50 3.2 ms.
+- **Cheaper replication.** Each viewer's entity records are in a flat table instead of a node map, the grid carries positions so out-of-range things cost one read, and street life is looked at on every third tick (it is sent 20 times a second at most).
+- **One outbound budget per player.** Reliable messages go first with at most half a tick's budget, the snapshot gets what is left, tracers are shed first (`shed_shots`).
+- **Shots and walls.** `Fire` carries how far the bullet went in the shooter's own game before the world stopped it (the plugin halves the line of sight along the ray nine times); the server ends the ray there plus one metre. The server has no map, so this stops honest clients shooting through walls; a modified client can still claim a clear line.
+- **Hit shapes by posture.** Standing, behind cover (lower half), on the ground (low and wide), in a seat (what shows above the door).
+- **Chat is answered.** Every `Chat` gets a reliable `ChatResult` (sent, too fast, refused by a script); the client retries for two seconds until it comes and the plugin shows why a line was not sent. An ack of a reliable message that was never sent is a violation.
+- **Saved places belong to a key.** A client may have its own Ed25519 key (`vicemp.id` beside the DLL, made on the first run; `mp-bot --identity HEX`). It signs the handshake; the world file keeps the key with the name, and the same name without that key is refused (`name_taken`). Names saved before this have no key until one is used with them.
+- **Benchmark.** `--busy` adds changing aim and car switches, horns, thrown things and chat lines. Exit code 3: the load generator fell behind; 4: a target was missed. The run prints where a tick's time goes.
+
+Still open from the backlog: testing in the game; server-issued entity ids (ids are still owner slot + index with a 3-bit generation); server-kept NPC health (damage is still passed to the owner's game); mission objectives; real projectiles; more ped and vehicle state; separate reliable lanes; props and markers for scripts.

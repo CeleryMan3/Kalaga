@@ -620,7 +620,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 7);
+    CHECK(kProtocol == 8);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -826,6 +826,8 @@ static void test_sync2() {
     r.c[0].core->send_fire(now_us(), pos[0], {0, 1, 0}); // too far to draw
     run(150);
     CHECK(traces[1] == 2);
+    std::vector<ChatEnd> ends; // the sender is told what became of every line
+    r.c[0].core->set_chat_end_hook([&](ChatEnd how) { ends.push_back(how); });
     CHECK(r.c[0].core->send_chat("stop"));
     run(320);
     CHECK(lines[0].empty() && lines[1].empty());
@@ -835,6 +837,7 @@ static void test_sync2() {
     CHECK(r.c[0].core->send_chat("hi players") && !r.c[0].core->send_chat("queued twice"));
     run(400);
     CHECK(lines[0] == std::vector<std::string>{"r0: hi players"} && lines[1] == lines[0] && r.logged("chat r0 hi players") == 1);
+    CHECK((ends == std::vector<ChatEnd>{ChatEnd::Refused, ChatEnd::TooFast, ChatEnd::Sent}));
 
     details[0].ped = kPedArmed;
     run(200);
@@ -926,6 +929,30 @@ struct SealedRig {
     }
 };
 
+static void test_reliable_reorder() {
+    // The server sends several reliable messages at once and a network may shuffle them:
+    // the early ones are kept, everything is applied once and in order.
+    SealedRig r;
+    std::string got;
+    r.core.set_text_hook([&](const std::string& t) { got += t; });
+    auto text = [&](uint16_t id, const char* t) {
+        ReliableMsg m;
+        m.id = id; m.kind = RelKind::Text; m.text = t;
+        r.deliver(encode(m, r.plain, sizeof r.plain));
+    };
+    text(3, "c"); text(2, "b"); text(5, "e"); text(3, "c");
+    CHECK(got.empty());
+    text(1, "a");
+    CHECK(got == "abc");
+    text(2, "b"); text(1, "a"); // late repeats
+    CHECK(got == "abc");
+    text(40, "z"); // too far ahead to keep: the server sends it again
+    text(4, "d");
+    CHECK(got == "abcde");
+    text(6, "f");
+    CHECK(got == "abcdef");
+}
+
 static void test_hit_before_respawn_snapshot() {
     SealedRig r;
     ClientCore& core = r.core;
@@ -1005,6 +1032,53 @@ static void test_harm_after_many_replicas() {
     r.core.harm(id_at(0), 2, false);
     r.core.update(r.now);
     CHECK(packets == 512 * 5 + 2 && latest.id == id_at(0) && latest.total == 3);
+}
+
+// A wall the shooter's game saw stops the bullet on the server too, and a body behind cover,
+// on the ground or in a seat is not the standing capsule.
+static void test_shot_judging() {
+    uint8_t b[128];
+    FireMsg f, back;
+    f.token = 9; f.view_time = 77; f.origin = {1, 2, 3}; f.dir = {0, 1, 0}; f.reach_dm = 123;
+    size_t n = encode(f, 5, b, sizeof b);
+    Reader rd(b + kClientPrefix, n - kClientPrefix);
+    CHECK(decode(back, rd) && back.reach_dm == 123 && back.token == 9);
+    f.reach_dm = 4001;
+    n = encode(f, 5, b, sizeof b);
+    Reader rd2(b + kClientPrefix, n - kClientPrefix);
+    CHECK(!decode(back, rd2));
+
+    Rig r;
+    const Vec3 shooter{}, victim{50, 0, 0};
+    Detail pose;
+    uint8_t vflags = 0;
+    Meta vmeta;
+    auto run = [&](int ms) {
+        uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            r.io(0); r.io(1);
+            r.c[0].core->send_state(now_us(), shooter, {}, 0, 0);
+            r.c[1].core->send_state(now_us(), victim, {}, 0, vflags, vmeta, pose);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    auto fire = [&](float height, float reach) {
+        r.c[0].core->send_fire(now_us(), {0, 0, height}, {1, 0, 0}, reach);
+        run(150);
+        return r.c[1].core->health();
+    };
+    run(450);
+    CHECK(fire(0, 30.0f) == 100);  // a wall at 30 m: the body at 50 m is behind it
+    CHECK(fire(0, 49.2f) == 80);   // the game's ray ended on the body itself
+    CHECK(fire(0.6f, 0) == 60);    // no reach given: the whole range, a standing body
+    pose.ped = kPedCover; run(300);
+    CHECK(fire(0.6f, 0) == 60);    // over the head of one behind cover
+    CHECK(fire(-0.5f, 0) == 40);   // and into what still shows
+    pose.ped = kPedRagdoll; run(300);
+    CHECK(fire(0.3f, 0) == 40);    // over one lying on the ground
+    CHECK(fire(-0.7f, 0) == 20);
+    const ServerStats& st = r.finish();
+    CHECK(st.shots == 7 && st.hits == 4 && st.violations == 0);
 }
 
 static void test_shot_across_teleport() {
@@ -1713,9 +1787,52 @@ static void test_world() {
     World w, back;
     w.store["a key"] = "line1\nline2 \\ \x01 end"; // a newline, a backslash, a control byte
     w.vars["k"] = "v v";
-    w.players["p"] = SavedPlayer{{1, 2, 3}, 0.5f, 80, 12.5, 99};
+    w.players["p"] = SavedPlayer{{1, 2, 3}, 0.5f, 80, 12.5, 99, std::string(64, 'c')};
+    w.players["q"] = SavedPlayer{{4, 5, 6}, 0, 100, 1, 7, {}};
     const std::string wf = temp_dir() + "/w2";
     CHECK(w.save(wf) && back.load(wf) && back.store == w.store && back.vars == w.vars && back.players.count("p") && back.players["p"].health == 80 && back.players["p"].last_seen == 99);
+    CHECK(back.players["p"].owner == std::string(64, 'c') && back.players.count("q") && back.players["q"].owner.empty());
+}
+
+// A name's saved place belongs to the key that first used it: the same name without that
+// key, or with another, is not let in; the key itself comes back to where it left.
+static void test_identity() {
+    uint8_t seed[32] = {7}, pub[32], sig[64];
+    const uint8_t text[5] = {1, 2, 3, 4, 5};
+    id_public(pub, seed);
+    id_sign(sig, seed, text, sizeof text);
+    CHECK(id_check(sig, pub, text, sizeof text));
+    sig[3] ^= 1;
+    CHECK(!id_check(sig, pub, text, sizeof text));
+
+    const std::string wf = temp_dir() + "/w-id";
+    std::remove(wf.c_str());
+    Rig r(5000, [&](ServerConfig& sc) { sc.world_file = wf; });
+    const std::string key_a(64, 'a'), key_b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    auto join = [&](int i, const std::string& identity) {
+        ClientConfig cc;
+        cc.name = "keeper"; cc.identity = identity;
+        UdpSocket* s = &r.c[i].sock;
+        Addr a = r.sa;
+        r.c[i].core = std::make_unique<ClientCore>(cc, 7000 + static_cast<uint64_t>(now_us() & 0xFFFF), [s, a](const uint8_t* d, size_t n) { s->send(d, n, a); });
+        uint64_t until = now_us() + 600'000;
+        while (now_us() < until && !r.c[i].core->connected() && !r.c[i].core->rejected()) {
+            r.io(i);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return r.c[i].core->connected();
+    };
+    CHECK(join(0, key_a));
+    for (int n = 0; n < 40; ++n) { r.io(0); r.c[0].core->send_state(now_us(), {30, 40, 5}, {}, 0, 0); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+    r.c[0].core->disconnect();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(!join(1, "") && r.c[1].core->rejected());    // the name alone is not enough
+    CHECK(!join(1, key_b) && r.c[1].core->rejected()); // nor is another key
+    CHECK(join(0, key_a));
+    const ServerStats& st = r.finish();
+    CHECK(st.name_taken == 2);
+    World back;
+    CHECK(back.load(wf) && back.players.count("keeper") && back.players["keeper"].owner.size() == 64);
 }
 
 // Lua scripts: events in, the server's functions out; a script cannot reach the file
@@ -1818,10 +1935,13 @@ int main() {
     test_hit_before_respawn_snapshot();
     test_snapshot_wrap_and_expiry();
     test_harm_after_many_replicas();
+    test_reliable_reorder();
     test_shot_across_teleport();
+    test_shot_judging();
     test_health();
     test_admin();
     test_world();
+    test_identity();
     test_script();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

@@ -32,6 +32,10 @@
 // carries the visuals of accepted Fire and Projectile messages. C->S Chat asks to broadcast
 // a Text line. A Hit gives the damage scored and the victim's life, which changes on respawn.
 //
+// Protocol 8: Fire says how far the shooter's own game let the bullet go before the world
+// stopped it (the server has no map: a wall is only known to a game), and the server judges
+// a shot against the victim's posture. A reliable ChatResult answers every Chat.
+//
 // Sealed client messages carry the player's slot in clear after the header, so the
 // server finds the session by slot, not by address: a client whose address changes
 // (a NAT rebinding, Wi-Fi to mobile) just carries on.
@@ -48,7 +52,7 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 7;
+constexpr uint8_t kProtocol = 8;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
@@ -61,8 +65,10 @@ constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Projectile);
 // Var: the world variable `name` is now `text` (the time of day, the weather, whatever a script keeps).
 // Harm (to the owner only): the ped at the owner's index `player` lost `value` health in another
 // player's game (kHarmKill: it was killed there); `other` is harm_who(attacker, the owner's gen).
-enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6 };
-constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::Harm);
+// ChatResult (to the sender only): what became of its Chat number `other` (the low 16 bits): `value` is a ChatEnd.
+enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7 };
+constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::ChatResult);
+enum class ChatEnd : uint8_t { Sent = 0, TooFast = 1, Refused = 2, NoAnswer = 3 }; // NoAnswer: never sent, the client's own verdict
 constexpr uint8_t kHarmKill = 255;
 constexpr uint16_t kHarmKilled = 0xFFFF; // in a Harm message's total
 inline uint16_t harm_who(int attacker, uint8_t owner_gen) { return static_cast<uint16_t>((attacker & 0x0FFF) | ((owner_gen & 15) << 12)); }
@@ -132,7 +138,14 @@ struct Meta {
 constexpr size_t kMetaSize = 8 + 8 + 2 + 1 + 1;
 
 struct ChallengeMsg { uint64_t nonce = 0, cookie = 0; uint8_t server_pub[32] = {}; };
-struct ConnectMsg { uint64_t nonce = 0, cookie = 0; uint8_t client_pub[32] = {}; std::string name; };
+// has_id: the player's own key and its signature over id_text() of this very handshake,
+// so the proof cannot be lifted into another one.
+struct ConnectMsg { uint64_t nonce = 0, cookie = 0; uint8_t client_pub[32] = {}; std::string name; bool has_id = false; uint8_t id_pub[32] = {}, id_sig[64] = {}; };
+constexpr size_t kIdText = 6 + 32 + 32 + 8;
+inline void id_text(uint8_t out[kIdText], const uint8_t server_pub[32], const uint8_t client_pub[32], uint64_t nonce) {
+    std::memcpy(out, "mp-id1", 6); std::memcpy(out + 6, server_pub, 32); std::memcpy(out + 38, client_pub, 32);
+    for (int i = 0; i < 8; ++i) out[70 + i] = static_cast<uint8_t>(nonce >> (8 * i));
+}
 constexpr size_t kPrefix = 4;                       // what stays readable in a sealed message: the header,
 constexpr size_t kClientPrefix = 4 + 2;             // from a client also its slot,
 constexpr size_t kConnectPrefix = 4 + 8 + 8 + 32;   // and in Connect the key exchange instead
@@ -209,6 +222,7 @@ struct FireMsg {
     uint32_t token = 0;
     uint64_t view_time = 0; // server time of the picture the shooter aimed at
     Vec3 origin, dir;
+    uint16_t reach_dm = 0; // decimetres to what the bullet hit in the shooter's game (0: it did not look)
 };
 
 constexpr size_t kMaxChat = kMaxText - kMaxName - 2; // room in Text for the name and ": "
@@ -275,9 +289,15 @@ inline size_t encode(const ChallengeMsg& m, uint8_t* b, size_t cap) { Writer w(b
 inline bool decode(ChallengeMsg& m, Reader& r) { m.nonce = r.u64(); m.cookie = r.u64(); r.bytes(m.server_pub, 32); return r.ok(); }
 
 // Connect: the first kConnectPrefix bytes are the clear part, the name is the sealed part.
-inline size_t encode(const ConnectMsg& m, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, Msg::Connect); w.u64(m.nonce); w.u64(m.cookie); w.bytes(m.client_pub, 32); w.str(m.name); return w.size(); }
+inline size_t encode(const ConnectMsg& m, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, Msg::Connect); w.u64(m.nonce); w.u64(m.cookie); w.bytes(m.client_pub, 32); w.str(m.name); w.u8(m.has_id ? 1 : 0); if (m.has_id) { w.bytes(m.id_pub, 32); w.bytes(m.id_sig, 64); } return w.size(); }
 inline bool decode_connect_clear(ConnectMsg& m, Reader& r) { m.nonce = r.u64(); m.cookie = r.u64(); r.bytes(m.client_pub, 32); return r.ok(); }
-inline bool decode_connect_name(ConnectMsg& m, Reader& r) { m.name = r.str(kMaxName); return r.ok() && valid_name(m.name); }
+inline bool decode_connect_name(ConnectMsg& m, Reader& r) {
+    m.name = r.str(kMaxName);
+    const uint8_t has = r.u8();
+    m.has_id = has == 1;
+    if (m.has_id) { r.bytes(m.id_pub, 32); r.bytes(m.id_sig, 64); }
+    return r.ok() && has <= 1 && !r.left() && valid_name(m.name);
+}
 
 inline size_t encode(const WelcomeMsg& m, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin(w, Msg::Welcome); w.u16(m.id); w.u32(m.token); w.u16(m.tick_rate); w.u64(m.server_time);
@@ -466,13 +486,13 @@ inline bool decode(ReliableMsg& m, Reader& r) {
 
 inline size_t encode(const FireMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin_client(w, Msg::Fire, slot); w.u32(m.token); w.u64(m.view_time);
-    w.f32(m.origin.x); w.f32(m.origin.y); w.f32(m.origin.z); w.f32(m.dir.x); w.f32(m.dir.y); w.f32(m.dir.z);
+    w.f32(m.origin.x); w.f32(m.origin.y); w.f32(m.origin.z); w.f32(m.dir.x); w.f32(m.dir.y); w.f32(m.dir.z); w.u16(m.reach_dm);
     return w.size();
 }
 inline bool decode(FireMsg& m, Reader& r) {
     m.token = r.u32(); m.view_time = r.u64();
-    m.origin.x = r.f32(); m.origin.y = r.f32(); m.origin.z = r.f32(); m.dir.x = r.f32(); m.dir.y = r.f32(); m.dir.z = r.f32();
-    return r.ok() && r.left() == 0;
+    m.origin.x = r.f32(); m.origin.y = r.f32(); m.origin.z = r.f32(); m.dir.x = r.f32(); m.dir.y = r.f32(); m.dir.z = r.f32(); m.reach_dm = r.u16();
+    return r.ok() && r.left() == 0 && m.reach_dm <= 4000;
 }
 
 inline bool world_pos(Vec3 p) {

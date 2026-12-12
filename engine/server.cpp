@@ -132,6 +132,65 @@ struct View {
     uint16_t intro = 0;
 };
 
+// What one viewer was told about the entities near it, by id. Open addressing over a flat
+// array: this is looked up for every entity in range of every viewer on every tick, and a
+// node-based map spent most of the tick chasing pointers.
+class ViewMap {
+public:
+    bool empty() const { return n_ == 0; }
+    size_t size() const { return n_; }
+    void clear() { std::fill(keys_.begin(), keys_.end(), kNone); n_ = 0; }
+    View* find(uint16_t id) {
+        if (!n_) return nullptr;
+        for (size_t i = home(id);; i = (i + 1) & mask_) {
+            if (keys_[i] == id) return &vals_[i];
+            if (keys_[i] == kNone) return nullptr;
+        }
+    }
+    View& operator[](uint16_t id) {
+        if ((n_ + 1) * 2 > keys_.size()) grow();
+        for (size_t i = home(id);; i = (i + 1) & mask_) {
+            if (keys_[i] == id) return vals_[i];
+            if (keys_[i] == kNone) { keys_[i] = id; vals_[i] = View{}; ++n_; return vals_[i]; }
+        }
+    }
+    void erase(uint16_t id) {
+        if (!n_) return;
+        size_t i = home(id);
+        while (keys_[i] != id) { if (keys_[i] == kNone) return; i = (i + 1) & mask_; }
+        // Close the gap, so a probe never stops short of what lies past it.
+        for (size_t j = (i + 1) & mask_; keys_[j] != kNone; j = (j + 1) & mask_) {
+            const size_t h = home(keys_[j]);
+            if (((j - h) & mask_) >= ((j - i) & mask_)) { keys_[i] = keys_[j]; vals_[i] = vals_[j]; i = j; }
+        }
+        keys_[i] = kNone;
+        --n_;
+    }
+    // Drops what `stale` says of. (One moved into a place already passed is found next time.)
+    template <class F> void sweep(F stale) {
+        for (size_t i = 0; i < keys_.size(); ++i)
+            while (keys_[i] != kNone && stale(vals_[i])) erase(keys_[i]);
+    }
+
+private:
+    static constexpr uint16_t kNone = 0xFFFF; // no entity has this id (messages.hpp: kNoLink)
+    size_t home(uint16_t id) const { return (static_cast<size_t>(id) * 0x9E37u >> 4) & mask_; }
+    void grow() {
+        std::vector<uint16_t> ok(keys_.empty() ? 64 : keys_.size() * 2, kNone);
+        std::vector<View> ov(ok.size());
+        ok.swap(keys_); ov.swap(vals_);
+        mask_ = keys_.size() - 1; n_ = 0;
+        for (size_t i = 0; i < ok.size(); ++i) if (ok[i] != kNone) (*this)[ok[i]] = ov[i];
+    }
+    std::vector<uint16_t> keys_;
+    std::vector<View> vals_;
+    size_t mask_ = 0, n_ = 0;
+};
+
+// Where something stood at the start of the tick: the grid holds these, so finding what is
+// in range of a viewer reads one small array and not every body.
+struct Spot { Vec3 pos; uint16_t id; };
+
 struct Past { uint64_t t_us = 0; Vec3 pos, vel; bool jump = false; };
 constexpr size_t kHistory = 64; // about a second of accepted states
 
@@ -141,6 +200,7 @@ struct Client {
     uint32_t token = 0;
     uint64_t nonce = 0;
     std::string name;
+    std::string ident;       // its own key, proven at Connect (hex; empty: it gave none)
     uint64_t last_recv_us = 0;
     Body b; // newest accepted state
     uint32_t last_seq = 0;
@@ -171,6 +231,7 @@ struct Client {
     bool authority = false;   // its game populates the street around it (see tick)
     uint64_t delay_us = 0;    // how long its packets take to get here, smoothed: taken as the way back too
     int owned_n = 0;
+    size_t tick_bytes = 0;    // sent to it this tick, of every kind: one budget (see tick)
     // health (see ServerConfig)
     int health = 100;
     uint8_t life = 0;
@@ -235,8 +296,8 @@ struct Server::Impl final : ScriptApi {
     std::vector<uint8_t> owned_gen;                         // the same index: outlives the Owned in it
     std::vector<Tomb> tombs;                                // entities removed in the last half second
     std::vector<View> views;                                // players: [viewer * max + target]
-    std::vector<std::unordered_map<uint16_t, View>> eviews; // entities, by viewer: only those it has near
-    std::unordered_map<uint64_t, std::vector<uint16_t>> grid;
+    std::vector<ViewMap> eviews;                            // entities, by viewer: only those it has near
+    std::unordered_map<uint64_t, std::vector<Spot>> grid;
     std::vector<Cand> eligible;
     Shot shots[128]; // accepted since the last tick
     int shot_count = 0;
@@ -326,7 +387,11 @@ struct Server::Impl final : ScriptApi {
         return true;
     }
 
-    void send_sealed(Client& c, const uint8_t* plain, size_t n) { send(out, seal(c.sess, true, plain, n, kPrefix, out, sizeof out), c.addr); }
+    void send_sealed(Client& c, const uint8_t* plain, size_t n) {
+        const size_t k = seal(c.sess, true, plain, n, kPrefix, out, sizeof out);
+        c.tick_bytes += k;
+        send(out, k, c.addr);
+    }
     void send_sealed_to(Client& c, const uint8_t* plain, size_t n, const Addr& to) { send(out, seal(c.sess, true, plain, n, kPrefix, out, sizeof out), to); }
 
     uint16_t queue_rel(Client& c, RelKind kind, uint16_t player, std::string_view name, uint16_t other = 0, uint8_t value = 0,
@@ -382,6 +447,7 @@ struct Server::Impl final : ScriptApi {
         p.pos = c.b.pos; p.heading = c.b.heading; p.health = c.dead ? 0 : c.health;
         p.seconds += static_cast<double>(now - std::min(now, c.joined_us)) * 1e-6;
         p.last_seen = wall_us() / 1'000'000;
+        if (!c.ident.empty()) p.owner = c.ident;
         world_dirty = true;
     }
     bool save_world(uint64_t now) {
@@ -396,6 +462,7 @@ struct Server::Impl final : ScriptApi {
             p.pos = c.b.pos; p.heading = c.b.heading; p.health = c.dead ? 0 : c.health;
             p.seconds += static_cast<double>(now - std::min(now, c.joined_us)) * 1e-6;
             p.last_seen = wall_us() / 1'000'000;
+            if (!c.ident.empty()) p.owner = c.ident;
         }
         if (!w.save(cfg.world_file)) { logf("could not write the world to %s", cfg.world_file.c_str()); return false; }
         world_dirty = false;
@@ -670,6 +737,20 @@ struct Server::Impl final : ScriptApi {
         if (!n) { stats.bad_auth++; auth_fails++; auth_fails_by_ip[ip_key(from)]++; return; } // a different key: the wrong password
         Reader rn(plain + kConnectPrefix, n - kConnectPrefix);
         if (!decode_connect_name(m, rn)) { stats.bad_packets++; return; }
+        std::string ident;
+        if (m.has_id) {
+            uint8_t text[kIdText];
+            id_text(text, pk, m.client_pub, m.nonce);
+            if (!id_check(m.id_sig, m.id_pub, text, sizeof text)) { stats.bad_packets++; return; }
+            ident = to_hex(m.id_pub, 32);
+        }
+        // A name whose saved record belongs to a key is that key's alone.
+        if (auto sp = world.players.find(m.name); sp != world.players.end() && !sp->second.owner.empty() && sp->second.owner != ident) {
+            stats.rejected++; stats.name_taken++;
+            Writer w(buf, sizeof buf); begin(w, Msg::Reject);
+            send(out, seal(fresh, true, buf, w.size(), kPrefix, out, sizeof out), from);
+            return;
+        }
         int slot = -1;
         bool joined = false;
         auto it = by_addr.find(from);
@@ -688,7 +769,7 @@ struct Server::Impl final : ScriptApi {
             }
             Client& c = clients[static_cast<size_t>(slot)];
             c = Client{};
-            c.active = true; c.addr = from; c.nonce = m.nonce; c.name = m.name;
+            c.active = true; c.addr = from; c.nonce = m.nonce; c.name = m.name; c.ident = ident;
             c.sess = fresh;
             c.token = static_cast<uint32_t>(rng()) | 1u;
             c.last_recv_us = now;
@@ -744,7 +825,10 @@ struct Server::Impl final : ScriptApi {
         Vec3 from;
         if (!position_at(c, t, from) || (m.origin - from).length2() > 25.0f) { stats.violations++; return; } // not fired from where the shooter was
         stats.shots++;
-        Vec3 end = m.origin + dir * cfg.fire_range;
+        // What stopped the bullet in the shooter's game stops it here, with a body's width to
+        // spare: the server has no map, so a wall is only known to the game that drew it.
+        const float range = m.reach_dm ? std::min(cfg.fire_range, static_cast<float>(m.reach_dm) * 0.1f + 1.0f) : cfg.fire_range;
+        Vec3 end = m.origin + dir * range;
         int best = -1;
         float best_s = 2.0f;
         for (int i = 0; i < cfg.max_players; ++i) {
@@ -752,13 +836,19 @@ struct Server::Impl final : ScriptApi {
             if (i == slot || !o.active || !o.b.has_state || o.dead) continue;
             Vec3 p;
             if (!position_at(o, t, p)) continue;
-            float reach = cfg.fire_range + 2.0f;
+            float reach = range + 2.0f;
             if ((p - m.origin).length2() > reach * reach) continue;
             float s;
-            // A standing body: a 1.8 m tall capsule, 0.4 m in radius, around the reported position.
-            if (segments_within(m.origin, end, {p.x, p.y, p.z - 0.9f}, {p.x, p.y, p.z + 0.9f}, 0.4f, s) && s < best_s) { best_s = s; best = i; }
+            // A body is a capsule around the reported position (its middle): standing, 1.8 m tall
+            // and 0.4 m in radius; behind cover, the lower half; on the ground, low and wide;
+            // in a seat, what shows above the door.
+            float lo = -0.9f, hi = 0.9f, rad = 0.4f;
+            if (o.b.flags & kFlagVehicle) { lo = -0.4f; hi = 0.6f; rad = 0.45f; }
+            else if (o.b.detail.ped & kPedRagdoll) { lo = -0.9f; hi = -0.5f; rad = 0.6f; }
+            else if (o.b.detail.ped & kPedCover) { hi = 0.0f; }
+            if (segments_within(m.origin, end, {p.x, p.y, p.z + lo}, {p.x, p.y, p.z + hi}, rad, s) && s < best_s) { best_s = s; best = i; }
         }
-        const float reach = std::min(cfg.fire_range * (best < 0 ? 1.0f : best_s), 400.0f);
+        const float reach = std::min(range * (best < 0 ? 1.0f : best_s), 400.0f);
         if (cfg.fire_range > 0)
             shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, m.origin, dir, static_cast<uint16_t>(std::max(1.0f, std::round(reach * 10.0f)))};
         if (best < 0) return;
@@ -792,9 +882,12 @@ struct Server::Impl final : ScriptApi {
         if (!within_rate(c, now) || !c.b.has_state) return;
         if (c.chat_seq && static_cast<int32_t>(m.seq - c.chat_seq) <= 0) return;
         c.chat_seq = m.seq; // a retry has the same outcome, including a script's veto
-        if (now - c.last_chat_us < 1'000'000 || now - last_chat_us < 125'000) { stats.rate_limited++; return; }
+        // The sender is always told what became of the line, on the reliable lane.
+        auto result = [&](ChatEnd how) { queue_rel(c, RelKind::ChatResult, 0, "", static_cast<uint16_t>(m.seq), static_cast<uint8_t>(how)); };
+        if (now - c.last_chat_us < 1'000'000 || now - last_chat_us < 125'000) { stats.rate_limited++; result(ChatEnd::TooFast); return; }
         c.last_chat_us = last_chat_us = now;
-        if (script && script->emit("chat", {slot, m.text}) == -1) return;
+        if (script && script->emit("chat", {slot, m.text}) == -1) { result(ChatEnd::Refused); return; }
+        result(ChatEnd::Sent);
         char line[kMaxText];
         const size_t prefix = c.name.size() + 2;
         std::memcpy(line, c.name.data(), prefix - 2);
@@ -806,9 +899,11 @@ struct Server::Impl final : ScriptApi {
 
     // Batch visuals for each viewer on the tick. Only the server gives a shot
     // its shooter and generation. The receiver cannot mistake this for a scoring event.
-    void relay_shots(int viewer) {
+    void relay_shots(int viewer, size_t budget) {
         const Client& v = clients[static_cast<size_t>(viewer)];
         if (!v.b.has_state || !shot_count) return;
+        // Tracers are the first thing a full line goes without.
+        auto fits = [&](int count) { return v.tick_bytes + kPrefix + 1 + static_cast<size_t>(count) * kShotSize + kSealOverhead <= budget; };
         ShotsMsg m;
         const float range = std::min(cfg.interest_radius, 120.0f);
         for (int i = 0; i < shot_count; ++i) {
@@ -817,6 +912,7 @@ struct Server::Impl final : ScriptApi {
             if (s.shooter == viewer || !who.active || who.b.gen != s.gen || ((s.reach_dm ? s.origin : who.b.pos) - v.b.pos).length2() > range * range) continue;
             const View& vw = views[static_cast<size_t>(viewer) * cfg.max_players + s.shooter];
             if (vw.wait_intro && !v.rel.empty() && static_cast<int16_t>(v.rel_ack - vw.intro) < 0) continue;
+            if (!fits(m.count + 1)) { stats.shed_shots++; continue; }
             m.shots[m.count++] = s;
             if (m.count == kMaxShotsPerMsg) {
                 send_sealed(clients[static_cast<size_t>(viewer)], buf, encode(m, buf, sizeof buf));
@@ -919,6 +1015,7 @@ struct Server::Impl final : ScriptApi {
         c.last_recv_us = now;
         if (c.b.has_state && static_cast<int32_t>(m.seq - c.last_seq) <= 0) return; // old or duplicated
         // Acks free the reliable queue.
+        if (static_cast<int16_t>(m.rel_ack - static_cast<uint16_t>(c.rel_next - 1)) > 0) { stats.violations++; return; } // an ack of what was never sent
         while (!c.rel.empty() && static_cast<int16_t>(m.rel_ack - c.rel.front().id) >= 0) c.rel.pop_front();
         if (static_cast<int16_t>(m.rel_ack - c.rel_ack) > 0) c.rel_ack = m.rel_ack;
         c.echo_client_time = m.client_time;
@@ -1151,6 +1248,8 @@ struct Server::Impl final : ScriptApi {
         return 0;
     }
 
+    size_t tick_budget() const { return static_cast<size_t>(cfg.max_client_kbps) * 125 / static_cast<size_t>(cfg.tick_rate); }
+
     void replicate(int vi, uint64_t now) {
         Client& v = clients[static_cast<size_t>(vi)];
         auto& ev = eviews[static_cast<size_t>(vi)];
@@ -1161,12 +1260,16 @@ struct Server::Impl final : ScriptApi {
             const float tick_rate = static_cast<float>(cfg.tick_rate);
             int reach = static_cast<int>(std::ceil(r / cfg.cell_size));
             int cx = static_cast<int>(std::floor(v.b.pos.x / cfg.cell_size)), cy = static_cast<int>(std::floor(v.b.pos.y / cfg.cell_size));
-            auto consider = [&](uint16_t id) {
-                const bool ent = is_entity(id);
-                if (ent ? owner_of(id) == vi : id == vi) return;
-                const Body& t = body(id);
-                float d2 = (t.pos - v.b.pos).length2();
+            // Street life is sent at most 20 times a second, so each entity is only looked at on
+            // every third tick at 60 Hz (which third depends on its id, to spread the work).
+            const uint64_t ent_period = static_cast<uint64_t>(std::max(1, cfg.tick_rate / 20));
+            auto consider = [&](const Spot& spot) {
+                const uint16_t id = spot.id;
+                float d2 = (spot.pos - v.b.pos).length2();
                 if (d2 > r * r) return;
+                const bool ent = is_entity(id);
+                if (ent ? owner_of(id) == vi || (stats.ticks + id) % ent_period != 0 : id == vi) return;
+                const Body& t = body(id);
                 View& intro = players[ent ? owner_of(id) : id];
                 if (intro.wait_intro) {
                     // Not introduced yet. (An empty queue means everything is acknowledged: that holds
@@ -1179,7 +1282,7 @@ struct Server::Impl final : ScriptApi {
                 // Street life mostly waits between sends. Its rate needs only squared distance.
                 const float dist = ent ? 0.0f : std::sqrt(d2);
                 const float rate = ent ? (d2 < 60.0f * 60.0f ? 20.0f : d2 < 200.0f * 200.0f ? 10.0f : 5.0f) : player_rate(v.b, t, dist);
-                vw.acc += rate / tick_rate;
+                vw.acc += ent ? rate * static_cast<float>(ent_period) / tick_rate : rate / tick_rate;
                 if (vw.acc < 1.0f) return;
                 uint8_t why = cfg.send_on_change ? needs_send(vw, t, now, ent ? std::sqrt(d2) : dist, v.delay_us) : 2;
                 if (!why) { vw.acc = 1.0f; stats.suppressed++; return; } // stays due: a change goes out on the tick it happens
@@ -1189,20 +1292,23 @@ struct Server::Impl final : ScriptApi {
                 for (int ti = 0; ti < cfg.max_players; ++ti) {
                     const Client& t = clients[static_cast<size_t>(ti)];
                     if (!t.active) continue;
-                    if (t.b.has_state) consider(static_cast<uint16_t>(ti));
+                    if (t.b.has_state) consider({t.b.pos, static_cast<uint16_t>(ti)});
                     if (t.owned_n > 0)
                         for (int k = 0; k < kMaxOwned; ++k)
-                            if (owned[static_cast<size_t>(ti) * kMaxOwned + k].active) consider(entity_id(ti, k));
+                            if (const Owned& e = owned[static_cast<size_t>(ti) * kMaxOwned + k]; e.active) consider({e.b.pos, entity_id(ti, k)});
                 }
             } else {
                 for (int dx = -reach; dx <= reach; ++dx) for (int dy = -reach; dy <= reach; ++dy) {
                     auto it = grid.find(cell_key(cx + dx, cy + dy));
                     if (it == grid.end()) continue;
-                    for (uint16_t id : it->second) consider(id);
+                    for (const Spot& spot : it->second) consider(spot);
                 }
             }
         }
-        size_t cap = std::clamp<size_t>(static_cast<size_t>(cfg.max_client_kbps) * 125 / cfg.tick_rate, kSnapshotHeaderSize, kMaxDatagram - kSealOverhead);
+        // One budget for everything sent to a client in a tick: what the reliable lane took
+        // just now is not there for the snapshot (the header always goes: it carries health).
+        const size_t budget = tick_budget(), left = budget > v.tick_bytes + kSealOverhead ? budget - v.tick_bytes - kSealOverhead : 0;
+        size_t cap = std::clamp<size_t>(left, kSnapshotHeaderSize, kMaxDatagram - kSealOverhead);
         size_t max_rec = (cap - kSnapshotHeaderSize) / kRecordSize;
         if (eligible.size() > max_rec) {
             std::nth_element(eligible.begin(), eligible.begin() + static_cast<long>(max_rec), eligible.end(),
@@ -1224,13 +1330,13 @@ struct Server::Impl final : ScriptApi {
         if (!ev.empty())
             for (const Tomb& t : tombs) {
                 if (w.left() < kRecordSize || count >= 255) break; // the rest are still due next tick
-                auto it = ev.find(t.id);
-                if (it == ev.end() || !it->second.valid || it->second.gen != t.gen) continue;
+                View* it = ev.find(t.id);
+                if (!it || !it->valid || it->gen != t.gen) continue;
                 EntityRecord e;
-                e.id = t.id; e.gen = t.gen; e.flags = kFlagGone; e.pos = it->second.s.pos; e.heading = it->second.s.heading;
+                e.id = t.id; e.gen = t.gen; e.flags = kFlagGone; e.pos = it->s.pos; e.heading = it->s.heading;
                 encode(e, w);
                 count++;
-                if (++it->second.gone >= 2) ev.erase(it);
+                if (++it->gone >= 2) ev.erase(t.id);
             }
         for (const Cand& cand : eligible) {
             const Body& t = body(cand.id);
@@ -1271,7 +1377,7 @@ struct Server::Impl final : ScriptApi {
         }
         // Entities this viewer has left behind are forgotten, a few viewers per tick.
         if ((stats.ticks + static_cast<uint64_t>(vi)) % 128 == 0)
-            for (auto it = ev.begin(); it != ev.end();) it = now - it->second.seen_us > 3'000'000 ? ev.erase(it) : std::next(it);
+            ev.sweep([&](const View& x) { return now - x.seen_us > 3'000'000; });
         // An empty snapshot still goes out 20 times a second: it carries the clock echo.
         if (count == 0 && stats.ticks % 3 != 0) return;
         v.snap_seq++;
@@ -1332,30 +1438,42 @@ struct Server::Impl final : ScriptApi {
             } else if (second && c.health < 100 && cfg.regen_per_s > 0 && now - std::min(now, c.last_hit_us) > static_cast<uint64_t>(std::max(cfg.regen_after_ms, 0)) * 1000) {
                 c.health = std::min(100, c.health + cfg.regen_per_s);
             }
-            if (c.b.has_state) grid[cell_of(c.b.pos)].push_back(static_cast<uint16_t>(i));
+            if (c.b.has_state) grid[cell_of(c.b.pos)].push_back({c.b.pos, static_cast<uint16_t>(i)});
             if (c.owned_n <= 0) continue;
             for (int k = 0; k < kMaxOwned; ++k) {
                 Owned& e = owned[static_cast<size_t>(i) * kMaxOwned + k];
                 if (!e.active) continue;
                 if (now - std::min(now, e.seen_us) > 1'000'000) { remove_owned(i, k, now); continue; } // its owner stopped listing it
-                grid[cell_of(e.b.pos)].push_back(entity_id(i, k));
+                grid[cell_of(e.b.pos)].push_back({e.b.pos, entity_id(i, k)});
             }
         }
+        uint64_t t_grid = now_us(), t_rep = 0, t_rest = 0;
+        stats.phase_us[1] += t_grid - now;
         for (int i = 0; i < cfg.max_players; ++i) {
             Client& c = clients[static_cast<size_t>(i)];
             if (!c.active) continue;
-            replicate(i, now);
-            relay_shots(i);
-            // Reliable lane: resend what is not acked every 100 ms, a few at a time.
+            const uint64_t r0 = now_us();
+            c.tick_bytes = 0;
+            const size_t budget = tick_budget();
+            // Reliable lane first (joins, hits, health): resend what is not acked every 100 ms,
+            // a few at a time, and with at most half the tick's budget so the snapshot still goes.
             if (!c.rel.empty() && now > c.rel_sent_us && now - c.rel_sent_us > 100'000) {
                 c.rel_sent_us = now;
                 for (size_t k = 0; k < std::min<size_t>(16, c.rel.size()); ++k) {
+                    if (k && c.tick_bytes > budget / 2) break;
                     const RelOut& m = c.rel[k];
                     send_sealed(c, buf, encode_reliable(m.id, m.kind, m.player, {m.name, m.name_len}, m.other, m.value,
                                                        {m.text, m.text_len}, m.damage, m.life, buf, sizeof buf));
                 }
             }
+            const uint64_t r1 = now_us();
+            replicate(i, now);
+            const uint64_t r2 = now_us();
+            relay_shots(i, budget);
+            t_rep += r2 - r1;
+            t_rest += r1 - r0 + (now_us() - r2);
         }
+        stats.phase_us[2] += t_rep; stats.phase_us[3] += t_rest;
         shot_count = 0;
         // What scripts asked for while the tick ran.
         if (!kicks.empty()) {
@@ -1363,7 +1481,9 @@ struct Server::Impl final : ScriptApi {
             todo.swap(kicks);
             for (const Kick& k : todo) if (clients[static_cast<size_t>(k.slot)].active && clients[static_cast<size_t>(k.slot)].token == k.token) kick(k.slot, k.ban, now);
         }
+        const uint64_t f0 = now_us();
         sock.flush();
+        stats.phase_us[4] += now_us() - f0;
     }
 
     bool start() {
@@ -1416,6 +1536,7 @@ void Server::run(const std::atomic<bool>& stop) {
         d_->tick(now_us()); // after the drain: no packet handled above is newer than the tick's time
         uint64_t t1 = now_us();
         auto work = static_cast<uint32_t>(std::min<uint64_t>(t1 - t0 + recv_work, 0xFFFFFFFFu));
+        d_->stats.phase_us[0] += recv_work; // (the drain just before the tick is counted with the tick's own phases' remainder)
         auto& tu = d_->stats.tick_us; // the newest million ticks (4.6 hours at 60 Hz): a server left running does not grow
         if (tu.size() < (1u << 20)) tu.push_back(work); else tu[d_->stats.ticks & ((1u << 20) - 1)] = work;
         if (t0 - next > 2000 || t1 - t0 > period) d_->stats.late_ticks++;

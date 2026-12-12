@@ -94,6 +94,21 @@ size_t open(Session& s, bool from_server, const uint8_t* pkt, size_t n, size_t p
     return prefix + body;
 }
 
+void id_public(uint8_t pub[32], const uint8_t seed[32]) {
+    uint8_t sk[64], s[32];
+    std::memcpy(s, seed, 32);
+    crypto_eddsa_key_pair(sk, pub, s);
+    crypto_wipe(sk, sizeof sk);
+}
+void id_sign(uint8_t sig[64], const uint8_t seed[32], const uint8_t* msg, size_t n) {
+    uint8_t sk[64], pub[32], s[32];
+    std::memcpy(s, seed, 32);
+    crypto_eddsa_key_pair(sk, pub, s);
+    crypto_eddsa_sign(sig, sk, msg, n);
+    crypto_wipe(sk, sizeof sk);
+}
+bool id_check(const uint8_t sig[64], const uint8_t pub[32], const uint8_t* msg, size_t n) { return crypto_eddsa_check(sig, pub, msg, n) == 0; }
+
 bool same_key(const Session& a, const Session& b) { return crypto_verify32(a.key, b.key) == 0; }
 
 std::string to_hex(const uint8_t* b, size_t n) {

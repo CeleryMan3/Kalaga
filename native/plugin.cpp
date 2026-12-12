@@ -42,6 +42,7 @@ using namespace vmp;
 namespace {
 
 struct Settings {
+    std::string identity; // this player's own key (vicemp.id), 64 hex digits
     bool enabled = false;
     std::string server = "127.0.0.1:30120";
     std::string name = "player";
@@ -183,6 +184,26 @@ std::wstring dir_of_module() {
     std::wstring d = path;
     d.erase(d.find_last_of(L"\\/"));
     return d;
+}
+
+// This player's own key: made on the first run, kept in vicemp.id beside the DLL. A server
+// keeps a name's saved place and health for the key that first used the name. Whoever has
+// this file is this player: it is not to be shared.
+void load_identity() {
+    const std::wstring path = dir_of_module() + L"\\vicemp.id";
+    char line[80] = "";
+    if (FILE* f = _wfopen(path.c_str(), L"r")) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); }
+    std::string hex = line;
+    while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) hex.pop_back();
+    uint8_t seed[32];
+    if (!mp::from_hex(hex, seed, 32)) {
+        if (!mp::random_bytes(seed, 32)) return;
+        hex = mp::to_hex(seed, 32);
+        FILE* f = _wfopen(path.c_str(), L"w");
+        if (!f) return; // a key that cannot be kept is no identity: better none than a new one every run
+        fputs(hex.c_str(), f); fputs("\n", f); fclose(f);
+    }
+    g_cfg.identity = hex;
 }
 
 void load_settings() {
@@ -411,6 +432,21 @@ void place_vehicle(Entity car, const mp::Replica& r, mp::Vec3 at, float heading,
 }
 
 mp::Vec3 vec(Vector3 v) { return {v.x, v.y, v.z}; }
+
+// How far a bullet from `from` along `dir` gets before the world stops it, as far as this
+// game can tell: the line of sight from the shooter to points along the ray, halved nine
+// times (to about half a metre in 300). 0: this build has no such query.
+float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
+    if (!g_can_los_coord) return 0;
+    const float far_m = 300.0f;
+    if (native::CLEAR_LOS(me, v3(from + dir * far_m))) return far_m;
+    float open = 0, shut = far_m;
+    for (int i = 0; i < 9; ++i) {
+        const float mid = (open + shut) * 0.5f;
+        if (native::CLEAR_LOS(me, v3(from + dir * mid))) open = mid; else shut = mid;
+    }
+    return std::max(shut, 0.5f);
+}
 
 mp::Vec3 aim_direction(Entity ped, bool local) {
     const mp::Vec3 forward = vec(native::GET_ENTITY_FORWARD_VECTOR(ped));
@@ -652,6 +688,7 @@ void new_session(uint64_t now) {
     mp::ClientConfig cc;
     cc.name = g_cfg.name;
     cc.password = g_cfg.password;
+    cc.identity = g_cfg.identity;
     cc.server_key = g_cfg.server_key;
     uint64_t nonce = 0;
     mp::random_bytes(&nonce, sizeof nonce);
@@ -671,6 +708,11 @@ void new_session(uint64_t now) {
     g_core->set_text_hook([](const std::string& text) {
         log("server: %s", text.c_str());
         if (g_cfg.chat) g_chat_lines[g_chat_at++ % g_chat_lines.size()] = {wide(text), mp::now_us()};
+    });
+    g_core->set_chat_end_hook([](mp::ChatEnd how) {
+        if (how == mp::ChatEnd::Sent || !g_cfg.chat) return;
+        const wchar_t* why = how == mp::ChatEnd::TooFast ? L"(not sent: too fast)" : how == mp::ChatEnd::Refused ? L"(not sent: refused by the server)" : L"(not sent: no answer from the server)";
+        g_chat_lines[g_chat_at++ % g_chat_lines.size()] = {why, mp::now_us()};
     });
     if (g_cfg.visible_shots) g_core->set_shot_hook([](const mp::Shot& s, uint64_t heard) {
         if (!s.reach_dm) { // keep one reported position per shooter
@@ -1140,7 +1182,10 @@ void frame() {
             if (!weapon || (!native::IS_PROJECTILE_WEAPON(weapon) && !native::IS_THROWABLE_WEAPON(weapon))) {
                 const mp::Vec3 f = aim_direction(me, true);
                 const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(me));
-                if (mp::world_pos(at) && f.finite()) g_core->send_fire(now, at + f * 0.6f + mp::Vec3{0, 0, 0.4f}, f);
+                if (mp::world_pos(at) && f.finite()) {
+                    const mp::Vec3 from = at + f * 0.6f + mp::Vec3{0, 0, 0.4f};
+                    g_core->send_fire(now, from, f, bullet_reach(me, from, f));
+                }
             }
         }
         g_was_shooting = shooting;
@@ -1419,6 +1464,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
         g_module = module;
         DisableThreadLibraryCalls(module);
         load_settings();
+        load_identity();
         start(module, on_frame, g_cfg.enabled); // switched off: the game is not touched at all
         if (!g_cfg.enabled) log("off: set enabled=1 in vicemp.ini to connect");
     } else if (reason == DLL_PROCESS_DETACH) {

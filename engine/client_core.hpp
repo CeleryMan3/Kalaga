@@ -6,6 +6,7 @@
 #include "messages.hpp"
 #include "predictor.hpp"
 
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
@@ -22,6 +23,7 @@ struct ClientConfig {
     float smoothing_rate = 12.0f; // 1/s: how fast a correction's visual offset decays
     std::string password;         // the server's password, if it has one
     std::string server_key;       // the server's public key in hex: when set, no other server is accepted
+    std::string identity;         // this player's own secret key, 64 hex digits (empty: none): a server keeps a name's saved place for the key that first used it
 };
 
 // A player (index = its slot) or something a player owns (index = its id, from kEntityBase up).
@@ -75,6 +77,7 @@ public:
     using DamageFn = std::function<void(uint8_t life, int damage)>;
     using ShotFn = std::function<void(const Shot&, uint64_t)>;
     using TextFn = std::function<void(const std::string& text)>;
+    using ChatEndFn = std::function<void(ChatEnd how)>; // what became of the line given to send_chat
     using VarFn = std::function<void(const std::string& key, const std::string& value)>;
     // A ped this game owns (its index, its generation as we listed it) was hurt in `attacker`'s game: `amount` health, kHarmKill: killed.
     using HarmFn = std::function<void(int k, uint8_t gen, uint16_t attacker, int amount)>;
@@ -91,7 +94,8 @@ public:
     void send_entities(uint64_t local_now_us, const OwnedEntity* list, int count);
     // A shot along `dir` from `origin`. The server decides what it hit, against where the
     // others were when this client saw them, and answers with a hit event if any.
-    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir);
+    // reach_m: how far the bullet went before the world stopped it, as the game says (0: not known).
+    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir, float reach_m = 0);
     void send_projectile(Vec3 pos);
     void disconnect();
     bool send_chat(const std::string& text);
@@ -135,6 +139,7 @@ public:
     void set_damage_hook(DamageFn fn) { on_damage_ = std::move(fn); }
     void set_shot_hook(ShotFn fn) { on_shot_ = std::move(fn); }
     void set_text_hook(TextFn fn) { on_text_ = std::move(fn); }
+    void set_chat_end_hook(ChatEndFn fn) { on_chat_end_ = std::move(fn); }
     void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
 
@@ -157,6 +162,7 @@ private:
     DamageFn on_damage_;
     ShotFn on_shot_;
     TextFn on_text_;
+    ChatEndFn on_chat_end_;
     VarFn on_var_;
     HarmFn on_harm_;
     // Two more copies of a change, then a refresh in case all three were lost. No
@@ -203,6 +209,10 @@ private:
     uint32_t last_snap_seq_ = 0;
     uint64_t next_replica_sweep_us_ = 0;
     uint16_t rel_ack_ = 0;
+    static constexpr size_t kRelHeld = 32; // reliable messages that came before their turn
+    struct Held { bool used = false; uint64_t ctr = 0; ReliableMsg m; };
+    std::array<Held, kRelHeld> held_;
+    void apply_reliable(const ReliableMsg& m, uint64_t ctr);
     // clock: the offset of the lowest-RTT sample of the last 16, slewed in
     struct ClockSample { int64_t rtt; int64_t offset; };
     ClockSample clock_[16] = {};

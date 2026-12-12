@@ -19,7 +19,7 @@ bool ClientCore::send_chat(const std::string& text) {
     if (!connected() || chat_tries_ != 0 || !valid_chat(text)) return false;
     if (++chat_seq_ == 0) ++chat_seq_;
     chat_text_ = text;
-    chat_tries_ = 3;
+    chat_tries_ = 20; // until the server's ChatResult, two seconds at most
     chat_sent_us_ = 0;
     return true;
 }
@@ -71,7 +71,7 @@ void ClientCore::update(uint64_t now) {
             uint8_t b[128];
             send_sealed(b, encode(ChatMsg{token_, chat_seq_, chat_text_}, id_, b, sizeof b), kClientPrefix);
             chat_sent_us_ = now;
-            --chat_tries_;
+            if (--chat_tries_ == 0 && on_chat_end_) on_chat_end_(ChatEnd::NoAnswer);
         }
         for (auto it = pending_harm_.begin(); it != pending_harm_.end();) {
             const uint16_t id = *it;
@@ -104,13 +104,21 @@ void ClientCore::update(uint64_t now) {
         random_bytes(secret_, sizeof secret_);
         x25519_public(pub_, secret_);
     }
-    uint8_t b[128];
+    uint8_t b[256];
     if (state_ == St::Hello) {
         send_(b, encode_hello(nonce_, b, sizeof b));
     } else {
         ConnectMsg m;
         m.nonce = nonce_; m.cookie = cookie_; m.name = cfg_.name;
         std::memcpy(m.client_pub, pub_, 32);
+        uint8_t seed[32];
+        if (from_hex(cfg_.identity, seed, 32)) {
+            uint8_t text[kIdText];
+            id_text(text, server_pub_, pub_, nonce_);
+            m.has_id = true;
+            id_public(m.id_pub, seed);
+            id_sign(m.id_sig, seed, text, sizeof text);
+        }
         send_sealed(b, encode(m, b, sizeof b), kConnectPrefix);
     }
 }
@@ -162,10 +170,11 @@ void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count)
     } while (at < count);
 }
 
-void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir) {
+void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m) {
     if (state_ != St::Active) return;
     FireMsg m;
     m.token = token_; m.view_time = server_time(now); m.origin = origin; m.dir = dir;
+    if (reach_m > 0 && std::isfinite(reach_m)) m.reach_dm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 10.0f), 1l, 4000l));
     uint8_t b[64];
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
 }
@@ -290,7 +299,27 @@ void ClientCore::clear_replica(uint16_t id, bool forget) {
 
 void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
     ReliableMsg m;
-    if (!decode(m, r) || m.id != static_cast<uint16_t>(rel_ack_ + 1)) return; // in order only; the server resends
+    if (!decode(m, r)) return;
+    // Applied in order. One that comes early (the server sends several at once, and a network
+    // may shuffle them) is kept until the ones before it are here, not asked for again.
+    const int ahead = static_cast<int16_t>(m.id - static_cast<uint16_t>(rel_ack_ + 1));
+    if (ahead < 0 || ahead >= static_cast<int>(kRelHeld)) return;
+    if (ahead > 0) {
+        Held& h = held_[m.id % kRelHeld];
+        if (!h.used || h.m.id != m.id) { h.used = true; h.ctr = ctr; h.m = std::move(m); }
+        return;
+    }
+    apply_reliable(m, ctr);
+    for (;;) {
+        Held& h = held_[static_cast<uint16_t>(rel_ack_ + 1) % kRelHeld];
+        if (!h.used || h.m.id != static_cast<uint16_t>(rel_ack_ + 1)) break;
+        h.used = false;
+        const ReliableMsg next = std::move(h.m);
+        apply_reliable(next, h.ctr);
+    }
+}
+
+void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     rel_ack_ = m.id;
     if (m.kind == RelKind::Hit) {
         if (m.player == id_ && m.damage && on_damage_) {
@@ -305,6 +334,13 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
         return;
     }
     if (m.kind == RelKind::Text) { if (on_text_) on_text_(m.text); return; }
+    if (m.kind == RelKind::ChatResult) {
+        if (chat_tries_ && m.other == static_cast<uint16_t>(chat_seq_) && m.value <= static_cast<uint8_t>(ChatEnd::Refused)) {
+            chat_tries_ = 0;
+            if (on_chat_end_) on_chat_end_(static_cast<ChatEnd>(m.value));
+        }
+        return;
+    }
     if (m.kind == RelKind::Harm) {
         if (on_harm_ && m.player < kParkedK && m.value) on_harm_(m.player, static_cast<uint8_t>(m.other >> 12), m.other & 0x0FFF, m.value);
         return;

@@ -23,6 +23,11 @@ bool random_bytes(void* out, size_t n);
 // A keyed 64-bit tag (BLAKE2b): without the key it can be neither made nor undone.
 uint64_t keyed_hash64(const uint8_t key[32], const void* data, size_t n);
 void x25519_public(uint8_t pub[32], const uint8_t secret[32]);
+// A player's own key (Ed25519): its public half is who the player is to a server's saved
+// world; a signature made with the secret half proves it. `seed` is the 32 secret bytes.
+void id_public(uint8_t pub[32], const uint8_t seed[32]);
+void id_sign(uint8_t sig[64], const uint8_t seed[32], const uint8_t* msg, size_t n);
+bool id_check(const uint8_t sig[64], const uint8_t pub[32], const uint8_t* msg, size_t n);
 // The session key both sides reach: X25519, then a hash that binds both public keys and
 // the server's password (empty: none). A wrong password gives a different key, so the
 // first sealed packet fails its check. False for a degenerate public key.

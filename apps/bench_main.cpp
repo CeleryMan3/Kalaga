@@ -10,6 +10,8 @@
 //            [--burst-ms 0]   loss comes in bursts this long on average (0: each packet on its own)
 //            [--churn 0]      this many percent of the players leave and join again every minute
 //            [--shooters 0]   this many percent of the players fire twice a second at the nearest player
+//            [--busy]         what players do besides moving: aim and car switches that change, a horn,
+//                             a thrown thing every two seconds from the shooters, a chat line now and then
 //            [--npcs 0]       every player's game shares this many street pedestrians (at most 40)
 #include "client_core.hpp"
 #include "server.hpp"
@@ -86,7 +88,7 @@ struct SimClient {
     Link up, down;
     bool was_connected = false, shooter = false;
     uint64_t measure_from_us = 0; // others' pictures of this player count from here (a moment after it joined)
-    uint64_t next_fire_us = 0, next_npc_us = 0;
+    uint64_t next_fire_us = 0, next_npc_us = 0, next_extra_us = 0;
     uint64_t shots = 0, hits = 0;
     std::vector<Agent> npcs;
     std::vector<uint8_t> npc_gen;
@@ -102,6 +104,7 @@ struct Args {
     uint64_t seed = 42;
     std::string scenario = "city", predict = "auto", server, out, send = "change";
     double burst_ms = 0, churn_pct = 0, shooters_pct = 0;
+    bool busy = false;
     int npcs = 0;
 };
 
@@ -128,6 +131,7 @@ int main(int argc, char** argv) {
         else if (arg("--burst-ms")) a.burst_ms = std::atof(argv[++i]);
         else if (arg("--churn")) a.churn_pct = std::atof(argv[++i]);
         else if (arg("--shooters")) a.shooters_pct = std::atof(argv[++i]);
+        else if (std::string(argv[i]) == "--busy") a.busy = true;
         else if (arg("--npcs")) a.npcs = std::clamp(std::atoi(argv[++i]), 0, kMissionK0);
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
@@ -308,7 +312,25 @@ int main(int argc, char** argv) {
                 const Agent& g = me;
                 if (now >= c.next_send_us) {
                     c.next_send_us = std::max(c.next_send_us + send_period, now - send_period);
-                    c.core->send_state(local, g.pos, g.vel(), g.heading, g.driver ? kFlagVehicle : 0);
+                    Meta meta;
+                    Detail det;
+                    if (a.busy) {
+                        const uint64_t beat = now / 200'000 + static_cast<uint64_t>(i);
+                        if (g.driver) {
+                            meta.model = 0x100; meta.model2 = 0x200 + static_cast<uint64_t>(i & 7);
+                            det.known = kCarEngine | kCarLights | kCarHorn;
+                            det.on = static_cast<uint8_t>(kCarEngine | ((beat / 25) & 1 ? kCarLights : 0) | (beat % 10 == 0 ? kCarHorn : 0));
+                        } else {
+                            det.ped = static_cast<uint8_t>(kPedArmed | (c.shooter ? kPedAim : 0));
+                            if (c.shooter) det.yaw = static_cast<uint8_t>(beat * 8);
+                        }
+                    }
+                    c.core->send_state(local, g.pos, g.vel(), g.heading, g.driver ? kFlagVehicle : 0, meta, det);
+                    if (a.busy && now >= c.next_extra_us) {
+                        c.next_extra_us = now + 2'000'000;
+                        if (c.shooter) c.core->send_projectile(g.pos + Vec3{5, 0, 1});
+                        if (i % 25 == 0 && (now / 2'000'000) % 3 == 0) c.core->send_chat("a line from the benchmark");
+                    }
                 }
                 if (!c.npcs.empty() && now >= c.next_npc_us && c.core->authority()) { // ten lists a second, as the game plugin sends them
                     c.next_npc_us = now + 100'000;
@@ -424,6 +446,8 @@ int main(int argc, char** argv) {
     if (server) {
         std::printf("server tick ms      p50 %.3f  p99 %.3f  p99.9 %.3f  max %.3f   late ticks %llu of %llu\n", tp(0.5), tp(0.99), tp(0.999), tp(1.0),
                     static_cast<unsigned long long>(ss.late_ticks), static_cast<unsigned long long>(ss.ticks));
+        { const double n = static_cast<double>(std::max<uint64_t>(ss.ticks, 1)) * 1000.0;
+          std::printf("tick phases ms/tick  packets in %.3f  grid %.3f  replicate %.3f  shots+reliable %.3f  flush %.3f\n", static_cast<double>(ss.phase_us[0]) / n, static_cast<double>(ss.phase_us[1]) / n, static_cast<double>(ss.phase_us[2]) / n, static_cast<double>(ss.phase_us[3]) / n, static_cast<double>(ss.phase_us[4]) / n); }
         std::printf("server upload       %.1f kbit/s per client, %.2f Mbit/s in total; refused moves %llu, bad packets %llu\n", kbps, kbps * connected / 1000.0,
                     static_cast<unsigned long long>(ss.violations), static_cast<unsigned long long>(ss.bad_packets));
         std::printf("entity updates      %llu sent, %llu skipped as predictable (%.0f%%)\n", static_cast<unsigned long long>(ss.records),
@@ -473,5 +497,6 @@ int main(int argc, char** argv) {
             std::fclose(f);
         }
     }
-    return gen_ok ? 0 : 3;
+    // 3: the load generator fell behind, the numbers mean nothing. 4: they mean something and a target was missed.
+    return !gen_ok ? 3 : tick_ok && walk_ok && drive_ok ? 0 : 4;
 }

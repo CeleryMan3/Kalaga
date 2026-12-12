@@ -20,12 +20,14 @@ static std::atomic<bool> g_stop{false};
 int main(int argc, char** argv) {
     std::string server = "127.0.0.1:30120", name = "shadow", password;
     float offset = 2.0f;
+    std::string identity;
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* n) { return std::strcmp(argv[i], n) == 0 && i + 1 < argc; };
         if (arg("--server")) server = argv[++i];
         else if (arg("--name")) name = argv[++i];
         else if (arg("--password")) password = argv[++i];
         else if (arg("--offset")) offset = static_cast<float>(std::atof(argv[++i]));
+        else if (arg("--identity")) identity = argv[++i]; // 64 hex digits: this bot's own key
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
     Addr sa;
@@ -35,6 +37,7 @@ int main(int argc, char** argv) {
     ClientConfig cc;
     cc.name = name;
     cc.password = password;
+    cc.identity = identity;
     std::random_device rd;
     auto send = [&](const uint8_t* d, size_t n) { sock.send(d, n, sa); };
     auto core_p = std::make_unique<ClientCore>(cc, (static_cast<uint64_t>(rd()) << 32) | rd(), send);
