@@ -72,7 +72,7 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
   session to the address it came from (a NAT rebinding, Wi-Fi to mobile): no reconnect.
 - Versions: a datagram of another protocol version is answered with 4 bytes naming the server's;
   the client reports it ("update the older of the two") instead of timing out in silence.
-- Ids and generations: players are their slot; what a player owns is `1024 + slot * 64 + index` (indices 0-39 street life, 40-62 what a mission made, 63 the car it left).
+- Ids and generations: players are their slot; everything else has an id the server gave it (1024 and up), and its description says whose it is and at which of the owner's indices (0-39 street life, 40-62 what a mission made, 63 the car it left).
   Every record carries a 3-bit generation, so a late record of whoever held an id before is
   dropped. Nothing about a player is sent to a viewer before the viewer has acknowledged its
   introduction (name, generation).
