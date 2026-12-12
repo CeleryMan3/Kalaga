@@ -672,6 +672,10 @@ static void test_away_worlds_marks() {
     CHECK(a.send_chat("over here"));
     run(400);
     CHECK(damage == before && lines == std::vector<std::string>{"r0: over here"});
+    a.set_var("ev.warp", "7 8 9 2 0 0"); // the host's jump is its own world's; its clock is everyone's
+    a.set_var("time", "13:00");
+    run(300);
+    CHECK(had(0, "ev.warp", "7 8 9 2 0 0") == 1 && had(1, "ev.warp", "7 8 9 2 0 0") == 0 && had(1, "time", "13:00") == 1);
     r.server->command("where 1");
     // Together again in world 5: each sees the other, and what the other lists.
     r.server->command("world 0 5");
@@ -688,7 +692,7 @@ static void test_away_worlds_marks() {
     {
         std::ifstream in(wf);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 490.000") != std::string::npos && text.find("var time 12:00\n") != std::string::npos && text.find("ev.") == std::string::npos);
+        CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 490.000") != std::string::npos && text.find("var time 13:00\n") != std::string::npos && text.find("ev.") == std::string::npos);
         CHECK(text.size() > 6 && text.rfind("\nend 4\n") == text.size() - 7);
     }
     // A script turns a player away at the door; a late joiner is not told an old signal.
@@ -1477,6 +1481,7 @@ struct SealedRig {
     }};
     Session session;
     uint8_t plain[kMaxDatagram];
+    uint16_t hurt = 0; // what the next snapshots say was lost
 
     SealedRig() {
         ChallengeMsg challenge;
@@ -1509,7 +1514,7 @@ struct SealedRig {
     }
     size_t snapshot(uint32_t seq, uint8_t life, const EntityRecord* records = nullptr, uint8_t count = 0) {
         SnapshotHeader h;
-        h.seq = seq; h.life = life; h.health = 40; h.server_time = now; h.count = count;
+        h.seq = seq; h.life = life; h.health = 40; h.server_time = now; h.count = count; h.hurt = hurt;
         Writer w(plain, sizeof plain);
         encode(h, w);
         for (int i = 0; i < count; ++i) encode(records[i], w);
@@ -1541,7 +1546,7 @@ static void test_reliable_reorder() {
     CHECK(got == "abcdef");
 }
 
-static void test_hit_before_respawn_snapshot() {
+static void test_hurt_in_snapshots() {
     SealedRig r;
     ClientCore& core = r.core;
     int applied = 0;
@@ -1549,27 +1554,32 @@ static void test_hit_before_respawn_snapshot() {
         CHECK(life == core.life());
         applied += amount;
     });
-    auto snapshot = [&](uint32_t seq, uint8_t life) { r.deliver(r.snapshot(seq, life)); };
-    auto hit = [&](uint16_t seq, uint8_t life) {
-        ReliableMsg h;
-        h.id = seq; h.kind = RelKind::Hit; h.player = 2; h.other = 1; h.value = 80; h.damage = 20; h.life = life;
-        r.deliver(encode(h, r.plain, sizeof r.plain));
-    };
-    snapshot(1, 255);
-    hit(1, 0); hit(2, 0); hit(2, 0);
-    CHECK(applied == 0); // hold both hits for the new life, including across the wrap
-    snapshot(2, 0);
+    auto snapshot = [&](uint32_t seq, uint8_t life, uint16_t hurt) { r.hurt = hurt; r.deliver(r.snapshot(seq, life)); };
+    snapshot(1, 255, 0);
+    CHECK(applied == 0);
+    snapshot(2, 0, 40); // a new life, hurt before we heard of it
     CHECK(applied == 40);
-    snapshot(3, 0);
-    hit(3, 255); // a late hit from the life that ended has no effect
+    snapshot(3, 0, 40); // the same sum again: nothing new
     CHECK(applied == 40);
-    hit(4, 0);
+    r.hurt = 50;
+    const auto held = r.packet(r.snapshot(4, 0));
+    snapshot(6, 0, 60); // 4 and 5 never came, or come later
+    r.deliver(held);
     CHECK(applied == 60);
-    // A marker that comes over a second late is not shown; the damage counts all the same.
+    snapshot(7, 1, 0);
+    snapshot(8, 1, 5);
+    CHECK(applied == 65);
+    { // an event that says damage is a marker: it takes nothing by itself
+        ReliableMsg h;
+        h.id = 1; h.kind = RelKind::Hit; h.player = 2; h.other = 1; h.value = 80; h.damage = 20; h.life = 1;
+        r.deliver(encode(h, r.plain, sizeof r.plain));
+        CHECK(applied == 65);
+    }
+    // A marker that comes over a second late is not shown.
     int markers = 0;
     core.set_hit_hook([&](uint16_t, uint16_t) { markers++; });
     SnapshotHeader clock;
-    clock.seq = 4; clock.life = 0; clock.health = 40;
+    clock.seq = 9; clock.life = 1; clock.health = 40; clock.hurt = 5;
     clock.echo_client_time = r.now - 20'000; clock.server_time = r.now - 10'000;
     Writer w(r.plain, sizeof r.plain);
     encode(clock, w);
@@ -1579,10 +1589,10 @@ static void test_hit_before_respawn_snapshot() {
         ReliableMsg h;
         char when[12];
         std::snprintf(when, sizeof when, "%08X", static_cast<unsigned>((core.server_time(r.now) / 1000 - (late ? 1500 : 100)) & 0xFFFFFFFFu));
-        h.id = static_cast<uint16_t>(5 + late); h.kind = RelKind::Hit; h.player = 2; h.other = 1; h.value = 80; h.damage = 10; h.life = 0; h.name = when;
+        h.id = static_cast<uint16_t>(2 + late); h.kind = RelKind::Hit; h.player = 2; h.other = 1; h.value = 80; h.damage = 10; h.life = 1; h.name = when;
         r.deliver(encode(h, r.plain, sizeof r.plain));
     }
-    CHECK(markers == 1 && core.late_hits() == 1 && applied == 80);
+    CHECK(markers == 1 && core.late_hits() == 1 && applied == 65);
 }
 
 static void test_snapshot_wrap_and_expiry() {
@@ -3110,6 +3120,89 @@ static void test_car_of_a_gone_id() {
     r.finish();
 }
 
+// Twelve street cars taken from one game, which goes on listing them all: none comes back as a second car.
+static void test_many_hand_overs() {
+    Rig r(5000, [](ServerConfig& sc) { sc.hit_damage = 0; });
+    constexpr int n = 12;
+    OwnedEntity cars[n];
+    const Vec3 pos[2] = {{0, 0, 0}, {5, 0, 0}};
+    uint8_t flags[2]{};
+    Meta meta[2];
+    int lo = 0, count = 0;
+    uint64_t next = 0;
+    auto run = [&](int ms, const std::function<bool()>& until = {}) {
+        const uint64_t from = now_us();
+        while (now_us() - from < static_cast<uint64_t>(ms) * 1000 && !(until && until())) {
+            const uint64_t now = now_us();
+            for (int i = 0; i < 2; ++i) { r.io(i); r.c[i].core->send_state(now, pos[i], {}, 0, flags[i], meta[i]); }
+            if (now >= next) { next = now + 50'000; r.c[lo].core->send_entities(now, cars, count); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    };
+    run(450);
+    lo = r.c[0].core->authority() ? 0 : 1;
+    const int hi = 1 - lo;
+    const uint16_t owner = r.c[lo].core->id();
+    for (int i = 0; i < n; ++i) { cars[i].k = static_cast<uint8_t>(i); cars[i].kind = Kind::Vehicle; cars[i].model = 0x5000 + static_cast<uint64_t>(i); cars[i].pos = {3, static_cast<float>(i) * 0.5f, 0}; }
+    count = n;
+    run(500);
+    std::vector<uint16_t> ids;
+    for (int i = 0; i < n; ++i) ids.push_back(sid_of(*r.c[hi].core, entity_id(owner, i)));
+    for (int i = 0; i < n; ++i) {
+        flags[hi] = kFlagVehicle; meta[hi].model = 0xBB; meta[hi].model2 = cars[i].model; meta[hi].car = ids[static_cast<size_t>(i)];
+        run(400, [&] { return r.c[hi].core->my_car() == ids[static_cast<size_t>(i)]; });
+        CHECK(is_entity(ids[static_cast<size_t>(i)]) && r.c[hi].core->my_car() == ids[static_cast<size_t>(i)]);
+    }
+    run(400);
+    for (int i = 0; i < n; ++i) CHECK(!r.seen(hi, entity_id(owner, i)));
+    CHECK(r.finish().car_handovers == n);
+}
+
+// Two passengers who both say the front seat: the first keeps it, the other is shown in the next.
+static void test_one_to_a_seat() {
+    Rig r;
+    ClientConfig cc;
+    cc.name = "third";
+    UdpSocket sock;
+    CHECK(sock.open("127.0.0.1", 0));
+    const Addr to = r.sa;
+    ClientCore third(cc, 990, [&](const uint8_t* d, size_t k) { sock.send(d, k, to); });
+    Meta driver, a, b;
+    driver.model2 = a.model2 = b.model2 = 0x5432;
+    a.seat = b.seat = 1;
+    bool a_in = true;
+    auto run = [&](int ms) {
+        uint8_t buf[2048];
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            const uint64_t now = now_us();
+            r.io(0); r.io(1);
+            third.update(now);
+            Addr from;
+            for (int k; (k = sock.recv(buf, sizeof buf, from)) >= 0;) third.on_packet(buf, static_cast<size_t>(k), now);
+            r.c[0].core->send_state(now, {}, {}, 0, kFlagVehicle, driver);
+            r.c[1].core->send_state(now, {1, 0, 0}, {}, 0, a_in ? kFlagVehicle : 0, a_in ? a : Meta{});
+            third.send_state(now, {2, 0, 0}, {}, 0, b.car == kNoLink ? 0 : kFlagVehicle, b.car == kNoLink ? Meta{} : b);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    run(500);
+    a.car = r.c[0].core->my_car();
+    CHECK(is_entity(a.car) && third.connected());
+    run(250);
+    b.car = a.car;
+    run(350);
+    const Replica* pa = r.seen(0, r.c[1].core->id());
+    const Replica* pb = r.seen(0, third.id());
+    CHECK(pa && pa->meta.car == a.car && pa->meta.seat == 1);
+    CHECK(pb && pb->meta.car == a.car && pb->meta.seat == 2);
+    a_in = false; // it gets out: the seat the other says is free now
+    run(350);
+    pb = r.seen(0, third.id());
+    CHECK(pb && pb->meta.seat == 1);
+    CHECK(r.finish().seats_contested > 0);
+}
+
 // A late hit marker may expire. A hit that actually changed health still reaches the victim.
 static void test_damage_survives_combat_backlog() {
     Rig r(5000, [](ServerConfig& cfg) { cfg.max_client_kbps = 42; cfg.hit_damage = 1; cfg.regen_per_s = 0; });
@@ -3287,7 +3380,7 @@ int main() {
     test_metadata_first_copy_lost();
     test_sync2_wire();
     test_sync2();
-    test_hit_before_respawn_snapshot();
+    test_hurt_in_snapshots();
     test_snapshot_wrap_and_expiry();
     test_harm_after_many_replicas();
     test_reliable_reorder();
@@ -3312,6 +3405,8 @@ int main() {
     test_carjack_host_vars_harm();
     test_passenger_distance();
     test_car_of_a_gone_id();
+    test_many_hand_overs();
+    test_one_to_a_seat();
     test_damage_survives_combat_backlog();
     test_hand_over_hold();
     test_adaptive_horizon();

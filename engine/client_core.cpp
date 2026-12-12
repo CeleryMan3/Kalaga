@@ -440,16 +440,8 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
 void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     rel_ack_[lane_of(m.kind)] = m.id;
     if (m.kind == RelKind::Hit) {
-        if (m.player == id_ && m.damage && on_damage_) {
-            if (have_health_ && m.life == life_) on_damage_(life_, m.damage);
-            else if (!have_health_ || static_cast<int8_t>(m.life - life_) > 0) {
-                // A reliable hit can beat the snapshot that introduces this life.
-                if (pending_hit_life_ != m.life) { pending_hit_life_ = m.life; pending_hit_damage_ = 0; }
-                pending_hit_damage_ = std::min(100, pending_hit_damage_ + m.damage);
-            }
-        }
-        // The damage counts whenever it arrives. The marker is of a moment (`name`: when, server
-        // ms in hex): more than a second late it says nothing.
+        // Only a marker: what we lost is in the snapshots (SnapshotHeader::hurt). It is of a
+        // moment (`name`: when, server ms in hex): more than a second late it says nothing.
         uint32_t when = 0;
         const auto [end, err] = std::from_chars(m.name.data(), m.name.data() + m.name.size(), when, 16);
         const bool stamped = clock_ready_ && m.name.size() == 8 && err == std::errc{} && end == m.name.data() + 8;
@@ -544,6 +536,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     authority_ = (h.you & kYouAuthority) != 0;
     host_ = (h.you & kYouHost) != 0;
     if (have_health_ && life_ != h.life) player_detail_ = {};
+    if (!have_health_ || life_ != h.life) hurt_seen_ = 0;
     health_ = std::min<int>(h.health, 100); have_health_ = true; life_ = h.life;
     const uint16_t mine = is_entity(h.car) ? h.car : kNoLink;
     if (mine != my_car_) { my_car_ = mine; if (on_car_) on_car_(mine); }
@@ -557,10 +550,11 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     // is told it has gone, so what stood here under that id is dropped.
     auto driven = [this](uint16_t car) { if (is_entity(car) && replicas_[car].valid) clear_replica(car, true); };
     driven(my_car_);
-    if (pending_hit_damage_ && static_cast<int8_t>(life_ - pending_hit_life_) >= 0) {
-        const int damage = pending_hit_damage_;
-        pending_hit_damage_ = 0;
-        if (life_ == pending_hit_life_ && on_damage_) on_damage_(life_, damage);
+    // What we lost since the last snapshot we saw: the server says the sum, so nothing lost on
+    // the way, late or twice changes what is taken, and it is of this life alone.
+    if (const auto lost = static_cast<uint16_t>(h.hurt - hurt_seen_); lost) {
+        hurt_seen_ = h.hurt;
+        if (on_damage_) on_damage_(life_, std::min<int>(lost, 100));
     }
     if (h.echo_client_time && h.echo_client_time <= now) {
         int64_t rtt = static_cast<int64_t>(now - h.echo_client_time) - static_cast<int64_t>(h.hold_us);

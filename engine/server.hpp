@@ -82,6 +82,7 @@ struct ServerStats {
     uint64_t stale_owner = 0;    // street records from a game older than that index's last hand-over (a late packet)
     uint64_t interest_early = 0; // looks at something beyond the radius because it is closing in
     uint64_t save_tick_us = 0;  // what handing the last save to the saver cost the tick
+    uint64_t seats_contested = 0; // states of a passenger in a seat another one has
     uint64_t harm_merged = 0, car_handovers = 0, vars_refused = 0; // harm reports folded into one per ped per tick; street cars taken over; host variables refused
     int peak_players = 0, peak_entities = 0;
     // Where a tick's time goes, in microseconds summed over all ticks: packets in, the grid,

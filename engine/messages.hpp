@@ -242,6 +242,7 @@ struct SnapshotHeader {
     uint8_t health = 0;            // this client's health as the server keeps it, 0..100 (0: dead)
     uint8_t you = 0;               // kYouAuthority: this client's game is the one that populates its street
     uint8_t life = 0;              // changes on respawn
+    uint16_t hurt = 0;             // health this client lost to others in this life, in all (it wraps): the client takes what is new of it
     uint8_t count = 0;
 };
 // kYouHost: this client is the session's host (the lowest slot): its game's time and weather are everyone's.
@@ -318,7 +319,7 @@ static_assert(kPrefix + 1 + kMaxShotsPerMsg * kShotSize + kSealOverhead <= kMaxD
 struct ShotsMsg { uint8_t count = 0; Shot shots[kMaxShotsPerMsg]; };
 struct ProjectileMsg { uint32_t token = 0, seq = 0; uint8_t pid = 0; ShotKind kind = ShotKind::Flying; uint8_t aux = 0; uint32_t weapon = 0; Vec3 pos, vel; };
 
-constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 2 + 1 + 1 + 1 + 1 + 1;
+constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 2 + 1 + 1 + 1 + 1 + 2 + 1;
 constexpr size_t kRecordSize = 20;
 constexpr size_t kMaxRecords = (kMaxDatagram - kSealOverhead - kSnapshotHeaderSize) / kRecordSize;
 
@@ -548,11 +549,11 @@ inline bool decode(EntitiesMsg& m, Reader& r) {
 
 inline void encode(const SnapshotHeader& h, Writer& w) {
     begin(w, Msg::Snapshot);
-    w.u32(h.seq); w.u64(h.server_time); w.u64(h.echo_client_time); w.u32(h.hold_us); w.u32(h.ack_seq); w.u16(h.car); w.u8(h.world); w.u8(h.health); w.u8(h.you); w.u8(h.life); w.u8(h.count);
+    w.u32(h.seq); w.u64(h.server_time); w.u64(h.echo_client_time); w.u32(h.hold_us); w.u32(h.ack_seq); w.u16(h.car); w.u8(h.world); w.u8(h.health); w.u8(h.you); w.u8(h.life); w.u16(h.hurt); w.u8(h.count);
 }
 constexpr size_t kSnapshotCountOffset = kSnapshotHeaderSize - 1;
 inline bool decode(SnapshotHeader& h, Reader& r) {
-    h.seq = r.u32(); h.server_time = r.u64(); h.echo_client_time = r.u64(); h.hold_us = r.u32(); h.ack_seq = r.u32(); h.car = r.u16(); h.world = r.u8(); h.health = r.u8(); h.you = r.u8(); h.life = r.u8(); h.count = r.u8();
+    h.seq = r.u32(); h.server_time = r.u64(); h.echo_client_time = r.u64(); h.hold_us = r.u32(); h.ack_seq = r.u32(); h.car = r.u16(); h.world = r.u8(); h.health = r.u8(); h.you = r.u8(); h.life = r.u8(); h.hurt = r.u16(); h.count = r.u8();
     return r.ok() && r.left() >= static_cast<size_t>(h.count) * kRecordSize; // every record has at least its movement
 }
 inline void encode(const EntityRecord& e, Writer& w) {

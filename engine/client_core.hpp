@@ -271,8 +271,7 @@ private:
     std::map<std::string, Ask> asks_; // world variables proposed and not yet confirmed
     bool host_ = false, have_health_ = false, has_spawn_ = false;
     uint8_t life_ = 0;
-    uint8_t pending_hit_life_ = 0;
-    int pending_hit_damage_ = 0;
+    uint16_t hurt_seen_ = 0; // SnapshotHeader::hurt, as far as it was told to on_damage_
     int health_ = 100, max_street_ = kMissionK0;
     Bye bye_ = Bye::Gone;
     Vec3 spawn_;

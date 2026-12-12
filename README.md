@@ -344,3 +344,10 @@ Server, bots and plugin must all be protocol 11.
 - **Hand-overs have an order.** Street records sampled before an index changed hands are not heard (`stale_owner`), and a car that just changed hands stays with its new driver for 1.5 s. A refused claim is repeated without making up car ids.
 - **Deadlines.** Hit markers that waited over a second are not sent (`expired_events`) or not shown (`late_hits`). The damage they tell the victim of is always delivered.
 - **Benchmark.** `mp-bench` prints corrections over 0.5 m, looks past a replica's horizon, clock error and, with `--carjack`, how long a car hand-over takes.
+- **Lost health is a sum, not an event.** Every snapshot says how much others took of this player's health in this life (`SnapshotHeader::hurt`); the client takes what is new of it. Hit events are markers only, so a full queue or a lost packet costs no damage and nothing is taken twice.
+- **Acks** count only up to the newest event that went out on a lane, not the newest one queued.
+- **Every street index** remembers that its car went to another player (it was the last eight).
+- **One passenger to a seat.** Who was heard in it first keeps it; another one who says the same seat is shown in the next free one (`seats_contested`).
+- **A host's jump (`ev.warp`)** goes to the players in the host's world only, and is dropped when the host leaves.
+
+Not done: walls. The server has no map, so it believes the shooter's game about what stopped a bullet, and a wall does not shield from a blast. That needs the game's collision geometry on the server.
