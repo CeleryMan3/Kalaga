@@ -275,6 +275,38 @@ void hk_player_ped_id(NativeContext* ctx) {
     g_orig_player_ped(ctx);
 }
 
+// SET_TIME_SCALE (one float). See hook.hpp. A script calls it on its own thread: atomics.
+Handler g_orig_scale = nullptr;
+void* g_scale_target = nullptr;
+bool g_want_scale = false;
+std::atomic<bool> g_scale_held{false};
+std::atomic<float> g_scale_asked{1.0f};
+void hk_time_scale(NativeContext* ctx) {
+    float asked = 1.0f;
+    if (ctx->argc < 1 || g_detached.load(std::memory_order_acquire)) { g_orig_scale(ctx); return; }
+    memcpy(&asked, ctx->args, sizeof asked);
+    if (asked >= 0.0f && asked <= 10.0f) g_scale_asked = asked;
+    if (!g_scale_held) { g_orig_scale(ctx); return; }
+    uint64_t one[2] = {};
+    const float normal = 1.0f;
+    memcpy(one, &normal, sizeof normal);
+    NativeContext ours_{one, ctx->ret, 1, ctx->retc};
+    g_orig_scale(&ours_);
+}
+void hook_time_scale() {
+    auto it = g_natives.find(native::kSetTimeScale);
+    if (it == g_natives.end()) return;
+    void* target = it->second;
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hk_time_scale), reinterpret_cast<void**>(&g_orig_scale));
+    if (st == MH_OK) {
+        it->second = reinterpret_cast<void*>(g_orig_scale); // our own calls skip it
+        st = MH_EnableHook(target);
+        if (st != MH_OK) { it->second = target; MH_RemoveHook(target); }
+    }
+    if (st == MH_OK) g_scale_target = target;
+    log(st == MH_OK ? "listening to what speed the game's scripts ask for" : "the game's speed cannot be listened to (%s): after a session it stays at normal", MH_StatusToString(st));
+}
+
 int call_handler(void* handler, NativeContext* ctx) {
     __try {
         reinterpret_cast<Handler>(handler)(ctx);
@@ -311,6 +343,7 @@ DWORD WINAPI start_thread(void*) {
     g_this_thread = reinterpret_cast<Handler>(thread->second);
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) { log("MinHook did not start (%s)", MH_StatusToString(st)); return 0; }
+    if (g_want_scale) hook_time_scale(); // (before any frame of ours runs: it changes g_natives)
     st = MH_CreateHook(target, reinterpret_cast<void*>(&hk_player_ped_id), reinterpret_cast<void**>(&g_orig_player_ped));
     if (st == MH_OK) g_natives[kPlayerPedId] = reinterpret_cast<void*>(g_orig_player_ped); // our own calls skip our detour (set before the game can run it)
     if (st == MH_OK) st = MH_EnableHook(target);
@@ -452,7 +485,8 @@ void log(const char* fmt, ...) {
     LeaveCriticalSection(&g_log_lock);
 }
 
-void start(void* module, void (*on_frame)(), bool hook) {
+void start(void* module, void (*on_frame)(), bool hook, bool scale) {
+    g_want_scale = scale;
     InitializeCriticalSection(&g_log_lock);
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(static_cast<HMODULE>(module), path, MAX_PATH);
@@ -471,6 +505,9 @@ void start(void* module, void (*on_frame)(), bool hook) {
 }
 
 bool ready() { return g_ready; }
+void hold_time_scale(bool on) { g_scale_held = on; }
+bool time_scale_asked(float& scale) { scale = g_scale_asked; return g_scale_target != nullptr; }
+bool time_scale_hooked() { return g_scale_target != nullptr; }
 bool native_exists(uint64_t id) { return g_natives.count(id) != 0; }
 uint32_t natives_generation() { return g_generation; }
 bool switched_off() { return g_fault_off; }
@@ -492,6 +529,7 @@ bool attempt(void (*step)(), const char* what) {
 void stop(bool unloading) {
     g_detached.store(true, std::memory_order_release);
     if (unloading && g_hook_target) { MH_DisableHook(g_hook_target); g_hook_target = nullptr; }
+    if (unloading && g_scale_target) { MH_DisableHook(g_scale_target); g_scale_target = nullptr; }
 }
 void set_off_handler(void (*on_off)(), bool (*after)()) { g_on_off = on_off; g_after_off = after; }
 uint32_t game_build() { return g_build; }

@@ -32,7 +32,15 @@ void log(const char* fmt, ...);
 // Starts a thread that waits for the game image, binds the natives and installs the
 // per-frame tick. `on_frame` then runs once per game frame. With `hook` false it only
 // opens the log: nothing in the game is touched.
-void start(void* module, void (*on_frame)(), bool hook = true);
+// `scale`: also take a hook on SET_TIME_SCALE (below).
+void start(void* module, void (*on_frame)(), bool hook = true, bool scale = false);
+// The game's speed. Nothing reads it (the game has no native for that), so the plugin listens
+// to SET_TIME_SCALE instead: what the game's scripts last asked for is remembered, and while it
+// is held their calls set 1. Speeds the game sets without that native (its own code, not a
+// script) are not seen.
+void hold_time_scale(bool on);
+bool time_scale_asked(float& scale); // what a script last asked for; 1 if none has. False: no hook, so not known
+bool time_scale_hooked();
 bool ready();
 bool native_exists(uint64_t id);
 uint32_t game_build();

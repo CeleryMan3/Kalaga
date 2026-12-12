@@ -15,6 +15,9 @@ std::vector<uint64_t> g_calls;
 std::set<uint64_t> g_alive;  // entities the pretend game has
 bool g_controls = true, g_weather = false, g_mission_flag = false, g_trains = true;
 int64_t g_frame_no = 0;
+float g_speed = 1.0f;       // the pretend game's speed
+bool g_boom = false;        // something explodes where it is asked about
+uint64_t g_thing = 0;       // what we have thrown
 int g_bad = 0, g_tests = 0;
 #define EXPECT(x) do { ++g_tests; if (!(x)) { ++g_bad; printf("  FAILED line %d: %s\n", __LINE__, #x); } } while (0)
 
@@ -35,8 +38,22 @@ template <uint64_t Id> void pretend(NativeContext* c) {
     else if constexpr (Id == 0xECE1B51627A201A3ull) g_weather = false;
     else if constexpr (Id == 0xA57D0A7C46C570F5ull) g_mission_flag = c->args[0] != 0;
     else if constexpr (Id == native::kRandomTrains) g_trains = c->args[0] != 0;
+    else if constexpr (Id == native::kSetTimeScale) memcpy(&g_speed, c->args, 4);
+    else if constexpr (Id == native::kExplosionInSphere) set(g_boom);
+    else if constexpr (Id == 0x45C31B9F8782A497ull) { c->ret[0] = g_thing; c->ret[1] = g_thing ? 1 : 0; } // GET_PROJECTILE_LAUNCHED_BY_PED
+    else if constexpr (Id == 0x668E1BDBC2DA5019ull) set(1); // HAS_DOOR
 }
 template <uint64_t... Ids> void bind_all() { ((g_natives[Ids] = reinterpret_cast<void*>(&pretend<Ids>)), ...); }
+
+// A script of the pretend game's asks for a speed, through the native as the game has it.
+void script_speed(float f) {
+    uint64_t in[1] = {}, ret[4] = {};
+    memcpy(in, &f, 4);
+    NativeContext c{in, ret, 1, 1};
+    volatile Handler h = &pretend<native::kSetTimeScale>; // (the compiler must not call past the hook)
+    h(&c);
+}
+int called(uint64_t id) { return static_cast<int>(std::count(g_calls.begin(), g_calls.end(), id)); }
 
 void tick() {
     ++g_frame_no;
@@ -142,7 +159,7 @@ int run(const std::string& what) {
         if (!online) probe_natives(); // (a frame does it, once it has a session)
         EXPECT(readiness().can & mp::kAbleSteering);
         g_phase = 2; tick(); tick();
-        if (!online) probe_natives();
+        if (!online) { probe_natives(); if (!g_core) new_session(mp::now_us()); }
         const mp::Ready q = readiness();
         EXPECT(!switched_off() && !native_exists(id) && q.lost == mp::kAbleSteering && !(q.can & mp::kAbleSteering) && q.faults == 3 && q.last_fault == id && !q.off);
         if (online) for (int i = 0; i < 150; ++i) { tick(); Sleep(10); }
@@ -157,6 +174,98 @@ int run(const std::string& what) {
         EXPECT(switched_off());
         all_back();
         EXPECT(g_alive == std::set<uint64_t>{1});
+    } else if (what == "speed") { // the game's speed: held at 1, and given back as its scripts last asked for it
+        EXPECT(MH_Initialize() == MH_OK);
+        hook_time_scale();
+        EXPECT(time_scale_hooked());
+        script_speed(0.3f);
+        EXPECT(g_speed == (online ? 1.0f : 0.3f)); // not connected: its own; connected: held, and remembered
+        g_moment = [] {
+            busy();
+            hold_time_scale(true); native::SET_TIME_SCALE(1.0f); g_scale_forced = true; // as a connected frame does
+            EXPECT(g_speed == 1.0f);
+            script_speed(0.5f);
+            EXPECT(g_speed == 1.0f);
+            undo_world();
+            EXPECT(g_speed == 0.5f && !g_scale_forced);
+            script_speed(0.8f);
+            EXPECT(g_speed == 0.8f);
+            hold_time_scale(true); native::SET_TIME_SCALE(1.0f); g_scale_forced = true;
+            EXPECT(g_speed == 1.0f);
+            g_fault_id = native::kEntityExists; g_fault_times = 1; // and when the plugin goes off for a fault
+            native::DOES_ENTITY_EXIST({101, 1});
+        };
+        g_phase = 2; tick();
+        EXPECT(switched_off() && g_speed == 0.8f);
+        script_speed(0.4f);
+        EXPECT(g_speed == 0.4f);
+    } else if (what == "repair") { // a car of another player's, broken and then whole
+        if (!online) { probe_natives(); if (!g_core) new_session(mp::now_us()); }
+        g_moment = [] {
+            static Puppet pu;
+            static mp::Replica r;
+            g_alive.insert(201);
+            const Entity car{201, 1};
+            const uint64_t t = mp::now_us();
+            r.detail.known = mp::kCarEngine | mp::kCarDoors; r.detail.on = mp::kCarEngine; r.detail.open = 2;
+            r.meta.look.known = mp::kLookBroken | mp::kLookTyres | mp::kLookWindows | mp::kLookHealth;
+            r.meta.look.broken = 1; r.meta.look.tyres = 3; r.meta.look.windows = 4; r.meta.look.health = 500;
+            g_calls.clear();
+            apply_vehicle(pu, car, r, t + 1'000'000);
+            EXPECT(!called(0x562E51A9867EED7Dull) && called(native::kSetTyreBurst) == 2 && called(native::kRemoveWindow) == 1);
+            g_calls.clear();
+            apply_vehicle(pu, car, r, t + 2'000'000);
+            EXPECT(!called(native::kSetTyreBurst) && !called(native::kRemoveWindow)); // nothing is done twice
+            r.meta.look.tyres = 1; // a tyre was changed: repaired, and the rest broken again
+            apply_vehicle(pu, car, r, t + 3'000'000);
+            EXPECT(called(0x562E51A9867EED7Dull) == 1 && called(native::kSetTyreBurst) == 1 && called(native::kRemoveWindow) == 1);
+        };
+        g_phase = 2; tick();
+        EXPECT(!switched_off() && faults_total() == 0);
+    } else if (what == "thrown") { // how a thing we threw ended: what the game says, not a guess
+        if (!online) { probe_natives(); if (!g_core) new_session(mp::now_us()); }
+        EXPECT(g_can.blast && g_can_track_projectile);
+        g_moment = [] {
+            const Entity me{1, 1};
+            uint64_t t = mp::now_us();
+            const auto one_throw = [&](bool boom, bool before) { // true: it was said to have gone off
+                g_thrown = {}; g_blast_us = 0; g_boom = false;
+                g_thing = 150; g_alive.insert(150);
+                watch_thrown(me, t += 16'000);
+                if (before) { g_boom = true; for (int i = 0; i < 20; ++i) watch_thrown(me, t += 16'000); }
+                g_alive.erase(150); g_thing = 0;
+                watch_thrown(me, t += 16'000);
+                if (boom) g_boom = true;
+                for (int i = 0; i < 20; ++i) watch_thrown(me, t += 16'000);
+                EXPECT(std::none_of(g_thrown.begin(), g_thrown.end(), [](const Thrown& x) { return x.pid != 0; }));
+                return g_blast_us != 0;
+            };
+            EXPECT(one_throw(true, false));   // gone, and something exploded there
+            EXPECT(!one_throw(false, false)); // gone, and nothing did
+            EXPECT(!one_throw(true, true));   // something was burning there all along: not known
+            g_can.blast = false;
+            EXPECT(!one_throw(true, false));  // the game cannot be asked: not known
+            g_can.blast = true;
+        };
+        g_phase = 2; tick();
+        EXPECT(!switched_off() && faults_total() == 0);
+    } else if (what == "seat") { // the server has no seat for us in this car: out of it, once
+        if (!online) { probe_natives(); if (!g_core) new_session(mp::now_us()); }
+        g_moment = [] {
+            const uint64_t t = mp::now_us();
+            g_calls.clear();
+            g_seat_told = {g_core->ride(), g_core->seat(), t};
+            follow_seat({1, 1}, {201, 1}, false, t + 100'000);
+            EXPECT(!called(native::kLeaveVehicle)); // a moment first
+            follow_seat({1, 1}, {201, 1}, false, t + 400'000);
+            follow_seat({1, 1}, {201, 1}, false, t + 500'000);
+            EXPECT(called(native::kLeaveVehicle) == 1);
+            g_seat_told = {g_core->ride(), g_core->seat(), t};
+            follow_seat({1, 1}, {201, 1}, true, t + 400'000); // at the wheel: not moved
+            EXPECT(called(native::kLeaveVehicle) == 1 && !g_seat_told.at_us);
+        };
+        g_phase = 2; tick();
+        EXPECT(!switched_off());
     } else { printf("no such test: %s\n", what.c_str()); return 2; }
     if (online && switched_off()) EXPECT(g_core->closed() && readiness().off);
     g_quit = true;

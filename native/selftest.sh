@@ -26,5 +26,5 @@ bad=0
 for id in 6471F11FF69D8A77 D1F0E9882BD42914 6C660BB25792A0F9 42E65B68B32C7387 F7D1A79123E63D77 E2DA35F466854298 E5D157829F6B52FE; do
   VICEMP_CORE=$id wine ./selftest.exe core || bad=1
 done
-for t in cleanup-faults controls-fault optional frames; do wine ./selftest.exe $t || bad=1; done
+for t in cleanup-faults controls-fault optional frames speed repair thrown seat; do wine ./selftest.exe $t || bad=1; done
 [ $bad = 0 ] && echo "all passed" || { echo "FAILED (see $O/selftest.log)"; exit 1; }
