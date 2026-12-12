@@ -420,7 +420,13 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     }
     if (m.kind == RelKind::Var) {
         if (!valid_name(m.name) || !valid_value(m.text)) return;
-        if (vars_.size() >= 256 && !vars_.count(m.name)) return;
+        if (signal_key(m.name)) { // a signal is heard, not kept: only the last few stay to be read
+            if (!vars_.count(m.name)) {
+                size_t n = 0;
+                for (const auto& [k, v] : vars_) n += signal_key(k);
+                if (n >= 32) std::erase_if(vars_, [](const auto& kv) { return signal_key(kv.first); });
+            }
+        } else if (vars_.size() >= 256 + 32 && !vars_.count(m.name)) return;
         vars_[m.name] = m.text;
         auto a = asks_.find(m.name);
         if (a != asks_.end() && a->second.value == m.text) asks_.erase(a);

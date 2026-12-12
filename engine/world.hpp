@@ -68,6 +68,7 @@ struct World {
             std::string s; // a whole line, however long
             while (std::fgets(line, sizeof line, f)) { s += line; if (s.back() == '\n' || s.size() > (1u << 20)) break; }
             if (s.empty()) break;
+            if (s.back() != '\n') break; // a line that was never finished is not read (a cut file: half a name, half a key)
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
             if (first) { first = false; if (s.rfind("mpworld ", 0) != 0) { ok = false; break; } version = std::atoi(s.c_str() + 8); ++lines; continue; }
             if (s.rfind("end ", 0) == 0) { ended = std::atol(s.c_str() + 4) == lines; break; }

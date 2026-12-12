@@ -219,6 +219,7 @@ struct Client {
     uint64_t var_window_us = 0;
     int var_n = 0;
     bool choked = false;        // its reliable queue is full: it never acks
+    uint64_t shield_us = 0, back_us = 0; // away: not hit since then (0: not this time); when it was last back
     bool parked_taken = false;  // another player drove off in the car it left: that entry is not heard again
     uint8_t parked_taken_gen = 0;   // kAnyGen: the one it had not listed yet, of parked_taken_model, until parked_taken_until_us
     uint64_t parked_taken_model = 0, parked_taken_until_us = 0;
@@ -590,10 +591,11 @@ struct Server::Impl final : ScriptApi {
         for (Client& c : clients) if (c.active) queue_rel(c, RelKind::Text, 0, "", 0, 0, t);
         return true;
     }
-    bool set_var(const std::string& key, const std::string& value) {
+    bool set_var(const std::string& key, const std::string& value, bool from_client = false) {
         if (!valid_name(key) || !valid_value(value)) return false;
         if (signal_key(key)) { // told to who is here now, kept a moment, never saved
-            if (!signals.count(key) && signals.size() >= 16) return false;
+            // (A client's game may hold 8 names at a time; the rest are the scripts' and the admin's.)
+            if (!signals.count(key) && signals.size() >= (from_client ? 8u : 24u)) return false;
             signals[key] = {value, now_us() + 10'000'000};
             for (Client& c : clients) if (c.active) queue_rel(c, RelKind::Var, 0, key, 0, 0, value);
             return true;
@@ -620,6 +622,7 @@ struct Server::Impl final : ScriptApi {
         if (Owned& left = owned[parked]; left.active) {
             const uint16_t sid = left.sid;
             const Body was = left.b;
+            c.parked_taken = true; c.parked_taken_gen = left.cgen; // its game still lists it: not heard, or it would stand in both worlds
             remove_at(parked, now, true);
             orphan(sid, was, was.meta.model, now, c.world);
         }
@@ -730,8 +733,8 @@ struct Server::Impl final : ScriptApi {
     // Not hit: a player whose game is not running cannot get out of the way. Not for long,
     // and not for one who was being shot at when it stopped.
     bool shielded(const Client& c, uint64_t now) const {
-        return cfg.away_safe && c.away && now - c.away_since_us < static_cast<uint64_t>(std::max(cfg.away_hold_s, 0)) * 1'000'000 &&
-               (!c.last_hit_us || c.away_since_us - std::min(c.away_since_us, c.last_hit_us) > 5'000'000);
+        return cfg.away_safe && c.away && c.shield_us && now - c.shield_us < static_cast<uint64_t>(std::max(cfg.away_hold_s, 0)) * 1'000'000 &&
+               (!c.last_hit_us || c.shield_us - std::min(c.shield_us, c.last_hit_us) > 5'000'000);
     }
 
     // ---- health -------------------------------------------------------------------
@@ -1416,7 +1419,7 @@ struct Server::Impl final : ScriptApi {
         if (++c.var_n > 5) { stats.rate_limited++; return; }
         if (!signal_key(m.key) && !world.vars.count(m.key) && world.vars.size() >= 32) return;
         if (script && script->emit("var", {slot, m.key, m.value}) == -1) return;
-        set_var(m.key, m.value);
+        set_var(m.key, m.value, true);
     }
 
     // At most 200 packets a second from one client.
@@ -1548,13 +1551,26 @@ struct Server::Impl final : ScriptApi {
         }
         // Its game stopped running, or runs again. While it does not, the others are shown so.
         const bool away = (m.flags & kFlagAway) != 0;
-        if (away != c.away) { c.away = away; c.away_since_us = now; }
-        if (away) { m.vel = {}; m.detail.ped2 |= kPedAway; m.has_detail = true; }
+        if (away != c.away) {
+            c.away = away; c.away_since_us = now;
+            // The shield is for a loading screen now and then, not for one after another.
+            if (away) { c.shield_us = !c.back_us || now - c.back_us > 60'000'000 ? now : 0; }
+            else { // back: what was kept for it is its own to list again, from now
+                c.back_us = now;
+                for (int k = kMissionK0; k < kMaxOwned; ++k)
+                    if (Owned& e = owned[static_cast<size_t>(slot) * kMaxOwned + k]; e.active) e.seen_us = now;
+            }
+        }
+        if (away) { // a game that is not running moves nowhere
+            m.vel = {};
+            if (b.has_state) { m.pos = b.pos; m.heading = b.heading; }
+        }
         resolve_car(c, slot, m, now);
         const bool new_car = b.meta.model2 != m.meta.model2 || b.meta.car != m.meta.car || b.meta.seat != m.meta.seat ||
                              ((b.flags ^ m.flags) & kFlagVehicle);
         take_details(b, m.detail, m.meta.look, m.meta, m.has_detail, new_car, c.dead || (m.flags & kFlagDead), now);
-        if (!away) b.detail.ped2 &= static_cast<uint8_t>(~kPedAway);
+        if (away) b.detail.ped2 |= kPedAway;
+        else b.detail.ped2 &= static_cast<uint8_t>(~kPedAway);
         b.pos = m.pos; b.vel = m.vel; b.heading = m.heading;
         c.client_dead = (m.flags & kFlagDead) != 0;
         b.flags = static_cast<uint8_t>((m.flags & kFlagsOfEntity) | (jump ? kFlagTeleport : 0) | (c.dead ? kFlagDead : 0)); // a jump: viewers snap, they do not glide

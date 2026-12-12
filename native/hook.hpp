@@ -77,6 +77,13 @@ bool spawn_ped_begin(uint64_t model_key, Vector3 pos, float heading, SpawnTask& 
 bool spawn_vehicle_begin(uint64_t model_key, Vector3 pos, float heading, SpawnTask& task);
 // 0: still running, 1: done (`out` is the ped), -1: failed.
 int spawn_poll(SpawnTask& task, Entity& out);
+// A creation that did not finish in ten seconds cannot be let go (releasing a running task
+// corrupts the game's heap): it is set aside, at most kMaxStalled of them. While that many
+// wait, nothing new is begun. Call once a frame: true when one of them has finished after
+// all, with what it made in `out` (for the caller to delete; not valid: it made nothing).
+constexpr int kMaxStalled = 8;
+bool spawn_reap(Entity& out);
+int spawn_stalled();
 
 // The natives the multiplayer plugin uses: ids from the public NativeDB for this build,
 // argument layouts as ViceHook's natives.h and Kerosene (which measured them in game) give them.
@@ -239,6 +246,21 @@ inline void TASK_CLIMB(Entity ped) { invoke<void>(kTaskClimb, ped, 0); }
 inline void NO_STREET_POPULATION_THIS_FRAME() {
     for (uint64_t id : {0x20E10293D13ADD21ull, 0x5E3FC76785AA9EBCull, 0x03D84ECC9F9C8B14ull, 0x6F1E15F3E06E2BBBull}) invoke<void>(id, 0.0f);
 }
+// Protocol 10. As above: ids from ViceHook's table for this build, none seen working from
+// this plugin yet, each used only when the game has it and behind a switch.
+constexpr uint64_t kLoadingScreen = 0x6F9A64F38E2B40A7ull, kPlayerSwitch = 0xAD6886E212DF34E0ull, kSetTimeScale = 0xAF7AB7A9697D509Full,
+                   kModelValid = 0xF848F103C6D37271ull, kModelInImage = 0x8E930071290C4928ull, kFleeAttributes = 0x837128368F5D2EECull,
+                   kParkedDensity = 0xC729E2B501205689ull, kAmbientDensity = 0x1DF591DA54F2AAC0ull, kRandomTrains = 0x817D5675EEA93911ull,
+                   kRandomBoats = 0xB1C924780BB2BB92ull, kRandomCops = 0xFDB2AC92EFD1974Dull, kPedWalking = 0xD464F8E521B3E7B4ull,
+                   kPedRunning = 0xE890D75D3AD79003ull, kPedSprinting = 0xD3F03E97A81BA832ull, kPedGettingIn = 0xA8DDB87144F9D4D4ull;
+inline bool GET_IS_LOADING_SCREEN_ACTIVE() { return flag(kLoadingScreen); }
+inline bool IS_PLAYER_SWITCH_IN_PROGRESS() { return flag(kPlayerSwitch); }
+inline void SET_TIME_SCALE(float scale) { invoke<void>(kSetTimeScale, scale); }
+inline bool IS_MODEL_VALID(uint64_t model) { return flag(kModelValid, model); }
+inline bool IS_MODEL_IN_CDIMAGE(uint64_t model) { return flag(kModelInImage, model); }
+inline void SET_PED_FLEE_ATTRIBUTES(Entity ped, int attributes, bool on) { invoke<void>(kFleeAttributes, ped, attributes, int(on)); }
+inline void SET_DENSITY_THIS_FRAME(uint64_t id, float density) { invoke<void>(id, density); }
+inline void SET_RANDOM(uint64_t id, bool on) { invoke<void>(id, int(on)); }
 constexpr uint64_t kNearbyPeds = 0x8173B594DC070A03ull, kNearbyVehicles = 0x05DEF27D30079634ull;
 } // namespace native
 

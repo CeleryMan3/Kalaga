@@ -584,6 +584,11 @@ static void test_away_worlds_marks() {
     CHECK(!r.seen(0, street) && r.seen(0, actor) && r.seen(0, parked) && !b.authority());
     CHECK(a.replicas()[1].valid && (a.replicas()[1].detail.ped2 & kPedAway));
     r.server->command("where 1");
+    // It moves nowhere while away, whatever its client says, and its detail is not wiped.
+    pos[1] = {520, 0, 0};
+    run(300);
+    CHECK(std::fabs(a.replicas()[1].sample.pos.x - 500) < 0.5f && r.seen(0, actor) && r.seen(0, parked));
+    pos[1] = {500, 0, 0};
     // It is not shot while it cannot move, and shoots nobody.
     pos[0] = {490, 0, 0};
     run(300);

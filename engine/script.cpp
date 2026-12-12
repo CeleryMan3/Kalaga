@@ -1,4 +1,5 @@
 #include "script.hpp"
+#include <climits>
 
 // Lua is built as C++ here (see CMakeLists.txt): its errors are exceptions, so they
 // unwind through the functions below like any other.
@@ -40,6 +41,11 @@ struct Script::Impl {
             lua_sethook(L, hook, LUA_MASKCOUNT, 1); // and again at once if the script catches this
             luaL_error(L, "the script ran too long and was stopped");
         }
+    }
+    // A whole number from a script, as an int: one that does not fit is no id of anything (-1).
+    static int num(lua_State* L, int i) {
+        const lua_Integer v = luaL_checkinteger(L, i);
+        return v < INT_MIN || v > INT_MAX ? -1 : static_cast<int>(v);
     }
     static std::string str(lua_State* L, int i) {
         size_t n = 0;
@@ -102,16 +108,16 @@ struct Script::Impl {
         lua_pushnil(L);
         return 1;
     }
-    static int l_kick(lua_State* L) { lua_pushboolean(L, self(L)->api.script_kick(static_cast<int>(luaL_checkinteger(L, 1)), false)); return 1; }
-    static int l_ban(lua_State* L) { lua_pushboolean(L, self(L)->api.script_kick(static_cast<int>(luaL_checkinteger(L, 1)), true)); return 1; }
+    static int l_kick(lua_State* L) { lua_pushboolean(L, self(L)->api.script_kick(num(L, 1), false)); return 1; }
+    static int l_ban(lua_State* L) { lua_pushboolean(L, self(L)->api.script_kick(num(L, 1), true)); return 1; }
     static int l_set_health(lua_State* L) {
-        lua_pushboolean(L, self(L)->api.script_set_health(static_cast<int>(luaL_checkinteger(L, 1)), static_cast<int>(luaL_checkinteger(L, 2))));
+        lua_pushboolean(L, self(L)->api.script_set_health(num(L, 1), num(L, 2)));
         return 1;
     }
-    static int l_kill(lua_State* L) { lua_pushboolean(L, self(L)->api.script_set_health(static_cast<int>(luaL_checkinteger(L, 1)), 0)); return 1; }
+    static int l_kill(lua_State* L) { lua_pushboolean(L, self(L)->api.script_set_health(num(L, 1), 0)); return 1; }
     static int l_say(lua_State* L) { lua_pushboolean(L, self(L)->api.script_say(-1, str(L, 1))); return 1; }
     static int l_tell(lua_State* L) {
-        int id = static_cast<int>(luaL_checkinteger(L, 1));
+        int id = num(L, 1);
         lua_pushboolean(L, id >= 0 && self(L)->api.script_say(id, str(L, 2)));
         return 1;
     }
@@ -136,7 +142,7 @@ struct Script::Impl {
     static int l_now(lua_State* L) { lua_pushnumber(L, self(L)->api.script_now()); return 1; }
     static int l_mission_start(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mission_set("start", 0, str(L, 1), lua_isnoneornil(L, 2) ? std::string{} : str(L, 2))); return 1; }
     static int l_mission_stage(lua_State* L) {
-        lua_pushboolean(L, self(L)->api.script_mission_set("stage", static_cast<int>(luaL_checkinteger(L, 1)), {}, lua_isnoneornil(L, 2) ? std::string{} : str(L, 2)));
+        lua_pushboolean(L, self(L)->api.script_mission_set("stage", num(L, 1), {}, lua_isnoneornil(L, 2) ? std::string{} : str(L, 2)));
         return 1;
     }
     static int l_mission_end(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mission_set(lua_toboolean(L, 1) ? "pass" : "fail", 0, {}, {})); return 1; }
@@ -156,12 +162,12 @@ struct Script::Impl {
         return {static_cast<float>(luaL_checknumber(L, i)), static_cast<float>(luaL_checknumber(L, i + 1)), static_cast<float>(luaL_checknumber(L, i + 2))};
     }
     static int l_set_world(lua_State* L) {
-        lua_pushboolean(L, self(L)->api.script_set_world(static_cast<int>(luaL_checkinteger(L, 1)), static_cast<int>(luaL_checkinteger(L, 2))));
+        lua_pushboolean(L, self(L)->api.script_set_world(num(L, 1), num(L, 2)));
         return 1;
     }
     // mark_set(id, kind, x, y, z [, radius [, label [, world [, player]]]])
     static int l_mark_set(lua_State* L) {
-        const int id = static_cast<int>(luaL_checkinteger(L, 1));
+        const int id = num(L, 1);
         const std::string kind = str(L, 2);
         const Vec3 at = vec(L, 3);
         const auto radius = static_cast<float>(luaL_optnumber(L, 6, 2.0));
@@ -169,7 +175,7 @@ struct Script::Impl {
         lua_pushboolean(L, self(L)->api.script_mark_set(id, kind, at, radius, label, static_cast<int>(luaL_optinteger(L, 8, 0)), static_cast<int>(luaL_optinteger(L, 9, -1))));
         return 1;
     }
-    static int l_mark_clear(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mark_clear(static_cast<int>(luaL_checkinteger(L, 1)))); return 1; }
+    static int l_mark_clear(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mark_clear(num(L, 1))); return 1; }
     // A model is the game's own 64-bit name for it: an integer, or its hex digits as text ("0x...").
     static bool model(lua_State* L, int i, uint64_t& out) {
         if (lua_isinteger(L, i)) { out = static_cast<uint64_t>(lua_tointeger(L, i)); return out != 0; }
@@ -188,7 +194,7 @@ struct Script::Impl {
         if (id < 0) lua_pushnil(L); else lua_pushinteger(L, id);
         return 1;
     }
-    static int l_thing_remove(lua_State* L) { lua_pushboolean(L, self(L)->api.script_thing_remove(static_cast<int>(luaL_checkinteger(L, 1)))); return 1; }
+    static int l_thing_remove(lua_State* L) { lua_pushboolean(L, self(L)->api.script_thing_remove(num(L, 1))); return 1; }
     static int l_things(lua_State* L) {
         std::vector<ThingInfo> all = self(L)->api.script_things();
         lua_createtable(L, static_cast<int>(all.size()), 0);

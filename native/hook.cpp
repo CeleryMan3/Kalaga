@@ -439,8 +439,17 @@ int nearby(uint64_t native_id, Entity ped, Entity* out, int cap) {
 }
 
 namespace {
+// Tasks that ran past their time: still pinned, looked at once a frame (spawn_reap).
+SpawnTask g_stalled[kMaxStalled];
+int g_stalled_n = 0;
+
 bool spawn_begin(uint64_t create, uint64_t task_type, const char* what, uint64_t* cells, SpawnTask& task) {
     task = SpawnTask{};
+    if (g_stalled_n >= kMaxStalled) { // the game is not finishing what it was asked for: asking for more would only pile up
+        static bool said = false;
+        if (!said) { said = true; log("spawn: %d creations never finished; nothing new is made until one does", g_stalled_n); }
+        return false;
+    }
     static bool said_build = false, said_token[2] = {};
     if (g_build != kKnownBuild) { if (!said_build) log("spawn: only build 1.0.2.1 is known"); said_build = true; return false; }
     uint32_t token = token_for(task_type);
@@ -487,12 +496,31 @@ int spawn_poll(SpawnTask& task, Entity& out) {
         memcpy(&out, &q[5], sizeof(Entity));
         return out.valid() ? 1 : -1;
     }
-    if (++task.frames > 600) { // stays pinned (a small leak): releasing a running task corrupts the heap
+    if (++task.frames > 600) { // stays pinned: releasing a running task corrupts the heap. Set aside until it is done
+        if (g_stalled_n < kMaxStalled) g_stalled[g_stalled_n++] = task;
         task.active = false;
-        log("spawn: not done after 600 frames");
+        log("spawn: not done after 600 frames (%d set aside)", g_stalled_n);
         return -1;
     }
     return 0;
+}
+
+int spawn_stalled() { return g_stalled_n; }
+
+bool spawn_reap(Entity& out) {
+    out = Entity{};
+    for (int i = 0; i < g_stalled_n; ++i) {
+        SpawnTask& task = g_stalled[i];
+        uint64_t q[8] = {};
+        uint64_t at = resolve_strong(static_cast<uint32_t>(task.holder[0]));
+        if (at && (!rd(at, q, sizeof(q)) || ((q[2] >> 16) & 0xFF) != 5)) continue; // still running
+        if (at) { engine_call(kUnpinRva, task.holder, nullptr); if (!q[4]) memcpy(&out, &q[5], sizeof(Entity)); }
+        // (not there any more: the game let the task go itself, and there is nothing of it to hold or to free)
+        g_stalled[i] = g_stalled[--g_stalled_n];
+        log("spawn: a late creation finished (%d still set aside)", g_stalled_n);
+        return true;
+    }
+    return false;
 }
 
 } // namespace vmp

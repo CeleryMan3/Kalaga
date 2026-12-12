@@ -243,3 +243,33 @@ What this does not do:
   is not known (the others show type 2).
 - Street pedestrians and traffic still go when their owner leaves; only cars are kept.
 
+
+## Added 2026-12-12 (protocol 10): loading, worlds, marks, whose harm, and what RAGECOOP does better
+
+Server, bot and plugin must all be from this build. Engine side tested (736 checks, release and ASan); the plugin side builds warning-free and has not run in the game.
+
+**Engine**
+- **Away (loading screens).** A client says its game is not running (`kFlagAway`). The server stops treating it as street authority, keeps its mission things and parked car for `away_hold_s` (120 s), pins it where it was, refuses its shots, throws, harm and uses, and does not let it be hit (once per minute at most, and not if it was hit in the 5 s before). Viewers get `kPedAway`.
+- **Worlds.** Every player is in one of 256 server-assigned worlds (`world WHO N` on the console, `set_world(id, n)` in Lua). Replication, shots, blasts, harm, car claims and street authority stay inside a world; chat, the mission and variables do not.
+- **Signals.** A variable whose name starts with `ev.` is told once to who is connected, kept 10 s, never saved and never replayed. The host's mission jump is now `ev.warp` and carries the mission's serial, so an old one cannot move anybody.
+- **Marks.** Scripts place up to 64 marks (`mark_set`, kinds point / area / use, optionally for one player). Entering an area fires `reach(player, mark)`; pressing the use key inside a use mark fires `use(player, mark)`.
+- **Things a script places.** `thing_create("vehicle"|"ped", model, x, y, z [, heading [, world]])`, up to 128. A vehicle can be driven off like any parked car; a ped stands and cannot be hurt.
+- **Whose harm is heard.** Harm to a shared ped needs a cause the server saw the reporter do: an accepted shot, its own thrown thing going off near the ped, being at a wheel within 15 m, or being within 5 m. Anything else is refused and not owed later.
+- **World file.** Version 2 ends with `end N`. A cut file is copied to `PATH.cut` and what is whole is loaded; a foreign or unreadable file stops the server from starting. Saves are fsynced, and autosave runs every `autosave_s` while anyone is connected.
+- **Also:** a Lua `join` handler returning false turns the player away; `Detail.move` carries gait and getting in/out; grid cells and view maps no longer allocate in the steady tick.
+
+**Plugin** (each behind a switch in `vicemp.ini`, all on: `away_state`, `marks`, `smooth_vehicles`, `smooth_peds`, `gait`, `quiet_street`, `time_scale`, `harden_puppets`, `check_models`, plus `frame_budget_ms=4` and `use_key`)
+- Says "away" while the game has no player ped or reports a loading screen or character switch (believed only once it has also reported "not loading", after 0.5 s, and never from a game that flips).
+- From RAGECOOP: moving puppets are steered by velocity and left to the game's physics, snapped only when far off (capped push, leaky-bucket snap); gait comes from the owner's game; parked cars, ambient peds, trains, boats and cops are held back on a street that is another's; time scale is forced to 1; puppets do not flee.
+- Spawns: nearest first and players before street life; a spawn that stalls is set aside (at most 8) and reaped if it finishes; models this game does not have are not asked for.
+- Frame budget: the plugin times its part of each frame and shows street life less far when it is over `frame_budget_ms`.
+- Marks are drawn by the overlay with their distance.
+
+**Review (independent read of the diff), fixed:** the away shield could be renewed and the player could move while away; coming back from away dropped the held things; an away state wiped the player's car details; signals could fill every client's variable table; a world change duplicated the parked car; rocket harm was reported as a bullet and refused; the steering push was unbounded; an unreliable loading native could flap; Lua ids above 2^32 wrapped; a cut last line in the world file was parsed.
+**Not fixed:** a lost Fire packet makes the harm of that one shot refused; the autosave's fsync runs on the tick thread.
+
+**RAGECOOP has, we still lack:** taking over death and respawn; real aiming tasks and ragdoll bone sync; clothes, weapon components, more vehicle appearance; server-to-client custom events, native calls and file download; exact weather blending; objects and map blips (this build has no known object-creation native; marks are drawn by our overlay instead).
+
+**Still not possible here:** checking shots against the map on the server (it has no map); reading the game's own mission script; running the host's mission in a guest's game.
+
+Benchmark, 100 players, 20 ms RTT (busy machine, generator marked the run invalid): tick p50 3.3 ms, p99 4.6 ms.
