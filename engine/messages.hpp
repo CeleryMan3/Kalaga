@@ -45,6 +45,10 @@
 // every client is told. Shots carry the weapon; projectiles have their own numbers, a
 // velocity and an end. Details carry more of a ped's posture and a vehicle's tilt.
 //
+// Protocol 12: C->S Ready says what the client's game can do: its build, which of the features
+// below its player has switched on, which the game has the natives for, which were lost to a
+// fault, and which have been seen to work. Being connected says none of that.
+//
 // Sealed client messages carry the player's slot in clear after the header, so the
 // server finds the session by slot, not by address: a client whose address changes
 // (a NAT rebinding, Wi-Fi to mobile) just carries on.
@@ -61,15 +65,15 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 11;
+constexpr uint8_t kProtocol = 12;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
 constexpr size_t kMaxText = 120; // a line of text from the server, or a world variable's value
 constexpr size_t kHelloSize = 64; // padded so the Challenge reply is never larger than the request
 
-enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission, Use };
-constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Use);
+enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission, Use, Ready };
+constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Ready);
 // Hit: `other` shot `player`, whose health is now `value`. Text: a line for the player to read.
 // Var: the world variable `name` is now `text` (the time of day, the weather, whatever a script keeps).
 // Harm (to the owner only): the ped at the owner's index `player` was hurt in another player's game
@@ -287,6 +291,36 @@ struct SetVarMsg { uint32_t token = 0; std::string key, value; };
 struct HarmMsg { uint32_t token = 0; uint16_t id = 0; uint8_t gen = 0; uint16_t total = 0; Cause cause = Cause::Unknown; };
 // C->S Use: the player pressed the use key inside mark `mark` (a MarkKind::Use).
 struct UseMsg { uint32_t token = 0, seq = 0; uint16_t mark = 0; };
+// What a client's game can do (Ready). A bit each, named by kAbleNames.
+enum : uint32_t {
+    kAblePeds = 1u << 0, kAbleCars = 1u << 1, kAbleSeats = 1u << 2, kAbleEnterExit = 1u << 3, kAbleWalk = 1u << 4, kAblePostures = 1u << 5,
+    kAbleCarDetails = 1u << 6, kAbleSteering = 1u << 7, kAbleWrecks = 1u << 8, kAbleShots = 1u << 9, kAbleBullets = 1u << 10, kAbleExplosions = 1u << 11,
+    kAbleThrown = 1u << 12, kAbleSight = 1u << 13, kAbleChat = 1u << 14, kAbleControls = 1u << 15, kAbleTags = 1u << 16, kAbleStreet = 1u << 17,
+    kAbleMissions = 1u << 18, kAbleWorld = 1u << 19, kAbleLoading = 1u << 20,
+};
+constexpr const char* kAbleNames[] = {"players", "cars", "seats", "enter-exit", "walk", "postures", "car-details", "steering", "wrecks", "shots", "bullets",
+                                      "explosions", "thrown", "sight", "chat", "controls", "tags", "street", "missions", "world", "loading"};
+constexpr int kAbleCount = static_cast<int>(sizeof kAbleNames / sizeof *kAbleNames);
+constexpr uint32_t kAbleAll = (1u << kAbleCount) - 1;
+inline std::string able_text(uint32_t bits) {
+    std::string out;
+    for (int i = 0; i < kAbleCount; ++i) if (bits & (1u << i)) { if (!out.empty()) out += ' '; out += kAbleNames[i]; }
+    return out.empty() ? "none" : out;
+}
+enum class ClientKind : uint8_t { Unknown = 0, Game = 1, Headless = 2 };
+struct Ready {
+    ClientKind kind = ClientKind::Unknown;
+    bool off = false;        // the plugin has just switched itself off
+    uint32_t build = 0;      // the game's, as its image says
+    uint32_t on = 0;         // switched on by its player
+    uint32_t can = 0;        // the game has what it takes, now
+    uint32_t lost = 0;       // it had, until a native faulted
+    uint32_t proven = 0;     // seen to work in this session
+    uint16_t faults = 0;     // native faults so far
+    uint64_t last_fault = 0; // the last native that did
+    bool operator==(const Ready&) const = default;
+};
+struct ReadyMsg { uint32_t token = 0, seq = 0; Ready r; };
 struct FireMsg {
     uint32_t token = 0;
     uint64_t view_time = 0; // server time of the picture the shooter aimed at
@@ -759,6 +793,19 @@ inline size_t encode_bye(uint32_t token, Bye why, uint8_t* b, size_t cap) { Writ
 // A session only moves to a new address once that address has answered a PathCheck:
 //   S->C PathCheck{token, check}   C->S PathReply{token, check}
 inline size_t encode_path_check(uint32_t token, uint64_t check, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, Msg::PathCheck); w.u32(token); w.u64(check); return w.size(); }
+inline size_t encode(const ReadyMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
+    Writer w(b, cap); begin_client(w, Msg::Ready, slot); w.u32(m.token); w.u32(m.seq);
+    w.u8(static_cast<uint8_t>(static_cast<uint8_t>(m.r.kind) | (m.r.off ? 128 : 0)));
+    w.u32(m.r.build); w.u32(m.r.on); w.u32(m.r.can); w.u32(m.r.lost); w.u32(m.r.proven); w.u16(m.r.faults); w.u64(m.r.last_fault);
+    return w.size();
+}
+inline bool decode(ReadyMsg& m, Reader& r) {
+    m.token = r.u32(); m.seq = r.u32();
+    const uint8_t k = r.u8();
+    m.r.kind = static_cast<ClientKind>(k & 127); m.r.off = (k & 128) != 0;
+    m.r.build = r.u32(); m.r.on = r.u32(); m.r.can = r.u32(); m.r.lost = r.u32(); m.r.proven = r.u32(); m.r.faults = r.u16(); m.r.last_fault = r.u64();
+    return r.ok() && !r.left() && (k & 127) >= 1 && (k & 127) <= 2 && !((m.r.on | m.r.can | m.r.lost | m.r.proven) & ~kAbleAll);
+}
 inline size_t encode_path_reply(uint16_t slot, uint32_t token, uint64_t check, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, Msg::PathReply, slot); w.u32(token); w.u64(check); return w.size(); }
 inline size_t encode_client_token(Msg t, uint16_t slot, uint32_t token, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, t, slot); w.u32(token); return w.size(); }
 

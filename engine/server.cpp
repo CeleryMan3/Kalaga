@@ -259,6 +259,9 @@ struct Client {
     uint16_t car_sid = kNoLink, left_sid = kNoLink;
     uint64_t car_model = 0, left_model = 0, left_until_us = 0;
     Vec3 left_pos;
+    Ready ready;                // what its game can do, as it says
+    uint32_t ready_seq = 0;
+    uint64_t ready_log_us = 0;
     uint64_t last_teleport_us = 0, last_fire_us = 0, last_chat_us = 0;
     uint64_t state_window_us = 0; int state_pkts = 0;
     struct Fired { uint64_t view = 0; Vec3 from, dir; } fired[4]; // the last shots taken: their second copies are known by these
@@ -958,6 +961,34 @@ struct Server::Impl final : ScriptApi {
             if (marks[id].kind == MarkKind::Area) marks[id].in = std::move(in);
         }
     }
+    // What a client's game can do. Kept for the operator (the `ready` command) and logged when
+    // it matters: the first time, when something was lost to a fault, and when it goes off.
+    void on_ready(Client& c, int slot, Reader& r, uint64_t now) {
+        ReadyMsg m;
+        if (!decode(m, r) || m.token != c.token) { stats.bad_packets++; return; }
+        if (!within_rate(c, now)) return;
+        if (c.ready_seq && static_cast<int32_t>(m.seq - c.ready_seq) <= 0) return;
+        c.ready_seq = m.seq;
+        const bool first = c.ready.kind == ClientKind::Unknown, worse = (m.r.lost & ~c.ready.lost) || (m.r.off && !c.ready.off);
+        c.ready = m.r;
+        if (first || (worse && now - c.ready_log_us > 1'000'000)) { c.ready_log_us = now; log_ready(slot, false); }
+    }
+    void log_ready(int slot, bool all) {
+        const Client& c = clients[static_cast<size_t>(slot)];
+        const Ready& q = c.ready;
+        if (q.kind == ClientKind::Unknown) { logf("  %d %s: has not said what it can do", slot, c.name.c_str()); return; }
+        if (q.kind == ClientKind::Headless) { logf("  %d %s: a client without a game", slot, c.name.c_str()); return; }
+        char fault[80] = "no faults";
+        if (q.faults) std::snprintf(fault, sizeof fault, "%u native fault%s, the last in 0x%016llX", q.faults, q.faults == 1 ? "" : "s", static_cast<unsigned long long>(q.last_fault));
+        if (q.off) { logf("  %d %s: game build %u; the plugin has SWITCHED ITSELF OFF; %s", slot, c.name.c_str(), q.build, fault); return; }
+        const uint32_t never = q.on & ~q.can & ~q.lost;
+        logf("  %d %s: game build %u; %s; %s", slot, c.name.c_str(), q.build, fault, never ? ("not in this game: " + able_text(never)).c_str() : "all it has switched on is there");
+        if (q.lost) logf("      lost to faults: %s", able_text(q.lost).c_str());
+        if (!all) return;
+        if (kAbleAll & ~q.on) logf("      switched off by the player: %s", able_text(kAbleAll & ~q.on).c_str());
+        logf("      seen to work: %s", able_text(q.proven).c_str());
+        if (q.on & q.can & ~q.proven) logf("      not confirmed yet: %s", able_text(q.on & q.can & ~q.proven).c_str());
+    }
     void on_use(Client& c, int slot, Reader& r, uint64_t now) {
         UseMsg m;
         if (!decode(m, r) || m.token != c.token) { stats.bad_packets++; return; }
@@ -1093,7 +1124,7 @@ struct Server::Impl final : ScriptApi {
         while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\r' || rest.back() == '\n')) rest.pop_back();
         std::string first = rest.substr(0, rest.find(' ')), tail = rest.find(' ') == std::string::npos ? std::string{} : rest.substr(rest.find(' ') + 1);
         if (name == "help") {
-            say_log("commands: players | kick WHO | ban WHO-or-ADDRESS | unban ADDRESS | bans | say TEXT | tell WHO TEXT | health WHO 0-100 | world WHO 0-255 | vars | set KEY VALUE | mission [pass|fail|clear] | marks | things | save | help   (WHO: a name or a player number)");
+            say_log("commands: players | ready [WHO] | kick WHO | ban WHO-or-ADDRESS | unban ADDRESS | bans | say TEXT | tell WHO TEXT | health WHO 0-100 | world WHO 0-255 | vars | set KEY VALUE | mission [pass|fail|clear] | marks | things | save | help   (WHO: a name or a player number)");
         } else if (name == "players" || name == "list") {
             logf("%d of %d players", player_count, cfg.max_players);
             for (int i = 0; i < cfg.max_players; ++i) {
@@ -1104,6 +1135,11 @@ struct Server::Impl final : ScriptApi {
                 logf("  %d %s  %s  health %d%s  at %.0f %.0f %.0f%s%s%s  ping %.0f ms  %.0f min%s", p.id, p.name.c_str(), p.ip.c_str(), p.health, p.dead ? " (dead)" : "", static_cast<double>(p.pos.x),
                      static_cast<double>(p.pos.y), static_cast<double>(p.pos.z), p.in_vehicle ? " (in a vehicle)" : "", w, p.away ? "  (loading)" : "", static_cast<double>(p.ping_ms), p.seconds / 60.0, p.host ? "  host" : "");
             }
+        } else if (name == "ready") {
+            const int slot = first.empty() ? -1 : find_player(first);
+            if (!first.empty() && slot < 0) logf("no player '%s'", first.c_str());
+            for (int i = 0; i < cfg.max_players; ++i)
+                if (clients[static_cast<size_t>(i)].active && (first.empty() || i == slot)) log_ready(i, true);
         } else if (name == "kick" || name == "ban") {
             int slot = find_player(first);
             Addr lit;
@@ -2195,6 +2231,7 @@ struct Server::Impl final : ScriptApi {
         case Msg::Harm: on_harm(c, slot, r, now); break;
         case Msg::Mission: on_mission(c, slot, r, now); break;
         case Msg::Use: on_use(c, slot, r, now); break;
+        case Msg::Ready: on_ready(c, slot, r, now); break;
         case Msg::Disconnect: if (r.u32() == c.token && r.ok()) drop(slot, false); return;
         case Msg::PathReply: {
             uint32_t token = r.u32(); uint64_t check = r.u64();

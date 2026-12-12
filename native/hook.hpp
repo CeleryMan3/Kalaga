@@ -42,11 +42,20 @@ uint32_t natives_generation();
 // One fault of a native everything stands on (the player, entities existing, their place,
 // deleting them), or 300 faulted frames in a row, and the plugin is off until the game restarts.
 // `on_off` runs once then, on the tick thread (natives may be called), to undo what it did.
-void set_off_handler(void (*on_off)());
+// `after` runs in the frames that follow, for as long as it returns true (1200 frames at most).
+void set_off_handler(void (*on_off)(), bool (*after)() = nullptr);
 bool switched_off();
 // True from the moment a native the plugin cannot do without faults: the rest of that frame
 // does nothing more in the game (calls answer zero, no creation is begun) and sends nothing.
 bool going_off();
+// The clean-up (`on_off`) runs with natives answering again, all but the one the plugin went
+// off for. Each step of it goes through attempt(): a step that faults does not stop the ones
+// after it. Returns false when it faulted.
+bool attempt(void (*step)(), const char* what);
+int native_faults(uint64_t id); // how often this native has faulted
+int faults_total();
+uint64_t last_fault();          // the last native that faulted (0: none)
+const char* off_reason();
 // DllMain's detach: no frame runs again; the hook is taken out too when `unloading` (FreeLibrary).
 void stop(bool unloading);
 
@@ -97,6 +106,7 @@ int spawn_poll(SpawnTask& task, Entity& out);
 constexpr int kMaxStalled = 8;
 bool spawn_reap(Entity& out);
 int spawn_stalled();
+bool can_spawn(bool vehicle); // this build is the one creations are known for, and it has the native
 
 // The natives the multiplayer plugin uses: ids from the public NativeDB for this build,
 // argument layouts as ViceHook's natives.h and Kerosene (which measured them in game) give them.
@@ -111,7 +121,8 @@ inline Vector3 GET_ENTITY_FORWARD_VECTOR(Entity e) { return invoke<Vector3>(0xA4
 inline uint64_t GET_ENTITY_MODEL(Entity e) { return invoke<uint64_t>(0x6DEF2C9A2589560Cull, e); }
 inline int GET_ENTITY_HEALTH(Entity e) { return invoke<int>(0x158C3F087DC97878ull, e); }
 inline void SET_ENTITY_HEALTH(Entity e, int hp) { invoke<void>(0x742054EA53D89812ull, e, hp, 0, 0, 0, 0); }
-inline bool DOES_ENTITY_EXIST(Entity e) { return flag(0xD1F0E9882BD42914ull, e); }
+constexpr uint64_t kEntityExists = 0xD1F0E9882BD42914ull, kDeleteEntity = 0x42E65B68B32C7387ull;
+inline bool DOES_ENTITY_EXIST(Entity e) { return flag(kEntityExists, e); }
 inline bool IS_ENTITY_A_PED(Entity e) { return flag(0xD225B15A307E896Eull, e); }
 inline bool IS_ENTITY_A_VEHICLE(Entity e) { return flag(0xA03313B33C26950Bull, e); }
 inline bool IS_PED_A_PLAYER(Entity e) { return flag(0x73934974EDACB3CBull, e); }
@@ -127,7 +138,7 @@ inline void SET_ENTITY_AS_MISSION_ENTITY(Entity e) { invoke<void>(0xF7D1A79123E6
 inline void SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(Entity e, int on) { invoke<void>(0x9268240B607556B2ull, e, on); }
 // The handle goes in by reference, as every out-cell does here: 16-byte aligned, the game writes it 16 bytes at a time.
 inline void DELETE_PED(Entity* e) { alignas(16) Entity c = *e; invoke<void>(0x066C9A3A33F10EBFull, reinterpret_cast<uint64_t>(&c)); *e = c; }
-inline void DELETE_ENTITY(Entity* e) { alignas(16) Entity c = *e; invoke<void>(0x42E65B68B32C7387ull, reinterpret_cast<uint64_t>(&c)); *e = c; }
+inline void DELETE_ENTITY(Entity* e) { alignas(16) Entity c = *e; invoke<void>(kDeleteEntity, reinterpret_cast<uint64_t>(&c)); *e = c; }
 // Models stream in: ask, then wait until loaded, before creating anything of that model.
 inline void REQUEST_MODEL(uint64_t key) { invoke<void>(0x9DB903CF05D701C5ull, key, 0); }
 inline bool HAS_MODEL_LOADED(uint64_t key) { return flag(0x622A2E49ED7C4747ull, key); }

@@ -8,3 +8,5 @@ native/out/
 *.orig
 vicemp.id
 run/
+native/out-test/
+__pycache__/

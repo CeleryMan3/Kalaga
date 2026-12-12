@@ -1,6 +1,7 @@
 // Unit and loopback tests. No framework: CHECK counts failures, main returns non-zero on any.
 #include "portmap.hpp"
 #include "client_core.hpp"
+#include "replay.hpp"
 #include "server.hpp"
 #include "udp.hpp"
 #include "world.hpp"
@@ -1167,7 +1168,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 11);
+    CHECK(kProtocol == 12);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -3355,6 +3356,182 @@ static void test_world_delta() {
     std::remove(file.c_str());
 }
 
+// A sample's path read between its points, and the replay of one player by another client:
+// on foot, at the wheel under an id of its own, the car it leaves, that car again, a car
+// someone else left, a ride beside the one it follows, and a new session.
+static void test_track_and_replay() {
+    {
+        Track<int> tr;
+        MotionSample s, out;
+        const int* x = nullptr;
+        bool ahead = false;
+        CHECK(!tr.at(5, out, &x, &ahead));
+        s.t_us = 1'000'000; s.vel = {10, 0, 0}; tr.push(s, 1);
+        s.t_us = 1'100'000; s.pos = {1, 0, 0}; s.heading = 1.0f; tr.push(s, 2);
+        CHECK(!tr.push(s, 3) && !tr.at(999'999, out, &x, &ahead));
+        CHECK(tr.at(1'050'000, out, &x, &ahead) && *x == 1 && ahead && std::fabs(out.pos.x - 0.5f) < 0.01f && std::fabs(out.heading - 0.5f) < 0.01f);
+        CHECK(tr.at(1'100'000, out, &x, &ahead) && *x == 2 && !ahead && tr.at(9'000'000, out, &x, &ahead) && out.pos.x == 1);
+        s.t_us = 1'200'000; s.pos = {500, 0, 0}; s.flags = kFlagTeleport; tr.push(s, 4);
+        CHECK(tr.at(1'190'000, out, &x, &ahead) && out.pos.x == 1 && tr.at(1'200'000, out, &x, &ahead) && out.pos.x == 500); // a jump is not a path
+        tr.trim(1'150'000, 100);
+        CHECK(tr.size() == 2 && tr.at(1'150'000, out, &x, &ahead) && *x == 2);
+        // A stop that the velocities do not tell of: no swing past it.
+        MotionSample a, b;
+        a.vel = {30, 0, 0}; b.vel = {30, 0, 0}; b.pos = {0.1f, 0, 0}; b.t_us = 500'000;
+        for (float u = 0; u <= 1; u += 0.1f) CHECK(between(a, b, u).x > -0.2f && between(a, b, u).x < 0.4f);
+    }
+    Rig r;
+    ReplayConfig rc;
+    rc.delay_s = 0.6f; rc.offset = {2, 0, 0}; rc.drive_s = 0.3f;
+    auto rep = std::make_unique<Replay>(rc);
+    std::vector<std::string> said;
+    auto wire = [&] {
+        rep->say = [&](const std::string& t) { said.push_back(t); };
+        r.c[1].core->set_record_hook([&](uint16_t id, const Replica& x, uint64_t) { if (id == r.c[0].core->id() && r.c[1].core->clock_ready()) rep->record(x, r.c[1].core->server_time(now_us())); });
+    };
+    wire();
+    Vec3 pos, vel;
+    uint8_t flags = 0;
+    Meta meta;
+    meta.model = 0xAA;
+    std::vector<OwnedEntity> list;
+    uint64_t next_list = 0, last_us = now_us();
+    std::vector<std::pair<uint64_t, float>> truth; // when player 0 was where (x)
+    float worst = 0;
+    bool compare = false;
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            for (int i = 0; i < 2; ++i) r.io(i);
+            const uint64_t now = now_us();
+            pos = pos + vel * (static_cast<float>(now - last_us) * 1e-6f);
+            last_us = now;
+            truth.push_back({now, pos.x});
+            r.c[0].core->send_state(now, pos, vel, 0.5f, flags, meta);
+            if (!list.empty() && now >= next_list) { next_list = now + 100'000; r.c[0].core->send_entities(now, list.data(), static_cast<int>(list.size())); }
+            ClientCore& c = *r.c[1].core;
+            if (c.connected() && !c.clock_ready()) c.send_state(now, {}, {}, 0, 0);
+            else if (c.connected()) {
+                const Replica& lead = c.replicas()[r.c[0].core->id()];
+                if (lead.valid) rep->record(lead, c.server_time(now));
+                if (!rep->step(now, c)) c.send_state(now, {}, {}, 0, 0);
+                else if (compare) {
+                    const uint64_t then = now - 600'000;
+                    for (auto it = truth.rbegin(); it != truth.rend(); ++it) if (it->first <= then) { worst = std::max(worst, std::fabs(rep->pos().x - 2 - it->second)); break; }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    auto shadow = [&]() -> const Replica& { return r.c[0].core->replicas()[r.c[1].core->id()]; };
+    run(400);
+    CHECK(rep->mode() == Replay::Mode::Waiting); // 0.6 s have not passed
+    run(600);
+    CHECK(rep->mode() == Replay::Mode::Foot && shadow().valid && shadow().meta.model == 0xAA && std::fabs(shadow().sample.pos.x - 2) < 0.05f);
+    vel = {5, 0, 0}; run(900);
+    compare = true; run(700); compare = false;
+    CHECK(worst > 0 && worst < 0.3f); // the same path, 0.6 s later
+    vel = {}; run(800);
+    // At the wheel: the copy drives a car of its own, under an id of its own.
+    flags = kFlagVehicle; meta.model2 = 0x4444;
+    run(300);
+    CHECK(rep->mode() == Replay::Mode::Foot); // not yet
+    run(700);
+    const uint16_t theirs = r.c[0].core->my_car(), own = r.c[1].core->my_car();
+    CHECK(rep->mode() == Replay::Mode::Driving && is_entity(theirs) && is_entity(own) && own != theirs && shadow().meta.model2 == 0x4444 && shadow().meta.car == own);
+    // Out again: the copy's car stands where it left it. And in once more: the same car.
+    flags = 0; meta.model2 = 0;
+    OwnedEntity mine;
+    mine.k = kParkedK; mine.kind = Kind::Vehicle; mine.model = 0x4444; mine.pos = pos;
+    list = {mine};
+    run(1200);
+    CHECK(rep->mode() == Replay::Mode::Foot && rep->counts().left == 1 && r.c[1].core->my_car() == own);
+    CHECK(r.seen(0, own) && is_parked(r.seen(0, own)->meta) && std::fabs(r.seen(0, own)->sample.pos.x - pos.x - 2) < 0.1f);
+    flags = kFlagVehicle; meta.model2 = 0x4444; meta.car = theirs; list.clear();
+    run(1200);
+    CHECK(rep->mode() == Replay::Mode::Driving && r.c[1].core->my_car() == own && rep->counts().claims == 1 && rep->counts().given == 1 && !r.seen(0, own));
+    flags = 0; meta.model2 = 0; meta.car = kNoLink; list = {mine};
+    run(1200);
+    CHECK(rep->mode() == Replay::Mode::Foot && r.seen(0, own));
+    // The player it follows takes the car the copy left: the copy is told, and lists it no more.
+    run(1000);
+    flags = kFlagVehicle; meta.model2 = 0x4444; meta.car = own;
+    run(500);
+    CHECK(r.c[0].core->my_car() == own && rep->counts().lost == 1 && r.c[1].core->my_car() == kNoLink);
+    run(700);
+    CHECK(rep->mode() == Replay::Mode::Driving && is_entity(r.c[1].core->my_car()) && r.c[1].core->my_car() != own); // and drives another one, later
+    flags = 0; meta.model2 = 0; meta.car = kNoLink;
+    run(1000);
+    // A new session of the copy starts from nothing.
+    r.rejoin(1, "again");
+    rep->reset();
+    wire();
+    run(300);
+    CHECK(rep->mode() == Replay::Mode::Waiting);
+    // --take-cars: a car someone left (here the one from before its new session: the server kept it,
+    // and it stands nearest) is taken, driven a little, and left again, under its id.
+    rc.take_cars = true;
+    rep = std::make_unique<Replay>(rc);
+    wire();
+    mine.gen = 5;
+    list = {mine};
+    run(3400);
+    const uint16_t lent = r.c[1].core->my_car();
+    CHECK(rep->mode() == Replay::Mode::Borrowing && is_entity(lent) && rep->counts().given == 1 && shadow().meta.car == lent);
+    list.clear(); // (its game sees it gone)
+    run(3000);
+    CHECK(rep->mode() == Replay::Mode::Foot && rep->counts().left == 1 && r.seen(0, lent) && is_parked(r.seen(0, lent)->meta) && std::fabs(r.seen(0, lent)->sample.pos.x - mine.pos.x - 2) < 0.3f);
+    // The one it follows rides as a passenger in a car that stands: the copy sits in it too, in another seat.
+    flags = kFlagVehicle; meta.model2 = 0x4444; meta.seat = 1; meta.car = lent;
+    run(400);
+    CHECK(shadow().valid && r.seen(1, r.c[0].core->id())->meta.car == lent);
+    run(500);
+    CHECK(rep->mode() == Replay::Mode::Riding && rep->counts().rides == 1 && shadow().meta.car == lent && shadow().meta.seat == 2 && std::fabs(shadow().sample.pos.x - mine.pos.x - 2) < 0.3f);
+    for (const std::string& t : said) if (t.empty() || t.size() > 190) CHECK(false);
+}
+
+// What a client's game can do, told to the server: the wire, the log, the operator's command.
+static void test_ready() {
+    ReadyMsg m, back;
+    m.token = 5; m.seq = 2; m.r = {ClientKind::Game, true, 1794606036u, kAbleAll, kAblePeds | kAbleCars, kAbleSteering, kAblePeds, 3, 0x1611B03C7B2551EEull};
+    uint8_t b[96];
+    const size_t n = encode(m, 4, b, sizeof b);
+    auto decodes = [&](size_t len) { Reader r(b + kClientPrefix, len - kClientPrefix); return decode(back, r); };
+    CHECK(decodes(n) && back.r == m.r && back.token == 5 && back.seq == 2);
+    CHECK(!decodes(n - 1));
+    b[kClientPrefix + 8] = 3; CHECK(!decodes(n)); // no such kind of client
+    b[kClientPrefix + 8] = 1; b[kClientPrefix + 9 + 4 + 3] = 0xFF; CHECK(!decodes(n)); // features nobody has heard of
+    CHECK(able_text(0) == "none" && able_text(kAblePeds | kAbleLoading) == "players loading" && able_text(kAbleAll).size() > 100);
+
+    Rig r;
+    r.hold({}, {3, 0, 0}, {}, 300);
+    Ready q;
+    q.kind = ClientKind::Game; q.build = 42; q.on = kAblePeds | kAbleCars | kAbleSteering | kAbleSight; q.can = kAblePeds | kAbleCars | kAbleSteering;
+    r.c[0].core->report_ready(q);
+    Ready bot;
+    bot.kind = ClientKind::Headless;
+    r.c[1].core->report_ready(bot);
+    r.hold({}, {3, 0, 0}, {}, 300);
+    CHECK(r.logged("r0: game build 42; no faults; not in this game: sight") == 1 && r.logged("r1: a client without a game") == 1 && r.logged("lost to faults") == 0);
+    r.hold({}, {3, 0, 0}, {}, 900); // (said again: not logged again)
+    CHECK(r.logged("game build 42") == 1);
+    q.can &= ~kAbleSteering; q.lost = kAbleSteering; q.faults = 3; q.last_fault = 0xABCD; q.proven = kAblePeds;
+    r.c[0].core->report_ready(q);
+    r.hold({}, {3, 0, 0}, {}, 300);
+    CHECK(r.logged("3 native faults, the last in 0x000000000000ABCD") == 1 && r.logged("lost to faults: steering") == 1);
+    r.server->command("ready r0");
+    r.hold({}, {3, 0, 0}, {}, 200);
+    CHECK(r.logged("seen to work: players") == 1 && r.logged("not confirmed yet: cars") == 1 && r.logged("a client without a game") == 1);
+    r.server->command("ready nobody");
+    q.off = true; q.faults = 4;
+    r.hold({}, {3, 0, 0}, {}, 1000);
+    r.c[0].core->report_ready(q); // and off, with the goodbye right behind it
+    r.c[0].core->update(now_us());
+    r.c[0].core->disconnect();
+    r.hold({}, {3, 0, 0}, {}, 200);
+    CHECK(r.logged("no player 'nobody'") == 1 && r.logged("SWITCHED ITSELF OFF; 4 native faults") == 1);
+}
+
 int main() {
     test_wire();
     test_messages();
@@ -3412,6 +3589,8 @@ int main() {
     test_adaptive_horizon();
     test_interest_ahead();
     test_world_delta();
+    test_track_and_replay();
+    test_ready();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

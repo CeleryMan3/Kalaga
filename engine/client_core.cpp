@@ -146,6 +146,13 @@ void ClientCore::update(uint64_t now) {
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
             it = ++h.tries == 5 ? pending_harm_.erase(it) : std::next(it);
         }
+        if (ready_.r.kind != ClientKind::Unknown && (!ready_sent_us_ || since(now, ready_sent_us_) >= (ready_tries_ > 0 ? 500'000u : 15'000'000u))) {
+            if (ready_tries_ > 0) --ready_tries_;
+            ready_sent_us_ = now;
+            ready_.token = token_; ++ready_.seq;
+            uint8_t b[96];
+            send_sealed(b, encode(ready_, id_, b, sizeof b), kClientPrefix);
+        }
         const MissionSt said = static_cast<MissionSt>(mission_out_.m.state & 7);
         const uint64_t quiet = since(now, mission_out_.sent_us);
         // An end is said again each second for as long as the server still has our mission running:
@@ -217,6 +224,11 @@ void ClientCore::send_state(uint64_t now, Vec3 pos, Vec3 vel, float heading, uin
     m.has_detail = player_detail_.due(now, meta.model, meta.model2, static_cast<uint8_t>(flags & (kFlagDead | kFlagVehicle)), detail, meta.look);
     uint8_t b[160];
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+}
+
+void ClientCore::report_ready(const Ready& r) {
+    if (ready_.r == r) return;
+    ready_.r = r; ready_tries_ = 3; ready_sent_us_ = 0;
 }
 
 void ClientCore::report_mission(MissionSt state, uint8_t stage, bool cutscene, const std::string& name, const std::string& goal) {

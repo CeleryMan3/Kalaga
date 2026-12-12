@@ -180,8 +180,21 @@ void stage(int n, const char* what, long long v = 0) {
 
 bool g_fault_off = false; // the plugin is switched off: the frame function is not called again
 bool g_off_pending = false; // a native the plugin cannot do without faulted: off after this frame
+bool g_cleaning = false;    // the clean-up after that is running: natives answer again, but none that the plugin went off for
+std::unordered_map<uint64_t, int> g_faults; // by native: how often it faulted
+uint64_t g_last_fault = 0;
+// The natives everything else stands on: "missing" from one of them would be read as an
+// answer (every entity gone, nothing deleted, us at 0,0,0). One fault and the plugin goes off.
+bool is_core(uint64_t id) {
+    static const uint64_t kCore[] = {kPlayerPedId, native::kEntityExists, 0x6C660BB25792A0F9ull /* GET_ENTITY_COORDS */,
+                                     native::kDeleteEntity, 0xF7D1A79123E63D77ull /* SET_ENTITY_AS_MISSION_ENTITY */,
+                                     0xE2DA35F466854298ull /* IS_PED_IN_ANY_VEHICLE */, 0xE5D157829F6B52FEull /* GET_VEHICLE_PED_IS_USING */};
+    return std::find(std::begin(kCore), std::end(kCore), id) != std::end(kCore);
+}
 const char* g_off_why = "";
 void (*g_on_off)() = nullptr;
+bool (*g_after_off)() = nullptr; // frames after that, while it says there is something left to undo
+int g_after_left = 1200;
 uint32_t g_generation = 0; // counts natives dropped (native_exists answers change)
 
 // What we catch: the faults a wrong argument or a stale handle makes. Anything else (a stack
@@ -203,11 +216,23 @@ void switch_off(const char* why) {
     g_fault_off = true;
     log("the plugin is off until the game restarts: %s", why);
     g_tick_thread = GetCurrentThreadId();
+    g_cleaning = true; // (calls have answered nothing since the fault: without this the clean-up's would too)
     run_off_handler();
+    g_cleaning = false;
+}
+
+// Frames after the plugin went off: what it had asked the game for and was not done yet (a ped
+// being made) is waited for and removed, for twenty seconds at most.
+void after_off() {
+    if (g_after_left <= 0 || !g_after_off) return;
+    --g_after_left;
+    g_cleaning = true;
+    __try { if (!g_after_off()) g_after_left = 0; } __except (ours(GetExceptionCode(), true) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { g_after_left = 0; }
+    g_cleaning = false;
 }
 
 void tick_guarded() {
-    if (g_fault_off) return;
+    if (g_fault_off && g_after_left <= 0) return;
     static int faults = 0, in_a_row = 0;
     volatile bool ran = false; // (read by the handler: kept in memory)
     __try {
@@ -220,6 +245,7 @@ void tick_guarded() {
         if (thread <= 0 || !elected(frame, thread)) return;
         g_last_frame = frame;
         g_tick_thread = GetCurrentThreadId();
+        if (g_fault_off) { after_off(); g_tick_thread = 0; return; }
         stage(3, "first frame function call, frame", frame);
         ran = true;
         g_on_frame();
@@ -227,7 +253,7 @@ void tick_guarded() {
         in_a_row = 0;
     } __except (ours(GetExceptionCode(), true) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         if (faults++ < 10) log("frame faulted (0x%08lX)", GetExceptionCode());
-        if (ran && ++in_a_row >= 300) switch_off("300 frames in a row faulted"); // (a fault now and then over hours is not counted up)
+        if (ran && ++in_a_row >= 300) { g_off_why = "300 frames in a row faulted"; switch_off(g_off_why); }; // (a fault now and then over hours is not counted up)
     }
     if (g_off_pending) switch_off(g_off_why);
     g_tick_thread = 0;
@@ -449,6 +475,16 @@ bool native_exists(uint64_t id) { return g_natives.count(id) != 0; }
 uint32_t natives_generation() { return g_generation; }
 bool switched_off() { return g_fault_off; }
 bool going_off() { return g_fault_off || g_off_pending; }
+int native_faults(uint64_t id) { auto it = g_faults.find(id); return it == g_faults.end() ? 0 : it->second; }
+int faults_total() { int n = 0; for (const auto& [id, c] : g_faults) n += c; return n; }
+uint64_t last_fault() { return g_last_fault; }
+const char* off_reason() { return g_off_why; }
+bool attempt(void (*step)(), const char* what) {
+    __try { step(); return true; } __except (ours(GetExceptionCode(), true) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        log("%s faulted (0x%08lX): going on with the rest", what, GetExceptionCode());
+        return false;
+    }
+}
 // Called from DllMain's detach. From then on the detour only passes the game's calls on (no
 // frame runs again). `unloading`: a FreeLibrary (not the process ending), so the other threads
 // still run and the hook can be taken out as well. At process exit it is left: MinHook would
@@ -457,31 +493,28 @@ void stop(bool unloading) {
     g_detached.store(true, std::memory_order_release);
     if (unloading && g_hook_target) { MH_DisableHook(g_hook_target); g_hook_target = nullptr; }
 }
-void set_off_handler(void (*on_off)()) { g_on_off = on_off; }
+void set_off_handler(void (*on_off)(), bool (*after)()) { g_on_off = on_off; g_after_off = after; }
 uint32_t game_build() { return g_build; }
 
 uint64_t* call(uint64_t id, const uint64_t* args, int argc) {
     static uint64_t in[32], ret[16];
     memset(ret, 0, sizeof(ret));
     if (GetCurrentThreadId() != g_tick_thread) return ret; // only from the frame function
-    if (g_off_pending) return ret; // a native it cannot do without faulted this frame: nothing more is asked of the game
+    if (g_off_pending && !g_cleaning) return ret; // a native it cannot do without faulted this frame: nothing more is asked of the game
+    if (g_cleaning && is_core(id) && native_faults(id)) return ret; // the clean-up does without the one that failed
     auto it = g_natives.find(id);
     if (it == g_natives.end()) return ret;
     memcpy(in, args, sizeof(uint64_t) * static_cast<size_t>(argc));
     NativeContext ctx{in, ret, argc, 4};
     if (int code = call_handler(it->second, &ctx)) {
         memset(ret, 0, sizeof(ret));
-        // The natives everything else stands on: "missing" from one of them would be read as an
-        // answer (every entity gone, nothing deleted, us at 0,0,0). One fault and the plugin goes off.
-        static const uint64_t kCore[] = {kPlayerPedId, 0xD1F0E9882BD42914ull /* DOES_ENTITY_EXIST */, 0x6C660BB25792A0F9ull /* GET_ENTITY_COORDS */,
-                                         0x42E65B68B32C7387ull /* DELETE_ENTITY */, 0xF7D1A79123E63D77ull /* SET_ENTITY_AS_MISSION_ENTITY */,
-                                         0xE2DA35F466854298ull /* IS_PED_IN_ANY_VEHICLE */, 0xE5D157829F6B52FEull /* GET_VEHICLE_PED_IS_USING */};
-        static std::unordered_map<uint64_t, int> faults;
         static int said = 0;
-        const int n = ++faults[id];
-        const bool core = std::find(std::begin(kCore), std::end(kCore), id) != std::end(kCore);
-        if (said++ < 20) log("native 0x%016llX faulted (0x%08X)%s", static_cast<unsigned long long>(id), code,
+        const int n = ++g_faults[id];
+        g_last_fault = id;
+        const bool core = is_core(id);
+        if (said++ < 20) log("native 0x%016llX faulted (0x%08X)%s", static_cast<unsigned long long>(id), code, g_cleaning ? " in the clean-up" :
                              core ? ": the plugin cannot work without it" : n >= 3 ? ": three times, it is not called again" : "");
+        if (g_cleaning) return ret; // it is off already: the next step of the clean-up goes on
         if (core) { g_off_pending = true; g_off_why = "a native it cannot do without faulted"; }
         else if (n >= 3) { g_natives.erase(id); ++g_generation; } // not this build's after all: later calls answer nothing, and the plugin asks again what it has
     }
@@ -512,7 +545,7 @@ int g_stalled_n = 0;
 
 bool spawn_begin(uint64_t create, uint64_t task_type, const char* what, uint64_t* cells, SpawnTask& task) {
     task = SpawnTask{};
-    if (g_off_pending) return false; // switching off: nothing new is begun
+    if (going_off()) return false; // switching off: nothing new is begun
     if (g_stalled_n >= kMaxStalled) { // the game is not finishing what it was asked for: asking for more would only pile up
         static bool said = false;
         if (!said) { said = true; log("spawn: %d creations never finished; nothing new is made until one does", g_stalled_n); }
@@ -574,6 +607,7 @@ int spawn_poll(SpawnTask& task, Entity& out) {
 }
 
 int spawn_stalled() { return g_stalled_n; }
+bool can_spawn(bool vehicle) { return g_build == kKnownBuild && native_exists(vehicle ? kCreateVehicle : kCreatePed); }
 
 bool spawn_reap(Entity& out) {
     out = Entity{};

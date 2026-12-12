@@ -150,6 +150,9 @@ public:
     // does it to the real one. Said five times over half a second; totals, so repeats are safe.
     // `cause`: what this player did (the server hears nothing else, and checks it saw as much).
     void harm(uint16_t id, int amount, bool killed, Cause cause);
+    // What this client's game can do (messages.hpp: Ready). Said again when it changes, and
+    // now and then; the server's `ready` command shows it.
+    void report_ready(const Ready& r);
     // The player pressed the use key inside mark `mark` (a MarkKind::Use in this world).
     void send_use(int mark);
 
@@ -242,6 +245,9 @@ private:
     std::map<int, MarkView> marks_;
     uint8_t world_ = 0;
     uint32_t use_seq_ = 0;
+    ReadyMsg ready_;
+    int ready_tries_ = 0;
+    uint64_t ready_sent_us_ = 0;
     uint64_t late_hits_ = 0;
     MissionView mission_;
     struct MissionOut { MissionMsg m; int tries = 0; uint64_t sent_us = 0; bool used = false; } mission_out_;

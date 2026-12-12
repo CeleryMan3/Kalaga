@@ -29,7 +29,7 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 | Path | What it is |
 |---|---|
-| `engine/messages.hpp`, `wire.hpp` | The protocol (version 11): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 12): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
 | `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
 | `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
 | `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
@@ -349,5 +349,15 @@ Server, bots and plugin must all be protocol 11.
 - **Every street index** remembers that its car went to another player (it was the last eight).
 - **One passenger to a seat.** Who was heard in it first keeps it; another one who says the same seat is shown in the next free one (`seats_contested`).
 - **A host's jump (`ev.warp`)** goes to the players in the host's world only, and is dropped when the host leaves.
+
+## Added 2026-12-13 (protocol 12): shutdown recovery, readiness, replay bot, traces
+
+Server, bots and plugin must all be protocol 12.
+
+- **A fault gives the game back.** When a native the plugin cannot do without faults, the clean-up used to go through the same blocked path, so it did nothing: typing in chat at that moment left the player without controls. The clean-up now has natives again, all but the one that failed, and each step (controls first, then weather, mission flag and trains, then the other players) is guarded by itself. A ped still being made when it went off is removed when it arrives. `native/selftest.sh` runs the plugin's real code under Wine against a pretend game whose natives really fault, with the chat open.
+- **Readiness** (`Msg::Ready`). A client says its game build, what its player has switched on, what its game has the natives for, what was lost to faults, and what has been seen to work. The server logs the first report, every loss and a plugin that switches itself off; `ready [WHO]` on the console shows it all. The plugin logs the same line.
+- **Replay bot.** `mp-bot --replay NAME [--delay 3] [--take-cars] [--trace FILE.csv]` does what one player did, some seconds later: walks, drives, rides along, gets out and leaves its car, which that player can take. With `--take-cars` it also takes cars others left. It does not shoot or chat. (`engine/replay.hpp`, `engine/track.hpp`)
+- **Traces.** `trace=1` in `vicemp.ini` writes `vicemp-trace.csv`: where each player and thing near you should be, where it is, its car and seat, and why it is not there yet, on the server's clock. The log's status line has the average and the worst distance either way.
+- **`tools/bundle_logs.py`** packs logs into one local file without passwords, keys, addresses, e-mail addresses or home folders. Names and chat stay in.
 
 Not done: walls. The server has no map, so it believes the shooter's game about what stopped a bullet, and a wall does not shield from a blast. That needs the game's collision geometry on the server.
