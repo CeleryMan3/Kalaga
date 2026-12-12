@@ -31,7 +31,7 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 | Path | What it is |
 |---|---|
-| `engine/messages.hpp`, `wire.hpp` | The protocol (version 13): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 14): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
 | `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
 | `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
 | `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
@@ -402,3 +402,15 @@ the server goes back to what the shooter saw. No exchange of packets between two
 that difference, so this is a limit, not a bug.
 
 Not done: walls (see above). Two real games have never been connected to each other yet.
+
+## Added 2026-12-13 (protocol 14): a review's findings
+
+Server, bots and plugin must all be protocol 14. Each of the first four has a test that fails on the code before it.
+
+- **A death is seen before it is over.** With a short `--respawn-ms` the next life could begin before the player had heard of the death, and the last of its lost health went with the old life. A client now says which death it knows of, and is brought back only after that and after its own game has died and recovered (a client without a game: after a quarter of a second). A game that is loading is waited for.
+- **The host's jump stays in its world.** What a game signals (`ev.`) says whose it is and of which world; a client that has moved on, or that has heard that player leave, does not act on it, however late it comes.
+- **Seats are the car's.** A passenger's game says how many the car has, and the server gives out none past that. Who is too many is told so and stands; a viewer's game no longer puts them in the last seat, on top of whoever has it.
+- **Harm waits for room.** When the owner's combat queue is full, what was done to its peds is kept and added up until there is room, so a mission never goes on with a ped that is dead for everyone else.
+- **Getting into a car is shown from the first step**: the player says which car and which seat it is going for, also one of its own street, and the others' games walk it there.
+- **Engine health** travels beside the body's, through hand-overs too, and a rise counts as a repair. This game's unit for it is not known (0 to 1, or 0 to 1000), so the plugin reads it off whole cars first and neither says nor sets anything until it knows. Unverified in the game, like the boarding natives.
+- **`mp-bench --carjack` has to prove something**: 20 tries at least, 99% given, 95% of them within 250 ms and a round trip. Two players who reach for one car are counted apart: one of them gets it.
