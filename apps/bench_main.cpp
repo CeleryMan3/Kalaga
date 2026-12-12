@@ -13,6 +13,8 @@
 //            [--busy]         what players do besides moving: aim and car switches that change, a horn,
 //                             a thrown thing every two seconds from the shooters, a chat line now and then
 //            [--npcs 0]       every player's game shares this many street pedestrians (at most 40)
+//            [--carjack]      street authorities stand a car beside other players, who take it: how long the hand-over takes
+//            [--fixed-horizon] every replica is carried forward the connection's whole horizon (no adaptive shortening)
 #include "client_core.hpp"
 #include "server.hpp"
 #include "udp.hpp"
@@ -93,6 +95,12 @@ struct SimClient {
     unsigned throws = 0;
     std::vector<Agent> npcs;
     std::vector<uint8_t> npc_gen;
+    // --carjack: the car this client's street offers, and the one this player is taking.
+    bool offer = false, taking = false, got = false;
+    uint8_t offer_gen = 0;
+    Vec3 offer_pos;
+    uint64_t offer_until_us = 0, take_from_us = 0, next_take_us = 0;
+    uint16_t take_id = kNoLink;
     int64_t clock_skew_us = 0; // this client's own clock is off by this much
     uint64_t next_send_us = 0;
     uint64_t connect_at_us = 0;
@@ -105,7 +113,7 @@ struct Args {
     uint64_t seed = 42;
     std::string scenario = "city", predict = "auto", server, out, send = "change";
     double burst_ms = 0, churn_pct = 0, shooters_pct = 0;
-    bool busy = false;
+    bool busy = false, fixed_horizon = false, carjack = false;
     int npcs = 0;
 };
 
@@ -133,6 +141,8 @@ int main(int argc, char** argv) {
         else if (arg("--churn")) a.churn_pct = std::atof(argv[++i]);
         else if (arg("--shooters")) a.shooters_pct = std::atof(argv[++i]);
         else if (std::string(argv[i]) == "--busy") a.busy = true;
+        else if (std::string(argv[i]) == "--carjack") a.carjack = true;
+        else if (std::string(argv[i]) == "--fixed-horizon") a.fixed_horizon = true;
         else if (arg("--npcs")) a.npcs = std::clamp(std::atoi(argv[++i]), 0, kMissionK0);
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
@@ -197,6 +207,7 @@ int main(int argc, char** argv) {
         ClientConfig cc;
         cc.name = "bot" + std::to_string(i);
         cc.model = model;
+        cc.adaptive_horizon = !a.fixed_horizon;
         raw->core = std::make_unique<ClientCore>(cc, rng(), [raw, &rng, &gauss, half_rtt, jit, loss, burst_us](const uint8_t* d, size_t n) {
             uint64_t t = now_us();
             if (raw->up.drop(t, loss, burst_us, rng)) return;
@@ -205,6 +216,7 @@ int main(int argc, char** argv) {
         raw->core->set_hit_hook([raw](uint16_t shooter, uint16_t) { if (shooter == raw->core->id()) raw->hits++; });
         raw->was_connected = false;
     };
+    if (a.carjack) a.npcs = std::min(a.npcs, kMissionK0 - 1);
     for (int i = 0; i < a.clients; ++i) make_core(i);
 
     // --- measurements ---
@@ -213,6 +225,10 @@ int main(int argc, char** argv) {
     Hist near_gap(0.001, 2000);                         // seconds between updates of a player closer than 60 m
     Hist err_npc(0.01, 5000);                           // metres, shared street pedestrians
     Hist rejoin(0.001, 10000);                          // seconds from asking to join again to being in
+    Hist clock_err(0.00001, 10000);                     // seconds: a client's idea of server time against the truth
+    Hist handover(0.001, 5000);                         // seconds from getting into a street car to the server giving it
+    uint64_t corrections = 0, handover_failed = 0;      // players drawn over half a metre from where their next sample put them
+    uint64_t moving_looks = 0, underruns = 0;           // looks at a moving player; those past its newest sample's horizon (it stands still)
     uint64_t churns = 0, rejoin_failed = 0, shots_sent = 0, shot_hits = 0;
     // Coverage: every (viewer, player in range) pair looked at counts once, drawn or not. A replica
     // not updated for a second, or a player in range that is not shown at all, is not an error
@@ -232,6 +248,7 @@ int main(int argc, char** argv) {
         c->core->set_record_hook([&, c, i](uint16_t id, const Replica& rep, uint64_t prev_local) {
             if (!measuring || !c->core->clock_ready() || is_entity(id)) return;
             uint64_t t = now_us(); // the server shares this machine's monotonic clock, so sample times are comparable
+            if (rep.corrected_m > 0.5f) corrections++;
             if (t > rep.sample.t_us) age.add(static_cast<double>(t - rep.sample.t_us) * 1e-6);
             int ti = index_of_id[id];
             if (ti >= 0 && prev_local && (agents[static_cast<size_t>(ti)].pos - agents[static_cast<size_t>(i)].pos).length() < 60.0f)
@@ -319,6 +336,20 @@ int main(int argc, char** argv) {
                     if (c.connect_at_us > start + static_cast<uint64_t>(a.clients) * 5000) rejoin.add(static_cast<double>(now - c.connect_at_us) * 1e-6);
                 }
                 const Agent& g = me;
+                if (a.carjack && measuring && !g.driver) {
+                    if (c.taking && !c.got && c.core->my_car() == c.take_id) { handover.add(static_cast<double>(now - c.take_from_us) * 1e-6); c.got = true; }
+                    if (c.taking && now - c.take_from_us > 2'000'000) { if (!c.got) handover_failed++; c.taking = false; c.next_take_us = now + 1'000'000; }
+                    if (!c.taking && now >= c.next_take_us && now + 3'000'000 < end) {
+                        c.next_take_us = now + 50'000;
+                        for (uint16_t id : c.core->live()) {
+                            const Replica& r = c.core->replicas()[id];
+                            if (!is_entity(id) || !r.has_meta || r.meta.kind != Kind::Vehicle || r.meta.owner == kNoLink || r.meta.owner == c.core->id() || r.meta.model != 0x900) continue;
+                            if ((r.sample.pos - g.pos).length() > 6.0f) continue;
+                            c.taking = true; c.got = false; c.take_id = id; c.take_from_us = now;
+                            break;
+                        }
+                    }
+                }
                 if (now >= c.next_send_us) {
                     c.next_send_us = std::max(c.next_send_us + send_period, now - send_period);
                     Meta meta;
@@ -334,7 +365,8 @@ int main(int argc, char** argv) {
                             if (c.shooter) det.yaw = static_cast<uint8_t>(beat * 8);
                         }
                     }
-                    c.core->send_state(local, g.pos, g.vel(), g.heading, g.driver ? kFlagVehicle : 0, meta, det);
+                    if (c.taking) { meta = {}; det = {}; meta.model = 0x100; meta.model2 = 0x900; meta.car = c.take_id; }
+                    c.core->send_state(local, g.pos, g.vel(), g.heading, g.driver || c.taking ? kFlagVehicle : 0, meta, det);
                     if (a.busy && now >= c.next_extra_us) {
                         c.next_extra_us = now + 2'000'000;
                         if (c.shooter) { // a throw: it flies, then it goes off
@@ -345,7 +377,7 @@ int main(int argc, char** argv) {
                         if (i % 25 == 0 && (now / 2'000'000) % 3 == 0) c.core->send_chat("a line from the benchmark");
                     }
                 }
-                if (!c.npcs.empty() && now >= c.next_npc_us && c.core->authority()) { // ten lists a second, as the game plugin sends them
+                if ((!c.npcs.empty() || a.carjack) && now >= c.next_npc_us && c.core->authority()) { // ten lists a second, as the game plugin sends them
                     c.next_npc_us = now + 100'000;
                     OwnedEntity list[kMaxOwned];
                     for (size_t k = 0; k < c.npcs.size(); ++k) {
@@ -359,7 +391,24 @@ int main(int argc, char** argv) {
                         e.k = static_cast<uint8_t>(k); e.gen = c.npc_gen[k]; e.kind = Kind::Ped; e.model = 0x5000 + k;
                         e.pos = n.pos; e.vel = n.vel(); e.heading = n.heading;
                     }
-                    c.core->send_entities(local, list, static_cast<int>(c.npcs.size()));
+                    size_t n_list = c.npcs.size();
+                    if (a.carjack) { // a car beside some player on foot nearby, for three seconds or until it is taken
+                        if (c.offer && now > c.offer_until_us) c.offer = false;
+                        if (!c.offer && now > c.offer_until_us + 1'000'000) {
+                            for (int j = 0; j < a.clients && !c.offer; ++j) {
+                                const Agent& o = agents[static_cast<size_t>((j + static_cast<int>(steps)) % a.clients)];
+                                if (&o == &g || o.driver || (o.pos - g.pos).length() > 120.0f) continue;
+                                c.offer = true; c.offer_pos = o.pos + Vec3{2, 0, 0}; c.offer_until_us = now + 3'000'000;
+                                c.offer_gen = static_cast<uint8_t>((c.offer_gen + 1) & 15);
+                            }
+                        }
+                        if (c.offer) {
+                            OwnedEntity& e = list[n_list];
+                            e.k = static_cast<uint8_t>(n_list); e.gen = c.offer_gen; e.kind = Kind::Vehicle; e.model = 0x900; e.pos = c.offer_pos;
+                            n_list++;
+                        }
+                    }
+                    c.core->send_entities(local, list, static_cast<int>(n_list));
                 }
                 if (c.shooter && measuring && now >= c.next_fire_us && c.core->clock_ready()) { // at the nearest player, where this client draws it
                     c.next_fire_us = now + 500'000;
@@ -402,6 +451,7 @@ int main(int argc, char** argv) {
                 uint64_t local = c.local(now);
                 const auto& reps = c.core->replicas();
                 std::fill(shown.begin(), shown.end(), 0);
+                clock_err.add(std::fabs(static_cast<double>(static_cast<int64_t>(c.core->server_time(local)) - static_cast<int64_t>(now))) * 1e-6);
                 for (uint16_t id : c.core->live()) {
                     const Replica& r = reps[id];
                     const bool stale = local - r.updated_local_us > 1'000'000;
@@ -426,6 +476,10 @@ int main(int argc, char** argv) {
                     shown[static_cast<size_t>(ti)] = 1;
                     pairs++;
                     if (stale) { stale_pairs++; continue; }
+                    if (g.speed > 0.5f) {
+                        moving_looks++;
+                        if (static_cast<double>(static_cast<int64_t>(c.core->server_time(local)) - static_cast<int64_t>(r.sample.t_us)) * 1e-6 > static_cast<double>(c.core->horizon_of(r))) underruns++;
+                    }
                     double e = (c.core->render_pos(r, local) - g.pos).length();
                     (g.driver ? err_drive : err_walk).add(e);
                 }
@@ -511,6 +565,14 @@ int main(int argc, char** argv) {
     const double coverage = pairs ? 100.0 * static_cast<double>(pairs - stale_pairs - missing_pairs) / static_cast<double>(pairs) : 0.0;
     std::printf("coverage            %.2f%% of %llu in-range looks drawn fresh; %llu stale (no update for 1 s), %llu not shown at all\n", coverage,
                 static_cast<unsigned long long>(pairs), static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs));
+    const double pair_min = static_cast<double>(pairs) * 0.016 / 60.0; // a look every 16 ms
+    const double per_min = pair_min > 0 ? static_cast<double>(corrections) / pair_min : 0.0, under_pct = moving_looks ? 100.0 * static_cast<double>(underruns) / static_cast<double>(moving_looks) : 0.0;
+    std::printf("corrections         %.2f over 0.5 m per player watched per minute (%llu)\n", per_min, static_cast<unsigned long long>(corrections));
+    std::printf("underruns           %.2f%% of %llu looks at a moving player were past what its newest sample foresees\n", under_pct, static_cast<unsigned long long>(moving_looks));
+    std::printf("clock error ms      p50 %.2f  p95 %.2f  p99 %.2f\n", clock_err.pct(0.5) * 1e3, clock_err.pct(0.95) * 1e3, clock_err.pct(0.99) * 1e3);
+    if (a.carjack)
+        std::printf("car hand-over ms    p50 %.0f  p95 %.0f  p99 %.0f  (%llu given, %llu not within 2 s)\n", handover.pct(0.5) * 1e3, handover.pct(0.95) * 1e3, handover.pct(0.99) * 1e3,
+                    static_cast<unsigned long long>(handover.n), static_cast<unsigned long long>(handover_failed));
     if (a.npcs > 0)
         std::printf("street left out     %llu looks over 30 m off (mostly ones made again elsewhere), %llu stale\n", static_cast<unsigned long long>(npc_far),
                     static_cast<unsigned long long>(npc_stale));
@@ -535,12 +597,12 @@ int main(int argc, char** argv) {
                          "\"duration_s\":%d,\"tick_ms\":{\"p50\":%.3f,\"p99\":%.3f,\"max\":%.3f},\"late_ticks\":%llu,\"kbps_per_client\":%.1f,"
                          "\"state_age_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"near_gap_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
                          "\"err_walk_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"err_drive_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
-                         "\"late_steps_pct\":%.2f,\"coverage_pct\":%.2f,\"stale_pairs\":%llu,\"missing_pairs\":%llu,\"valid\":%s}\n",
+                         "\"late_steps_pct\":%.2f,\"coverage_pct\":%.2f,\"stale_pairs\":%llu,\"missing_pairs\":%llu,\"corrections_per_min\":%.3f,\"underrun_pct\":%.3f,\"clock_err_ms_p95\":%.3f,\"handover_ms_p95\":%.1f,\"valid\":%s}\n",
                          a.scenario.c_str(), a.clients, connected, a.rtt_ms, a.jitter_ms, a.loss_pct, a.predict.c_str(), static_cast<unsigned long long>(a.seed),
                          a.duration, tp(0.5), tp(0.99), tp(1.0), static_cast<unsigned long long>(ss.late_ticks), kbps, age.pct(0.5) * 1e3, age.pct(0.95) * 1e3,
                          age.pct(0.99) * 1e3, near_gap.pct(0.5) * 1e3, near_gap.pct(0.95) * 1e3, near_gap.pct(0.99) * 1e3, err_walk.pct(0.5) * 100,
                          err_walk.pct(0.95) * 100, err_walk.pct(0.99) * 100, err_drive.pct(0.5) * 100, err_drive.pct(0.95) * 100, err_drive.pct(0.99) * 100,
-                         late_pct, coverage, static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs), gen_ok ? "true" : "false");
+                         late_pct, coverage, static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs), per_min, under_pct, clock_err.pct(0.95) * 1e3, handover.pct(0.95) * 1e3, gen_ok ? "true" : "false");
             std::fclose(f);
         }
     }

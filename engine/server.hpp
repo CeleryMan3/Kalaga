@@ -17,6 +17,7 @@ struct ServerConfig {
     int max_players = 100;
     float cell_size = 128.0f;       // metres: the spatial grid
     float interest_radius = 400.0f; // players further than this are not replicated
+    float interest_lookahead_s = 1.5f; // ...unless they close in this fast: shown early by how far they close in this time (up to a quarter of the radius)
     int max_client_kbps = 800;      // outbound budget per client
     float max_speed = 120.0f;       // m/s: faster movement is refused
     int timeout_ms = 5000;
@@ -77,6 +78,11 @@ struct ServerStats {
     uint64_t uses = 0;         // use-key presses in a mark, passed to the scripts
     uint64_t name_taken = 0; // Connects refused: the name's saved record belongs to another player's key
     uint64_t join_limited = 0, replayed = 0, shed_events = 0; // joins held back; Connects seen before; reliable events a full queue went without
+    uint64_t expired_events = 0; // hit events that waited past their deadline and were never sent
+    uint64_t stale_owner = 0;    // street records from a game older than that index's last hand-over (a late packet)
+    uint64_t interest_early = 0; // looks at something beyond the radius because it is closing in
+    uint64_t save_tick_us = 0;  // what handing the last save to the saver cost the tick
+    uint64_t harm_merged = 0, car_handovers = 0, vars_refused = 0; // harm reports folded into one per ped per tick; street cars taken over; host variables refused
     int peak_players = 0, peak_entities = 0;
     // Where a tick's time goes, in microseconds summed over all ticks: packets in, the grid,
     // replication (interest and encoding), shots and the reliable lane, the socket flush.

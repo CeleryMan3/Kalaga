@@ -44,6 +44,11 @@ uint32_t natives_generation();
 // `on_off` runs once then, on the tick thread (natives may be called), to undo what it did.
 void set_off_handler(void (*on_off)());
 bool switched_off();
+// True from the moment a native the plugin cannot do without faults: the rest of that frame
+// does nothing more in the game (calls answer zero, no creation is begun) and sends nothing.
+bool going_off();
+// DllMain's detach: no frame runs again; the hook is taken out too when `unloading` (FreeLibrary).
+void stop(bool unloading);
 
 // The raw call: up to 32 argument cells in, 16 result cells out (zeroed when the
 // native is missing or faulted). Only inside on_frame.
@@ -133,6 +138,20 @@ inline bool IS_MODEL_A_PED(uint64_t key) { return flag(kModelIsPed, key); }
 inline bool IS_MODEL_A_VEHICLE(uint64_t key) { return flag(kModelIsVehicle, key); }
 inline bool IS_WEAPON_VALID(uint32_t weapon) { return flag(kWeaponValid, weapon); } // Kerosene's weapon list, checked in game
 inline int GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(Entity v) { return invoke<int>(kMaxPassengers, v); }
+// A model this plugin asked for and no longer needs: the game may let it go (ViceHook's table, "corroborated").
+constexpr uint64_t kModelRelease = 0xD742B065B5269106ull;
+inline void SET_MODEL_AS_NO_LONGER_NEEDED(uint64_t key) { invoke<void>(kModelRelease, key); }
+// Getting in and out of a car on foot, as the game animates it (table: "corroborated"; layouts
+// from the table's argument kinds: enter (ped, car, timeout ms, seat, speed, flags),
+// leave (ped, car, flags, then three the table does not name: passed as nothing)).
+constexpr uint64_t kEnterVehicle = 0xB92F63573DF1AF55ull, kLeaveVehicle = 0x5B6F41FD2C24319Eull;
+inline void TASK_ENTER_VEHICLE(Entity ped, Entity car, int timeout_ms, int seat, float speed) { invoke<void>(kEnterVehicle, ped, car, timeout_ms, seat, speed, 1); }
+inline void TASK_LEAVE_VEHICLE(Entity ped, Entity car) { invoke<void>(kLeaveVehicle, ped, car, 0, 0, 0, 0); }
+// When the game itself has the player's controls (no IS_PLAYER_CONTROL_ON in this build's table):
+// the player is dead, being teleported, or the screen is faded out (all "corroborated").
+constexpr uint64_t kPlayerDead = 0x98670C68D163C034ull, kTeleportActive = 0x787C014AF7A11514ull, kScreenFadedOut = 0x20D007B80AB8D37Full;
+inline bool IS_PLAYER_TELEPORT_ACTIVE() { return flag(kTeleportActive); }
+inline bool IS_SCREEN_FADED_OUT() { return flag(kScreenFadedOut); }
 // Walking: the only way this build animates a ped's legs is a task that moves it.
 // blend: 1 walks, 2 runs, 3 sprints.
 inline void TASK_GO_STRAIGHT_TO_COORD(Entity ped, float x, float y, float z, float blend, int time_ms) {
@@ -212,6 +231,16 @@ inline void BREAK_DOOR(Entity v, int door) { invoke<void>(0x5E39287F699930DFull,
 inline void OPEN_DOOR(Entity v, int door) { invoke<void>(0x5B98DBEDAAF31C6Dull, v, door, 0, 0); }
 inline void SHUT_DOOR(Entity v, int door) { invoke<void>(0xE02F15F695C3DB46ull, v, door, 0); }
 inline void REPAIR_VEHICLE(Entity v) { invoke<void>(0x562E51A9867EED7Dull, v); }
+// Protocol 11: a car wrecked or burning, and its front wheels (table: all "corroborated").
+// A vehicle that IS_ENTITY_DEAD is a wreck. This build has no getter for the steering angle:
+// it is worked out from how fast the car turns (see steer_of in plugin.cpp).
+constexpr uint64_t kEntityDead = 0x18AFB44582A4E077ull, kOnFire = 0x31DA83C1E4283C8Eull, kSetEngineHealth = 0x74B9AB107423A466ull,
+                   kUndriveable = 0x8EC5D56B9177B454ull, kSteerBias = 0x1611B03C7B2551EEull;
+inline bool IS_ENTITY_DEAD(Entity e) { return flag(kEntityDead, e); }
+inline bool IS_ENTITY_ON_FIRE(Entity e) { return flag(kOnFire, e); }
+inline void SET_VEHICLE_ENGINE_HEALTH(Entity v, float hp) { invoke<void>(kSetEngineHealth, v, hp); }
+inline void SET_VEHICLE_UNDRIVEABLE(Entity v, bool on) { invoke<void>(kUndriveable, v, int(on)); }
+inline void SET_VEHICLE_STEER_BIAS(Entity v, float bias) { invoke<void>(kSteerBias, v, bias); }
 // Paint is a purchasable mod item. Layouts inferred from the VISE paint audit.
 // The colour lookup also keeps arbitrary item hashes away from the fitting native.
 inline bool IS_PAINT_ITEM(uint32_t item) {
@@ -234,6 +263,7 @@ constexpr uint64_t kCutscenePlaying = 0x5729033625EDA6F2ull, kSetPlayerControl =
 inline bool IS_CUTSCENE_PLAYING() { return flag(kCutscenePlaying); } // Modmee and Kerosene Multi read it in game
 // Takes the controls from the player, or gives them back (vise-menu: player index, on, flags 0).
 inline void SET_PLAYER_CONTROL(bool on) { invoke<void>(kSetPlayerControl, invoke<int>(kPlayerIndex), int(on), 0); }
+inline bool IS_PLAYER_DEAD() { return flag(kPlayerDead, invoke<int>(kPlayerIndex)); }
 inline Vector3 GET_PED_BONE_COORDS(Entity ped, int bone) { return invoke<Vector3>(kBoneCoords, ped, bone, Vector3{}); }
 constexpr int kHeadBone = 31086; // SKEL_Head (vise-menu)
 // How far a model reaches above its origin. Two vectors come back, into buffers either layout fits (as Kerosene reads them).

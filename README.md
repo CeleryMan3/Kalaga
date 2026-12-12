@@ -29,7 +29,7 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 | Path | What it is |
 |---|---|
-| `engine/messages.hpp`, `wire.hpp` | The protocol (version 10): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 11): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
 | `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
 | `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
 | `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
@@ -326,3 +326,21 @@ The plugin loads, hooks the tick, connects, reports the game's mission and cutsc
 - **mp-server.** Numeric arguments are range-checked (`--port 70000` was port 4464); the banner shows the player and tick limits the server really uses. A server started in the background no longer stops (SIGTTIN) when someone types; it reads the console only while it has the terminal.
 - **mp-bot** checks `--name`, `--identity` and `--at` before connecting and says what a Reject can mean (full, name taken, or a name kept for another key).
 - **mp-bench** no longer passes on nothing: 2 clients at least, 200 samples per kind of player the scenario has, and a coverage target (99% of in-range viewer/player looks drawn fresh; stale and missing ones are counted, not left out). Skipped steps after a stall count as late. Measured ticks are taken from the end of the run, and more than 1% of them over their period fails the tick target. Street looks over 30 m off are counted and printed.
+
+## Added 2026-12-12 (protocol 11): car hand-over, host variables, car state
+
+Server, bots and plugin must all be protocol 11.
+
+- **Carjacking keeps one car.** A player at the wheel (seat 0) whose state names a street car it is shown (`meta.car` = that replica's id) takes it, if it is of that model, within 10 m and not wrecked. The car goes on as that player's car under the same id. The game that listed it gets a `Given` event (`RelKind::Given`: its index, generation, the id and the new holder's slot); that entry is not heard again while that game goes on listing it. A player who gets into a car of its own street keeps the id the others know, with no event. `ClientCore::set_given_hook` and `set_car_hook` (the id the server gave our car) are the plugin's side.
+- **The host sets only its own variables.** From a game: `time` (HH:MM or HH:MM:SS), `weather` (up to 8 hex digits), `ev.warp` (`x y z n slot serial`, its own slot only), and names starting `host.`. Everything else is the scripts' and the admin's. Refusals are counted in `vars_refused`.
+- **Harm is told once per tick.** All reports against one ped in a tick reach its owner as one `Harm` event with the summed amount (`harm_merged` counts the folded ones).
+- **Saves hand over changes only.** The saver keeps its own copy of the world, seeded at start. A save gives it the players, variables and store keys that changed since the last one, plus where the players still here are. The tick no longer copies the whole world; `save_tick_us` is what the last hand-over cost.
+- **Car state.** `Detail` has `kCarWrecked`, `kCarBurning` (in `known`/`on`) and `kCarSteer` with a `steer` byte (front wheels, degrees, -90..90). They travel for players' cars and street cars like the other switches.
+
+### Networking additions (still protocol 11)
+
+- **Extrapolation per replica.** A replica whose motion proved hard to foresee (recent prediction error, hard turns, hard acceleration) is carried forward for less time, down to 50 ms, and for the connection's whole horizon again once it moves steadily (`ClientConfig::adaptive_horizon`; `mp-bench --fixed-horizon` compares).
+- **Interest looks ahead.** Something beyond the radius that closes in is shown early, by how far it closes in `interest_lookahead_s` (1.5 s; at most a quarter of the radius). What is shown stays shown to 1.2 times the radius, so nothing flickers at the edge.
+- **Hand-overs have an order.** Street records sampled before an index changed hands are not heard (`stale_owner`), and a car that just changed hands stays with its new driver for 1.5 s. A refused claim is repeated without making up car ids.
+- **Deadlines.** Hit markers that waited over a second are not sent (`expired_events`) or not shown (`late_hits`). The damage they tell the victim of is always delivered.
+- **Benchmark.** `mp-bench` prints corrections over 0.5 m, looks past a replica's horizon, clock error and, with `--carjack`, how long a car hand-over takes.

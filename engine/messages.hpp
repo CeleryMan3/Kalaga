@@ -61,7 +61,7 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 10;
+constexpr uint8_t kProtocol = 11;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
@@ -82,8 +82,12 @@ constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Use);
 // Mark: a place a server script shows the players (a label, an area to reach or to use):
 // `player` its number, `value` a MarkKind (None: it is gone), `other` its world, `name` its
 // label, `text` "x y z radius".
-enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7, Mission = 8, Mark = 9 };
-constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::Mark);
+// Given (to the owner only): another player took the street car this game lists at index
+// `player` (generation `value`): it goes on as that player's car, id `other`, held by slot
+// `hp`. The server no longer hears that entry: the game is to let its own copy go (or make it
+// the stand-in for id `other`), or there would be two cars.
+enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7, Mission = 8, Mark = 9, Given = 10 };
+constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::Given);
 // Point: only shown. Area: a script hears who walks into it. Use: a script hears who presses the use key in it.
 enum class MarkKind : uint8_t { None = 0, Point = 1, Area = 2, Use = 3 };
 constexpr int kMaxMarks = 64;
@@ -145,7 +149,10 @@ enum : uint8_t { kPedJump = 1, kPedClimb = 2, kPedFall = 4, kPedSwim = 8, kPedRe
 // How a ped moves, as its own game says (`move`): its gait in the low two bits (0: not said,
 // 1 walking, 2 running, 3 sprinting), and whether it is getting into or out of a vehicle.
 enum : uint8_t { kMoveGait = 3, kMoveEnter = 4, kMoveExit = 8 };
-enum : uint8_t { kCarEngine = 1, kCarLights = 2, kCarSiren = 4, kCarHorn = 8, kCarDoors = 16 };
+// kCarWrecked: it is destroyed (it burnt out, or blew up); kCarBurning: it is on fire now.
+// kCarSteer: a byte follows the switches, `steer`, how far its front wheels are turned.
+enum : uint8_t { kCarEngine = 1, kCarLights = 2, kCarSiren = 4, kCarHorn = 8, kCarDoors = 16, kCarWrecked = 32, kCarBurning = 64, kCarSteer = 128 };
+constexpr uint8_t kCarOnBits = kCarEngine | kCarLights | kCarSiren | kCarHorn | kCarWrecked | kCarBurning; // what `on` can say
 constexpr uint8_t kDoorMask = 63; // up to four side doors, hood and trunk
 struct Detail {
     uint8_t ped = 0, yaw = 0;
@@ -154,6 +161,7 @@ struct Detail {
     uint8_t ped2 = 0, move = 0;
     uint32_t weapon = 0;                 // with kPedArmed: the weapon in hand, as the game names it (0: it did not say)
     int8_t tilt_pitch = 0, tilt_roll = 0; // a vehicle's nose up and lean, in steps of 180/128 degrees
+    int8_t steer = 0;                     // with kCarSteer: its front wheels' angle, degrees, -90..90 (positive: to the left)
     bool operator==(const Detail&) const = default;
 };
 // kLookHealth alone is also how a ped's health travels: in its game's own points, kept by the server.
@@ -395,7 +403,7 @@ inline float read_heading(Reader& r, bool& has_detail) {
 // The first byte: the ped's four bits, then which parts follow: 16 the car's switches,
 // 32 more posture, 64 a tilt, 128 how it moves. A weapon follows whenever the ped is armed.
 inline size_t detail_size(const Detail& d) {
-    return 1u + ((d.ped & kPedAim) ? 2u : 0u) + ((d.ped & kPedArmed) ? 4u : 0u) + (d.known ? 2u : 0u) + ((d.known & kCarDoors) ? 1u : 0u) +
+    return 1u + ((d.ped & kPedAim) ? 2u : 0u) + ((d.ped & kPedArmed) ? 4u : 0u) + (d.known ? 2u : 0u) + ((d.known & kCarDoors) ? 1u : 0u) + ((d.known & kCarSteer) ? 1u : 0u) +
            (d.ped2 ? 1u : 0u) + (d.tilt_pitch || d.tilt_roll ? 2u : 0u) + (d.move ? 1u : 0u);
 }
 inline void put_detail(Writer& w, const Detail& d) {
@@ -406,6 +414,7 @@ inline void put_detail(Writer& w, const Detail& d) {
     if (d.known) {
         w.u8(d.known); w.u8(d.on);
         if (d.known & kCarDoors) w.u8(d.open);
+        if (d.known & kCarSteer) w.u8(static_cast<uint8_t>(d.steer));
     }
     if (d.ped2) w.u8(d.ped2);
     if (tilt) { w.u8(static_cast<uint8_t>(d.tilt_pitch)); w.u8(static_cast<uint8_t>(d.tilt_roll)); }
@@ -422,8 +431,9 @@ inline bool get_detail(Reader& r, Detail& d) {
     if (d.ped & kPedArmed) d.weapon = r.u32();
     if (bits & 16) {
         d.known = r.u8(); d.on = r.u8();
-        if (!d.known || (d.known & ~31) || (d.on & ~(d.known & 15))) return false;
+        if (!d.known || (d.on & ~(d.known & kCarOnBits))) return false;
         if (d.known & kCarDoors) { d.open = r.u8(); if (d.open & ~kDoorMask) return false; }
+        if (d.known & kCarSteer) { d.steer = static_cast<int8_t>(r.u8()); if (d.steer < -90 || d.steer > 90) return false; }
     }
     if (bits & 32) { d.ped2 = r.u8(); if (!d.ped2 || (d.ped2 & ~127)) return false; }
     if (bits & 64) {
@@ -435,7 +445,7 @@ inline bool get_detail(Reader& r, Detail& d) {
 }
 // What of a detail belongs to a ped, and what to a vehicle.
 inline bool ped_part(const Detail& d) { return d.ped || d.ped2 || d.move || d.yaw || d.pitch || d.weapon; }
-inline bool car_part(const Detail& d) { return d.known || d.on || d.open || d.tilt_pitch || d.tilt_roll; }
+inline bool car_part(const Detail& d) { return d.known || d.on || d.open || d.tilt_pitch || d.tilt_roll || d.steer; }
 inline size_t look_size(const VehicleLook& v) {
     return 1u + ((v.known & kLookPaint) ? 8u : 0u) + ((v.known & kLookHealth) ? 2u : 0u) + ((v.known & kLookBroken) ? 1u : 0u) +
            ((v.known & kLookTyres) ? 1u : 0u) + ((v.known & kLookWindows) ? 1u : 0u);
@@ -573,6 +583,7 @@ inline size_t encode_reliable(uint16_t id, RelKind kind, uint16_t player, std::s
     if (kind == RelKind::Hit) { w.u8(damage); w.u8(life); }
     else if (kind == RelKind::Harm) { w.u16(hp); w.u8(life); } // life: 1 when `hp` is the server's count, 0 when the ped's health was never said
     else if (kind == RelKind::Mission) w.u8(damage);
+    else if (kind == RelKind::Given) w.u16(hp); // the slot now holding it
     return w.size();
 }
 inline size_t encode(const ReliableMsg& m, uint8_t* b, size_t cap) {
@@ -594,6 +605,9 @@ inline bool decode(ReliableMsg& m, Reader& r) {
         if ((m.value & 7) > static_cast<uint8_t>(MissionSt::Over) || (m.value & ~(7 | kMissionCut))) return false;
     } else if (m.kind == RelKind::Mark) {
         if (m.player >= kMaxMarks || m.value > static_cast<uint8_t>(MarkKind::Use) || m.other > 255) return false;
+    } else if (m.kind == RelKind::Given) {
+        m.hp = r.u16();
+        if (m.player >= kMissionK0 || !is_entity(m.other) || m.hp >= kEntityBase) return false;
     }
     return r.ok() && !r.left();
 }

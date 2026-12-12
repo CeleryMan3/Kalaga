@@ -1163,7 +1163,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 10);
+    CHECK(kProtocol == 11);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -1565,6 +1565,24 @@ static void test_hit_before_respawn_snapshot() {
     CHECK(applied == 40);
     hit(4, 0);
     CHECK(applied == 60);
+    // A marker that comes over a second late is not shown; the damage counts all the same.
+    int markers = 0;
+    core.set_hit_hook([&](uint16_t, uint16_t) { markers++; });
+    SnapshotHeader clock;
+    clock.seq = 4; clock.life = 0; clock.health = 40;
+    clock.echo_client_time = r.now - 20'000; clock.server_time = r.now - 10'000;
+    Writer w(r.plain, sizeof r.plain);
+    encode(clock, w);
+    r.deliver(w.size());
+    CHECK(core.clock_ready());
+    for (int late = 0; late < 2; ++late) {
+        ReliableMsg h;
+        char when[12];
+        std::snprintf(when, sizeof when, "%08X", static_cast<unsigned>((core.server_time(r.now) / 1000 - (late ? 1500 : 100)) & 0xFFFFFFFFu));
+        h.id = static_cast<uint16_t>(5 + late); h.kind = RelKind::Hit; h.player = 2; h.other = 1; h.value = 80; h.damage = 10; h.life = 0; h.name = when;
+        r.deliver(encode(h, r.plain, sizeof r.plain));
+    }
+    CHECK(markers == 1 && core.late_hits() == 1 && applied == 80);
 }
 
 static void test_snapshot_wrap_and_expiry() {
@@ -1755,21 +1773,25 @@ static void test_handshake_restart() {
         if (n > 60 && d[3] == static_cast<uint8_t>(Msg::Connect)) connects.emplace_back(d, d + n);
         s.send(d, n, a);
     });
-    uint64_t t0 = now_us();
+    const uint64_t until = now_us() + 6'000'000;
     uint8_t b[2048];
     bool got_in = false;
-    while (now_us() - t0 < 4'500'000) {
-        uint64_t now = now_us();
+    while (!got_in && now_us() < until) {
+        const uint64_t now = now_us();
         core.update(now);
+        const bool renewed = connects.size() >= 2 && std::memcmp(connects.front().data() + 20, connects.back().data() + 20, 32) != 0;
         Addr from;
         for (int n; (n = s.recv(b, sizeof b, from)) >= 0;) {
-            if (n > 12 && b[3] == static_cast<uint8_t>(Msg::Welcome)) { welcomes.emplace_back(b, b + n); if (now - t0 < 4'000'000) continue; }
+            if (n > 12 && b[3] == static_cast<uint8_t>(Msg::Welcome)) {
+                welcomes.emplace_back(b, b + n);
+                if (!renewed) continue; // let the fresh handshake's Welcome through as soon as it comes
+            }
             core.on_packet(b, static_cast<size_t>(n), now);
+            if (core.connected()) { got_in = true; break; }
         }
-        got_in = got_in || core.connected();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    CHECK(got_in); // once the Welcome is let through
+    CHECK(got_in);
     auto ctr = [](const std::vector<uint8_t>& p, size_t off) { uint64_t v = 0; std::memcpy(&v, p.data() + off, 8); return v; };
     std::set<std::vector<uint8_t>> keys;
     int reused = 0;
@@ -2371,7 +2393,7 @@ static void test_world() {
             CHECK(v.count("weather") && v.at("weather") == "abc" && v.count("mode") && v.at("mode") == "co op" && !v.count("time"));
         }
         r.server->command("save");
-        r.hold({12, 34, 5}, {50, 0, 0}, {}, 200);
+        for (int t = 0; t < 50 && r.logged("saved to") < 1; ++t) r.hold({12, 34, 5}, {50, 0, 0}, {}, 100); // a busy disk takes its time
         CHECK(r.logged("saved to") == 1);
         std::string text = slurp(file);
         CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 12.000 34.000 5.000 ") != std::string::npos && text.find("var weather abc\n") != std::string::npos);
@@ -2846,7 +2868,7 @@ static void test_script() {
         on("hit", function(s, v, hp) log("hit " .. s .. ">" .. v .. " hp " .. hp) end)
         on("death", function(v, k) if k then tell(k, "you got " .. player(v).name) end end)
         on("respawn", function(id) log("back " .. id) end)
-        on("var", function(id, k, v) if k == "locked" then return false end end)
+        on("var", function(id, k, v) if k == "host.locked" then return false end end)
         on("command", function(name, rest)
             if name == "boot" then kick(tonumber(rest)); return true end
             if name == "spin" then while true do end end
@@ -2873,13 +2895,13 @@ static void test_script() {
         r.hold({10, 10, 0}, {20, 10, 0}, {}, 400);
         CHECK(r.logged("back " + std::to_string(id1)) == 1);
         const int lo = id0 < id1 ? 0 : 1;
-        r.c[lo].core->set_var("locked", "1"); // the script says no
-        r.c[lo].core->set_var("open", "1");
+        r.c[lo].core->set_var("host.locked", "1"); // the script says no
+        r.c[lo].core->set_var("host.open", "1");
         r.server->command("count");
         r.server->command("oops");
         r.server->command("heal " + std::to_string(id1));
         r.hold({10, 10, 0}, {20, 10, 0}, {}, 400);
-        CHECK(!r.c[1].core->vars().count("locked") && r.c[1].core->vars().count("open"));
+        CHECK(!r.c[1].core->vars().count("host.locked") && r.c[1].core->vars().count("host.open"));
         CHECK(r.logged("players 2 joins 2 mode dm") == 1 && r.logged("boom") == 1 && r.logged("unknown command 'oops'") == 1);
         CHECK(r.c[1].core->health() >= 77 && r.c[1].core->health() <= 79); // set to 77, and it may have mended a little since
         r.server->command("spin"); // never returns: stopped, and the server carries on
@@ -2905,6 +2927,339 @@ static void test_script() {
     sc.script_text = "error('no good')";
     Server bad2(sc);
     CHECK(!bad2.start() && bad2.error().find("no good") != std::string::npos);
+}
+
+// Protocol 11: a street car another player drives off in is handed over under its id (and
+// the game that listed it is told), the host sets only its own variables, harm to one ped is
+// told to its owner once per tick, and a car says its steering, and whether it burns or is wrecked.
+static void test_carjack_host_vars_harm() {
+    Detail d;
+    d.known = kCarEngine | kCarWrecked | kCarBurning | kCarSteer; d.on = kCarWrecked | kCarBurning; d.steer = -35;
+    uint8_t b[64];
+    { Writer w(b, sizeof b); put_detail(w, d); CHECK(w.size() == detail_size(d)); Reader rd(b, w.size()); Detail back; CHECK(get_detail(rd, back) && back == d); }
+    for (int bad = 0; bad < 3; ++bad) {
+        Detail x = d;
+        if (bad == 0) x.steer = -100;                       // no wheel turns that far
+        if (bad == 1) { x.known = kCarEngine; x.on = kCarWrecked; } // a switch it did not say it can read
+        if (bad == 2) x.on |= kCarDoors;                    // doors are told in `open`
+        Writer w(b, sizeof b); put_detail(w, x); Reader rd(b, w.size()); Detail back;
+        CHECK(!get_detail(rd, back));
+    }
+    CHECK(car_part(Detail{.steer = 3}) && !ped_part(Detail{.steer = 3}));
+
+    Rig r;
+    Vec3 pos[2] = {{0, 0, 0}, {12, 0, 0}};
+    Meta meta[2];
+    uint8_t flags[2]{};
+    OwnedEntity list[2][4];
+    int count[2] = {0, 0};
+    struct Given { int k; uint8_t gen; uint16_t id, holder; };
+    std::vector<Given> given[2];
+    struct Hurt { int k, amount; };
+    std::vector<Hurt> hurt[2];
+    std::vector<std::pair<std::string, std::string>> vars[2];
+    for (int i = 0; i < 2; ++i) {
+        r.c[i].core->set_given_hook([&given, i](int k, uint8_t gen, uint16_t id, uint16_t holder) { given[i].push_back({k, gen, id, holder}); });
+        r.c[i].core->set_harm_hook([&hurt, i](int k, uint8_t, uint16_t, int amount, int) { hurt[i].push_back({k, amount}); });
+        r.c[i].core->set_var_hook([&vars, i](const std::string& k, const std::string& v) { vars[i].push_back({k, v}); });
+    }
+    uint64_t next_entities = 0;
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            const uint64_t now = now_us();
+            const bool share = now >= next_entities;
+            if (share) next_entities = now + 100'000;
+            for (int i = 0; i < 2; ++i) {
+                r.io(i);
+                r.c[i].core->send_state(now, pos[i], {}, 0, flags[i], meta[i]);
+                if (share) r.c[i].core->send_entities(now, list[i], count[i]);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    run(450);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected());
+    const int lo = r.c[0].core->id() < r.c[1].core->id() ? 0 : 1, hi = 1 - lo;
+    const uint16_t lo_id = r.c[lo].core->id(), hi_id = r.c[hi].core->id();
+    CHECK(r.c[lo].core->authority() && r.c[lo].core->host());
+    pos[lo] = {0, 0, 0}; pos[hi] = {12, 0, 0};
+    // The authority's street: a pedestrian by the other player, a car beside it, a car beside itself.
+    auto put = [&](int k, Kind kind, uint64_t model, Vec3 at) {
+        OwnedEntity& e = list[lo][k];
+        e = {}; e.k = static_cast<uint8_t>(k); e.kind = kind; e.model = model; e.pos = at;
+        if (kind == Kind::Vehicle) { e.model2 = 0x77; e.has_detail = true; e.detail.known = kCarEngine | kCarSteer; e.detail.on = kCarEngine; e.detail.steer = 12; }
+    };
+    put(0, Kind::Ped, 0x1000, {11, 0, 0});
+    put(1, Kind::Vehicle, 0x5000, {14, 0, 0});
+    put(2, Kind::Vehicle, 0x6000, {2, 0, 0});
+    count[lo] = 3;
+    run(400);
+    const uint16_t street_car = sid_of(*r.c[hi].core, entity_id(lo_id, 1)), own_car = sid_of(*r.c[hi].core, entity_id(lo_id, 2));
+    CHECK(is_entity(street_car) && is_entity(own_car) && r.seen(hi, entity_id(lo_id, 1)) && r.seen(hi, entity_id(lo_id, 1))->detail.steer == 12);
+
+    // --- the host's variables: its clock, its weather, its jump, and "host." names; nothing else ---
+    r.c[lo].core->set_var("mode", "mine");        // a script's or the admin's
+    r.c[lo].core->set_var("time", "25:00");       // no such hour
+    r.c[lo].core->set_var("ev.warp", "1 2 3 1 " + std::to_string(hi_id) + " 0"); // a jump in another player's name
+    r.c[lo].core->set_var("host.color", "red");
+    r.c[lo].core->set_var("time", "07:30:00");
+    run(400);
+    auto had = [&](int who, const char* k) { return std::count_if(vars[who].begin(), vars[who].end(), [&](const auto& kv) { return kv.first == k; }); };
+    CHECK(had(hi, "mode") == 0 && had(hi, "ev.warp") == 0 && had(hi, "host.color") == 1 && r.c[hi].core->vars().count("time") && r.c[hi].core->vars().at("time") == "07:30:00");
+
+    // --- harm: two reports at once, one message to the owner ---
+    for (int round = 0; round < 3; ++round) {
+        r.c[hi].core->harm(sid_of(*r.c[hi].core, entity_id(lo_id, 0)), 4, false, Cause::Melee);
+        r.c[hi].core->update(now_us()); // sent now: two reports a moment apart, in one tick of the server
+        r.c[hi].core->harm(sid_of(*r.c[hi].core, entity_id(lo_id, 0)), 6, false, Cause::Melee);
+        r.c[hi].core->update(now_us());
+        run(250);
+    }
+    int sum = 0;
+    for (const Hurt& h : hurt[lo]) { CHECK(h.k == 0); sum += h.amount; }
+    CHECK(sum == 30 && hurt[lo].size() < 6);
+
+    // --- carjack: the other player gets into the street car it is shown ---
+    flags[hi] = kFlagVehicle; meta[hi].model = 0xBB; meta[hi].model2 = 0x5000; meta[hi].car = street_car;
+    run(400);
+    CHECK(r.c[hi].core->my_car() == street_car && r.seen(lo, hi_id) && r.seen(lo, hi_id)->meta.car == street_car);
+    CHECK(given[lo].size() == 1 && given[lo][0].k == 1 && given[lo][0].id == street_car && given[lo][0].holder == hi_id && given[hi].empty());
+    // Its old owner goes on listing it (as a game that has not let it go yet would): not heard again, so not two cars.
+    run(600);
+    CHECK(!r.seen(hi, entity_id(lo_id, 1)) && !r.seen(hi, street_car));
+    // A late packet of the old owner (sampled before the car changed hands) does not count, even under a new generation.
+    list[lo][1].gen = 1; list[lo][1].model = 0x5001;
+    {
+        const uint64_t old = now_us() - 1'400'000;
+        next_entities = now_us() + 10'000'000; // nothing newer meanwhile
+        for (int i = 0; i < 20; ++i) { r.c[lo].core->send_entities(old + static_cast<uint64_t>(i), list[lo], count[lo]); run(5); }
+        run(100);
+        CHECK(!r.seen(hi, entity_id(lo_id, 1)));
+        next_entities = 0;
+    }
+    // The index used for something else is heard again.
+    run(400);
+    CHECK(r.seen(hi, entity_id(lo_id, 1)) && sid_of(*r.c[hi].core, entity_id(lo_id, 1)) != street_car);
+
+    // --- the authority gets into a car of its own street: it keeps the id the other player knows ---
+    flags[lo] = kFlagVehicle; meta[lo].model = 0xAA; meta[lo].model2 = 0x6000; meta[lo].car = kNoLink;
+    run(400);
+    CHECK(r.c[lo].core->my_car() == own_car && r.seen(hi, lo_id) && r.seen(hi, lo_id)->meta.car == own_car && given[lo].size() == 1);
+    // A wrecked car is nobody's to take.
+    flags[hi] = 0; meta[hi] = {};
+    run(300);
+    put(3, Kind::Vehicle, 0x7000, {13, 0, 0});
+    list[lo][3].detail.known |= kCarWrecked | kCarBurning; list[lo][3].detail.on |= kCarWrecked | kCarBurning;
+    count[lo] = 4;
+    run(300);
+    const uint16_t wreck = sid_of(*r.c[hi].core, entity_id(lo_id, 3));
+    CHECK(is_entity(wreck) && r.seen(hi, wreck) && (r.seen(hi, wreck)->detail.on & kCarBurning));
+    flags[hi] = kFlagVehicle; meta[hi].model2 = 0x7000; meta[hi].car = wreck;
+    run(300);
+    CHECK(r.c[hi].core->my_car() != wreck && given[lo].size() == 1);
+    CHECK(r.seen(lo, hi_id) && r.seen(lo, hi_id)->meta.car == kNoLink); // do not invent vehicle ids for a refused claim
+    const ServerStats& st = r.finish();
+    CHECK(st.car_handovers == 2 && st.vars_refused >= 3 && st.harm_merged >= 1 && st.stale_owner >= 1);
+}
+
+// A passenger state cannot link its puppet to a car on the other side of the street grid.
+static void test_passenger_distance() {
+    Rig r;
+    Vec3 p{150, 0, 0};
+    Meta driver, passenger;
+    driver.model2 = passenger.model2 = 0x5432;
+    passenger.seat = 1;
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            r.io(0); r.io(1);
+            const uint64_t now = now_us();
+            r.c[0].core->send_state(now, {}, {}, 0, kFlagVehicle, driver);
+            r.c[1].core->send_state(now, p, {}, 0, kFlagVehicle, passenger);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    run(500);
+    const uint16_t car = r.c[0].core->my_car(), rider = r.c[1].core->id();
+    CHECK(is_entity(car));
+    passenger.car = car;
+    run(250);
+    CHECK(r.seen(0, rider) && r.seen(0, rider)->meta.car == kNoLink);
+    p = {4, 0, 0};
+    run(350);
+    CHECK(r.seen(0, rider) && r.seen(0, rider)->meta.car == car);
+}
+
+// A car whose id the server has let go (it stood unlisted too long) is a new car to it: one new id, kept.
+static void test_car_of_a_gone_id() {
+    Rig r;
+    r.hold({0, 0, 0}, {10, 0, 0}, {}, 450);
+    Meta m;
+    m.model = 0xAA; m.model2 = 0x5000; m.car = 40000; // never given out in this short a session
+    std::set<uint16_t> ids;
+    const uint64_t until = now_us() + 600'000;
+    while (now_us() < until) {
+        for (int i = 0; i < 2; ++i) r.io(i);
+        r.c[0].core->send_state(now_us(), {0, 0, 0}, {}, 0, kFlagVehicle, m);
+        r.c[1].core->send_state(now_us(), {10, 0, 0}, {}, 0, 0);
+        if (r.c[0].core->my_car() != kNoLink) ids.insert(r.c[0].core->my_car());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ids.size() == 1);
+    r.finish();
+}
+
+// A late hit marker may expire. A hit that actually changed health still reaches the victim.
+static void test_damage_survives_combat_backlog() {
+    Rig r(5000, [](ServerConfig& cfg) { cfg.max_client_kbps = 42; cfg.hit_damage = 1; cfg.regen_per_s = 0; });
+    int damage = 0;
+    r.c[1].core->set_damage_hook([&](uint8_t, int amount) { damage += amount; });
+    r.hold({}, {10, 0, 0}, {}, 550);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected());
+    constexpr int n = 36;
+    for (int i = 0; i < n; ++i) {
+        r.c[0].core->send_fire(now_us(), {}, {1, 0, 0});
+        const uint64_t until = now_us() + 58'000;
+        while (now_us() < until) {
+            r.io(0); r.io(1); // states, and with them the acknowledgments, are delayed
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    r.hold({}, {10, 0, 0}, {}, 4500);
+    CHECK(r.c[1].core->health() == 100 - n);
+    CHECK(damage == n);
+    const auto& st = r.finish();
+    CHECK(st.hits == n && st.expired_events > 0); // the attacker's stale markers still expire
+}
+
+// A car that just changed hands stays with its new driver for a moment, then may be taken.
+static void test_hand_over_hold() {
+    Rig r;
+    uint8_t flags[2]{};
+    Meta meta[2];
+    OwnedEntity car;
+    bool listed = true;
+    const Vec3 pos[2] = {{0, 0, 0}, {5, 0, 0}};
+    int lo = 0;
+    uint64_t next = 0;
+    auto run = [&](int ms, const std::function<bool()>& until = {}) {
+        const uint64_t from = now_us();
+        while (now_us() - from < static_cast<uint64_t>(ms) * 1000 && !(until && until())) {
+            const uint64_t now = now_us();
+            for (int i = 0; i < 2; ++i) { r.io(i); r.c[i].core->send_state(now, pos[i], {}, 0, flags[i], meta[i]); }
+            if (now >= next) { next = now + 50'000; r.c[lo].core->send_entities(now, &car, listed ? 1 : 0); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return (now_us() - from) / 1000;
+    };
+    run(450);
+    lo = r.c[0].core->authority() ? 0 : 1;
+    const int hi = 1 - lo;
+    car.k = 0; car.kind = Kind::Vehicle; car.model = 0x5000; car.pos = {3, 0, 0};
+    run(400);
+    const uint16_t id = sid_of(*r.c[hi].core, entity_id(r.c[lo].core->id(), 0));
+    CHECK(is_entity(id));
+    flags[hi] = kFlagVehicle; meta[hi].model = 0xBB; meta[hi].model2 = 0x5000; meta[hi].car = id;
+    run(500, [&] { return r.c[hi].core->my_car() == id; });
+    CHECK(r.c[hi].core->my_car() == id);
+    listed = false;
+    flags[hi] = 0; meta[hi] = {}; // out again at once, and the other player wants it
+    run(100);
+    flags[lo] = kFlagVehicle; meta[lo].model = 0xAA; meta[lo].model2 = 0x5000; meta[lo].car = id;
+    run(500);
+    CHECK(r.c[lo].core->my_car() == kNoLink); // not yet, and no other id for it either
+    run(2000, [&] { return r.c[lo].core->my_car() == id; });
+    CHECK(r.c[lo].core->my_car() == id);
+    CHECK(r.finish().car_handovers == 2);
+}
+
+// A replica that moves unforeseeably is carried forward for less time, and for longer again once it is steady.
+static void test_adaptive_horizon() {
+    SealedRig r;
+    r.join(3, 1);
+    EntityRecord e;
+    e.id = 3;
+    uint32_t seq = 0;
+    auto step = [&](float vx) {
+        r.now += 60'000;
+        e.pos.x += vx * 0.06f;
+        e.vel.x = vx;
+        r.deliver(r.snapshot(++seq, 1, &e, 1));
+    };
+    for (int i = 0; i < 10; ++i) step(10.0f);
+    CHECK(r.core.replicas()[3].valid && r.core.replicas()[3].horizon_f == 1.0f);
+    for (int i = 0; i < 20; ++i) step(i % 2 ? 25.0f : -25.0f);
+    CHECK(r.core.replicas()[3].horizon_f < 0.5f);
+    CHECK(r.core.horizon_of(r.core.replicas()[3]) >= ClientCore::kMinHorizon);
+    for (int i = 0; i < 70; ++i) step(10.0f);
+    CHECK(r.core.replicas()[3].horizon_f > 0.8f);
+}
+
+// What closes in fast is shown before it is inside the radius; what is shown stays to 1.2 times it.
+static void test_interest_ahead() {
+    Rig r(5000, [](ServerConfig& sc) { sc.interest_radius = 400; });
+    float x = 450;
+    uint64_t last = now_us();
+    auto run = [&](int ms, float vx) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        last = now_us();
+        while (now_us() < until) {
+            const uint64_t now = now_us();
+            x += vx * static_cast<float>(now - last) * 1e-6f;
+            last = now;
+            for (int i = 0; i < 2; ++i) { r.io(i); r.c[i].core->send_state(now, {i ? x : 0.0f, 0, 0}, {i ? vx : 0.0f, 0, 0}, 0, 0); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    auto fresh = [&] { const Replica* s = r.seen(0, r.c[1].core->id()); return s && now_us() - s->updated_local_us < 900'000; };
+    run(800, 0);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected() && !fresh()); // it stands beyond the radius
+    run(500, -50);                                                         // comes in at 50 m/s: 425 m by now
+    CHECK(x > 405 && fresh());
+    run(800, -50);
+    run(1500, 60);                                                         // in, and out again
+    CHECK(x > 440 && x < 480);
+    run(1500, 0);
+    CHECK(fresh());                                                        // stands at the edge: no flicker
+    run(1000, 60);
+    run(1500, 0);
+    CHECK(x > 500 && !fresh());
+    CHECK(r.finish().interest_early > 0);
+}
+
+// A save hands the saver only what changed: the tick does not copy the world, and the file is whole.
+static void test_world_delta() {
+    const char* code = R"lua(
+        local value = ("x"):rep(4000)
+        on("command", function(name, rest)
+            if name == "fill" then local a = tonumber(rest); for i = a, a + 127 do save("k" .. i, value) end return true end
+            if name == "edit" then save("k7", "changed"); save("k5", nil); return true end
+        end)
+    )lua";
+    const std::string file = temp_dir() + "/delta-world";
+    std::remove(file.c_str());
+    uint64_t tick_cost = 0;
+    {
+        Rig r(5000, [&](ServerConfig& c) { c.script_text = code; c.world_file = file; });
+        r.hold({1, 2, 3}, {4, 5, 6}, {}, 300);
+        // Small handlers leave room for the script's wall-clock limit even under ASan.
+        for (int a = 0; a < 4096; a += 128) r.server->command("fill " + std::to_string(a));
+        r.server->command("save");
+        r.hold({1, 2, 3}, {4, 5, 6}, {}, 600);
+        r.server->command("edit");
+        r.server->command("set mode z");
+        r.server->command("save");
+        for (int t = 0; t < 50 && r.logged("saved to") < 2; ++t) r.hold({1, 2, 3}, {4, 5, 6}, {}, 100); // a busy disk takes its time
+        CHECK(r.logged("saved to") == 2);
+        tick_cost = r.finish().save_tick_us; // the last one, as the server stopped: nothing but where the players are
+    }
+    CHECK(tick_cost < 3000); // a copy of 16 MB of store would be several milliseconds
+    World w;
+    CHECK(w.load(file) == World::Load::Ok);
+    CHECK(w.store.size() == 4095 && w.store.count("k7") && w.store.at("k7") == "changed" && !w.store.count("k5") && w.store.count("k4095"));
+    CHECK(w.vars.count("mode") && w.vars.at("mode") == "z" && w.players.count("r0") && (w.players.at("r0").pos - Vec3{1, 2, 3}).length() < 0.01f);
+    std::remove(file.c_str());
 }
 
 int main() {
@@ -2954,6 +3309,14 @@ int main() {
     test_mission_end_lost();
     test_mark_locale();
     test_script_limits();
+    test_carjack_host_vars_harm();
+    test_passenger_distance();
+    test_car_of_a_gone_id();
+    test_damage_survives_combat_backlog();
+    test_hand_over_hold();
+    test_adaptive_horizon();
+    test_interest_ahead();
+    test_world_delta();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

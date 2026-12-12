@@ -24,6 +24,7 @@ struct ClientConfig {
     std::string password;         // the server's password, if it has one
     std::string server_key;       // the server's public key in hex: when set, no other server is accepted
     std::string identity;         // this player's own secret key, 64 hex digits (empty: none): a server keeps a name's saved place for the key that first used it
+    bool adaptive_horizon = true; // shorten a replica's extrapolation while its motion proves hard to foresee (Replica::horizon_f)
 };
 
 // What the server says of the session's mission (messages.hpp: RelKind::Mission).
@@ -60,6 +61,12 @@ struct Replica {
     uint64_t projectile_ctr = 0;
     uint64_t intro_ctr = 0;     // the sealed packet that introduced this player
     std::string name;
+    // How far past its newest sample this replica may be carried, as a share of the
+    // connection's horizon (1: all of it). It shrinks at once when prediction proved wrong,
+    // or the thing turns or speeds up hard (down to 50 ms), and grows back while it moves steadily.
+    float err_m = 0;        // recent prediction error per second carried forward (moving average), m/s
+    float horizon_f = 1.0f;
+    float corrected_m = 0;  // how far the newest sample moved it from where it was drawn (teleports: 0)
 };
 
 // The replicas by id. Players sit in a small array; what players own (ids from kEntityBase
@@ -102,6 +109,14 @@ public:
     using HarmFn = std::function<void(int k, uint8_t gen, uint16_t attacker, int amount, int hp)>;
     using MissionFn = std::function<void(const MissionView&)>;
     using MarkFn = std::function<void(int mark)>; // it was set, changed or taken away: see marks()
+    // Another player (slot `holder`) took the street car this game lists at index `k`
+    // (generation `gen`): it is now that player's car, replica id `id`. The server no longer
+    // hears that entry. Stop listing it and let the game's own car go, or keep it as the
+    // stand-in for `id` (the player's car arrives as that id in its record's meta.car).
+    using GivenFn = std::function<void(int k, uint8_t gen, uint16_t id, uint16_t holder)>;
+    // The server's id for the car we drive changed (kNoLink: none): after getting into a car
+    // shown here (meta.car named it), this is that id when the server gave it to us.
+    using CarFn = std::function<void(uint16_t id)>;
 
     ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send);
 
@@ -154,9 +169,13 @@ public:
     float spawn_heading() const { return spawn_heading_; }
     const std::map<std::string, std::string>& vars() const { return vars_; }
     uint8_t server_protocol() const { return server_protocol_; } // not 0: the server speaks this other version
+    uint64_t late_hits() const { return late_hits_; } // hit markers not shown: they came over a second late
     uint64_t last_recv_us() const { return last_recv_us_; } // local time of the last packet the server proved it sent
     uint16_t id() const { return id_; }
-    uint16_t my_car() const { return my_car_; }             // the server's id for the car we drive or left (kNoLink: none)
+    // The server's id for the car we drive or left (kNoLink: none). To take a car shown here
+    // (another player's left car, a street car of another game), send_state with meta.car = its
+    // replica id, at the wheel (seat 0): the server gives it to us if it is near and of that model.
+    uint16_t my_car() const { return my_car_; }
     const MissionView& mission() const { return mission_; }
     const std::map<int, MarkView>& marks() const { return marks_; }  // all of them: show those of world()
     uint8_t world() const { return world_; }                // which of the server's worlds we are in
@@ -184,6 +203,8 @@ public:
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
     void set_mission_hook(MissionFn fn) { on_mission_ = std::move(fn); }
     void set_mark_hook(MarkFn fn) { on_mark_ = std::move(fn); }
+    void set_given_hook(GivenFn fn) { on_given_ = std::move(fn); }
+    void set_car_hook(CarFn fn) { on_car_ = std::move(fn); }
 
 private:
     enum class St { Hello, Connect, Active, Rejected, Closed };
@@ -195,6 +216,11 @@ private:
     // round trip old when it is drawn, through nobody's fault: that much is allowed on top,
     // or every viewer on a slow line would see the others freeze between updates.
     float horizon() const { return cfg_.max_extrapolation_s + std::min(rtt_ms_ * 0.001f, 0.35f); }
+public:
+    // This replica's own horizon: the connection's, shortened while its motion is hard to foresee.
+    float horizon_of(const Replica& r) const { return std::max(kMinHorizon, horizon() * r.horizon_f); }
+    static constexpr float kMinHorizon = 0.05f;
+private:
     void clear_replica(uint16_t id, bool forget = false);
     void hide_replica(uint16_t id);
 
@@ -211,9 +237,12 @@ private:
     HarmFn on_harm_;
     MissionFn on_mission_;
     MarkFn on_mark_;
+    GivenFn on_given_;
+    CarFn on_car_;
     std::map<int, MarkView> marks_;
     uint8_t world_ = 0;
     uint32_t use_seq_ = 0;
+    uint64_t late_hits_ = 0;
     MissionView mission_;
     struct MissionOut { MissionMsg m; int tries = 0; uint64_t sent_us = 0; bool used = false; } mission_out_;
     uint16_t my_car_ = kNoLink;

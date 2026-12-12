@@ -233,9 +233,12 @@ void tick_guarded() {
     g_tick_thread = 0;
 }
 
+std::atomic<bool> g_detached{false}; // the DLL is being unloaded: the detour only passes calls on
+void* g_hook_target = nullptr;
+
 void hk_player_ped_id(NativeContext* ctx) {
     bool idle = false;
-    if (ctx->argc >= 0 && g_ticking.compare_exchange_strong(idle, true)) {
+    if (!g_detached.load(std::memory_order_acquire) && ctx->argc >= 0 && g_ticking.compare_exchange_strong(idle, true)) {
         tick_guarded();
         g_ticking = false;
         stage(5, "passing the first call on to the game");
@@ -285,6 +288,7 @@ DWORD WINAPI start_thread(void*) {
     st = MH_CreateHook(target, reinterpret_cast<void*>(&hk_player_ped_id), reinterpret_cast<void**>(&g_orig_player_ped));
     if (st == MH_OK) g_natives[kPlayerPedId] = reinterpret_cast<void*>(g_orig_player_ped); // our own calls skip our detour (set before the game can run it)
     if (st == MH_OK) st = MH_EnableHook(target);
+    if (st == MH_OK) g_hook_target = target;
     if (st != MH_OK) { log("hooking the tick failed (%s)", MH_StatusToString(st)); return 0; }
     log("tick on PLAYER_PED_ID at game+0x%llX", static_cast<unsigned long long>(static_cast<uint8_t*>(target) - g_base));
     g_ready = true;
@@ -444,6 +448,15 @@ bool ready() { return g_ready; }
 bool native_exists(uint64_t id) { return g_natives.count(id) != 0; }
 uint32_t natives_generation() { return g_generation; }
 bool switched_off() { return g_fault_off; }
+bool going_off() { return g_fault_off || g_off_pending; }
+// Called from DllMain's detach. From then on the detour only passes the game's calls on (no
+// frame runs again). `unloading`: a FreeLibrary (not the process ending), so the other threads
+// still run and the hook can be taken out as well. At process exit it is left: MinHook would
+// suspend threads under the loader lock, and the code it jumps to stays mapped until the end.
+void stop(bool unloading) {
+    g_detached.store(true, std::memory_order_release);
+    if (unloading && g_hook_target) { MH_DisableHook(g_hook_target); g_hook_target = nullptr; }
+}
 void set_off_handler(void (*on_off)()) { g_on_off = on_off; }
 uint32_t game_build() { return g_build; }
 
@@ -451,6 +464,7 @@ uint64_t* call(uint64_t id, const uint64_t* args, int argc) {
     static uint64_t in[32], ret[16];
     memset(ret, 0, sizeof(ret));
     if (GetCurrentThreadId() != g_tick_thread) return ret; // only from the frame function
+    if (g_off_pending) return ret; // a native it cannot do without faulted this frame: nothing more is asked of the game
     auto it = g_natives.find(id);
     if (it == g_natives.end()) return ret;
     memcpy(in, args, sizeof(uint64_t) * static_cast<size_t>(argc));
@@ -498,6 +512,7 @@ int g_stalled_n = 0;
 
 bool spawn_begin(uint64_t create, uint64_t task_type, const char* what, uint64_t* cells, SpawnTask& task) {
     task = SpawnTask{};
+    if (g_off_pending) return false; // switching off: nothing new is begun
     if (g_stalled_n >= kMaxStalled) { // the game is not finishing what it was asked for: asking for more would only pile up
         static bool said = false;
         if (!said) { said = true; log("spawn: %d creations never finished; nothing new is made until one does", g_stalled_n); }

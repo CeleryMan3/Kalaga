@@ -1,5 +1,6 @@
 #include "client_core.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <cstring>
 
@@ -283,13 +284,13 @@ void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32
 }
 
 Vec3 ClientCore::render_pos(const Replica& r, uint64_t now) const {
-    Vec3 p = predict(r.sample, server_time(now), cfg_.model, horizon());
+    Vec3 p = predict(r.sample, server_time(now), cfg_.model, horizon_of(r));
     float age = static_cast<float>(since(now, r.offset_local_us)) * 1e-6f;
     return p + r.offset * std::exp(-cfg_.smoothing_rate * age);
 }
 
 float ClientCore::render_heading(const Replica& r, uint64_t now) const {
-    float h = predict_heading(r.sample, server_time(now), cfg_.model, horizon());
+    float h = predict_heading(r.sample, server_time(now), cfg_.model, horizon_of(r));
     float age = static_cast<float>(since(now, r.offset_local_us)) * 1e-6f;
     return wrap_angle(h + r.heading_offset * std::exp(-cfg_.smoothing_rate * age));
 }
@@ -447,7 +448,14 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
                 pending_hit_damage_ = std::min(100, pending_hit_damage_ + m.damage);
             }
         }
-        if (on_hit_) on_hit_(m.other, m.player);
+        // The damage counts whenever it arrives. The marker is of a moment (`name`: when, server
+        // ms in hex): more than a second late it says nothing.
+        uint32_t when = 0;
+        const auto [end, err] = std::from_chars(m.name.data(), m.name.data() + m.name.size(), when, 16);
+        const bool stamped = clock_ready_ && m.name.size() == 8 && err == std::errc{} && end == m.name.data() + 8;
+        const bool late = stamped && static_cast<int32_t>(static_cast<uint32_t>(server_time(last_recv_us_) / 1000) - when) > 1000;
+        if (late) late_hits_++;
+        else if (on_hit_) on_hit_(m.other, m.player);
         return;
     }
     if (m.kind == RelKind::Text) { if (on_text_ && !m.text.empty() && printable(m.text, kMaxText)) on_text_(m.text); return; }
@@ -473,6 +481,7 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         if (on_mission_) on_mission_(mission_);
         return;
     }
+    if (m.kind == RelKind::Given) { if (on_given_) on_given_(m.player, static_cast<uint8_t>(m.value), m.other, m.hp); return; }
     if (m.kind == RelKind::Mark) {
         MarkView k;
         float x = 0, y = 0, z = 0, radius = 0;
@@ -536,7 +545,8 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     host_ = (h.you & kYouHost) != 0;
     if (have_health_ && life_ != h.life) player_detail_ = {};
     health_ = std::min<int>(h.health, 100); have_health_ = true; life_ = h.life;
-    my_car_ = is_entity(h.car) ? h.car : kNoLink;
+    const uint16_t mine = is_entity(h.car) ? h.car : kNoLink;
+    if (mine != my_car_) { my_car_ = mine; if (on_car_) on_car_(mine); }
     if (h.world != world_) { // another world: nothing that was shown is there
         world_ = h.world;
         const std::vector<uint16_t> shown = live_;
@@ -620,7 +630,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         if (e.has_detail) rep.detail = e.detail;
         if (e.flags & kFlagDead) rep.detail = {};
         if (!(e.flags & kFlagVehicle)) {
-            rep.detail.known = rep.detail.on = rep.detail.open = 0; rep.detail.tilt_pitch = rep.detail.tilt_roll = 0;
+            rep.detail.known = rep.detail.on = rep.detail.open = 0; rep.detail.tilt_pitch = rep.detail.tilt_roll = 0; rep.detail.steer = 0;
             if (rep.meta.kind != Kind::Ped) rep.meta.look = {}; // (a ped's look is its health)
         }
         MotionSample s;
@@ -635,11 +645,27 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
             }
             Vec3 before = render_pos(rep, now);
             float heading_before = render_heading(rep, now);
+            // How wrong the last sample's prediction was, at this sample's own time.
+            const bool jump = (s.flags & kFlagTeleport) || s.t_us - rep.sample.t_us > 1'000'000;
+            // (With the connection's whole horizon, whatever this replica's own is now: the
+            // measure must not feed on its own result.)
+            const float miss = jump ? 0.0f : (predict(rep.sample, s.t_us, cfg_.model, horizon()) - s.pos).length();
+            const float gap_s = std::max(static_cast<float>(s.t_us - rep.sample.t_us) * 1e-6f, 0.016f);
             estimate_derivatives(rep.sample, s);
             rep.sample = s;
-            Vec3 after = predict(rep.sample, server_time(now), cfg_.model, horizon());
+            if (!jump && cfg_.adaptive_horizon) {
+                // Error per second carried forward, against the speed: near 1, carrying it on is
+                // no better than holding it still, and it is held sooner.
+                rep.err_m += 0.2f * (std::min(miss / gap_s, 50.0f) - rep.err_m);
+                const float speed = std::max(s.vel.length(), 1.0f);
+                const float q = rep.err_m / speed + std::fabs(s.yaw_rate) / 6.0f + s.acc.length() / 40.0f;
+                const float want = std::clamp(1.5f - q, 0.2f, 1.0f);
+                rep.horizon_f = want < rep.horizon_f ? want : std::min(want, rep.horizon_f + 0.5f * gap_s); // down at once, back up over two seconds
+            }
+            Vec3 after = predict(rep.sample, server_time(now), cfg_.model, horizon_of(rep));
             rep.offset = before - after;
-            rep.heading_offset = wrap_angle(heading_before - predict_heading(rep.sample, server_time(now), cfg_.model, horizon()));
+            rep.corrected_m = jump ? 0.0f : rep.offset.length();
+            rep.heading_offset = wrap_angle(heading_before - predict_heading(rep.sample, server_time(now), cfg_.model, horizon_of(rep)));
             if (rep.offset.length2() > 25.0f || (s.flags & kFlagTeleport)) { rep.offset = {}; rep.heading_offset = 0; } // a jump: do not glide
         } else {
             rep.valid = true;
