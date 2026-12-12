@@ -304,3 +304,14 @@ Benchmark, 100 players, 20 ms RTT (busy machine, generator marked the run invali
 - No voice chat.
 
 Benchmark, 100 players, 20 ms RTT (busy machine, generator marked the run invalid): tick p50 3.3 ms, p99 4.9 ms.
+
+## First runs in the game, 2026-12-12 (protocol 10)
+
+The plugin loads, hooks the tick, connects, reports the game's mission and cutscenes, and shares street life (13 things) as street authority. Not yet seen in the game: another player's puppet, a second game.
+
+- Run 1: the game froze at the first text drawn. The overlay window was shown from the game's script thread. The window now has a thread of its own.
+- Run 2: the parachute-state native faulted and the game died a second later. It is not asked any more, and any native that faults once is never called again.
+- Run 3: 90 seconds, no faults; our part of a frame 1 to 3 ms.
+- The mission detector starts and ends a "mission" every few seconds outside cutscenes: to be looked at.
+- `mp-bot --at X Y Z` makes a bot wait at a place (a bot at the origin is never told of a player far away, so it never followed).
+

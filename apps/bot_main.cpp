@@ -1,7 +1,7 @@
 // mp-bot: a test player for one PC. It joins the server and shadows the first other
 // player it sees: same movement, a fixed offset to the side. In the game that is a
 // second character walking beside you.
-//   mp-bot [--server IP:PORT] [--name NAME] [--offset METRES] [--password TEXT]
+//   mp-bot [--server IP:PORT] [--name NAME] [--offset METRES] [--at X Y Z] [--password TEXT]
 #include "client_core.hpp"
 #include "udp.hpp"
 
@@ -20,6 +20,7 @@ static std::atomic<bool> g_stop{false};
 int main(int argc, char** argv) {
     std::string server = "127.0.0.1:30120", name = "shadow", password;
     float offset = 2.0f;
+    Vec3 start; // --at X Y Z: where it waits until it sees someone (it is only told of who is near)
     std::string identity;
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* n) { return std::strcmp(argv[i], n) == 0 && i + 1 < argc; };
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
         else if (arg("--name")) name = argv[++i];
         else if (arg("--password")) password = argv[++i];
         else if (arg("--offset")) offset = static_cast<float>(std::atof(argv[++i]));
+        else if (std::string(argv[i]) == "--at" && i + 3 < argc) { start = {static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])), static_cast<float>(std::atof(argv[i + 3]))}; i += 3; }
         else if (arg("--identity")) identity = argv[++i]; // 64 hex digits: this bot's own key
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
@@ -89,7 +91,7 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 }
             } else {
-                core.send_state(now, placed ? last : Vec3{}, {}, 0, 0); // keeps the session alive until someone is in range
+                core.send_state(now, placed ? last : start, {}, 0, 0); // keeps the session alive until someone is in range
             }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(16'000));

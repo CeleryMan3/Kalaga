@@ -419,8 +419,9 @@ uint64_t* call(uint64_t id, const uint64_t* args, int argc) {
     NativeContext ctx{in, ret, argc, 4};
     if (int code = call_handler(it->second, &ctx)) {
         static int faults = 0;
-        if (faults++ < 20) log("native 0x%016llX faulted (0x%08X)", static_cast<unsigned long long>(id), code);
+        if (faults++ < 20) log("native 0x%016llX faulted (0x%08X): it is not called again", static_cast<unsigned long long>(id), code);
         memset(ret, 0, sizeof(ret));
+        g_natives.erase(id); // a native that faults once is not this build's: every later call answers nothing
     }
     return ret;
 }

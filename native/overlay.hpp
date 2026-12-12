@@ -1,7 +1,12 @@
-// A small click-through window, aligned with the game's client area. All drawing is
-// on the frame thread; the network callbacks only leave data for the next frame.
+// A small click-through window, aligned with the game's client area. The frame thread only
+// draws into a bitmap in memory; the window itself is made, shown, updated and hidden by a
+// thread of its own that answers the window's messages. (Showing a window from the game's
+// script thread froze the game: that thread never answers messages.) If the window's thread
+// is busy or stuck, a frame's drawing is skipped: the game never waits for it.
 #pragma once
 #include <windows.h>
+#include <atomic>
+#include <mutex>
 #include <string_view>
 
 namespace vmp {
@@ -21,14 +26,18 @@ public:
         RECT r{};
         POINT at{};
         if (!GetClientRect(game, &r) || r.right <= 0 || r.bottom <= 0 || !ClientToScreen(game, &at)) { hide(); return false; }
-        if (!IsWindow(window_)) {
-            window_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, game, nullptr, module, nullptr);
-            if (!window_) return false;
+        if (!thread_) {
+            module_ = module;
+            wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!wake_) return false;
+            thread_ = CreateThread(nullptr, 0, &Overlay::run, this, 0, nullptr);
+            if (!thread_) return false;
         }
+        if (!mu_.try_lock()) return false; // the window's thread is showing the last picture: this frame draws nothing
+        locked_ = true;
         if (!dc_) {
             dc_ = CreateCompatibleDC(nullptr);
-            if (!dc_) return false;
+            if (!dc_) { unlock(); return false; }
         }
         if (!bitmap_ || r.right != width_ || r.bottom != height_) {
             BITMAPINFO info{};
@@ -39,7 +48,7 @@ public:
             info.bmiHeader.biBitCount = 32;
             void* pixels = nullptr;
             HBITMAP next = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-            if (!next) { hide(); return false; }
+            if (!next) { unlock(); hide(); return false; }
             SelectObject(dc_, next);
             if (bitmap_) DeleteObject(bitmap_);
             bitmap_ = next;
@@ -74,24 +83,61 @@ public:
     }
 
     void end() {
-        if (!drawn_) { hide(); return; }
-        SIZE size{width_, height_};
-        POINT source{};
-        if (!UpdateLayeredWindow(window_, nullptr, &at_, &size, dc_, &source, RGB(0, 0, 0), nullptr, ULW_COLORKEY)) {
-            hide();
-            return;
-        }
-        if (!IsWindowVisible(window_))
-            SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        if (!locked_) return;
+        const bool drawn = drawn_;
+        show_at_ = at_; show_size_ = SIZE{width_, height_};
+        unlock();
+        if (!drawn) { hide(); return; }
+        want_.store(1);
+        SetEvent(wake_);
     }
 
-    void hide() { if (window_ && IsWindowVisible(window_)) ShowWindow(window_, SW_HIDE); }
+    void hide() { if (thread_ && shown_.load()) { want_.store(2); SetEvent(wake_); } }
 
 private:
     void start_drawing() {
         if (!drawn_) PatBlt(dc_, 0, 0, width_, height_, BLACKNESS);
         drawn_ = true;
     }
+    void unlock() { if (locked_) { locked_ = false; mu_.unlock(); } }
+
+    // The window's own thread: it makes the window, answers its messages, and shows or hides it when asked.
+    static DWORD WINAPI run(void* self) { static_cast<Overlay*>(self)->loop(); return 0; }
+    void loop() {
+        window_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, module_, nullptr);
+        if (!window_) return;
+        for (;;) {
+            MsgWaitForMultipleObjects(1, &wake_, FALSE, 250, QS_ALLINPUT);
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            const int want = want_.exchange(0);
+            if (want == 1) {
+                bool ok;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    POINT source{};
+                    ok = dc_ && UpdateLayeredWindow(window_, nullptr, &show_at_, &show_size_, dc_, &source, RGB(0, 0, 0), nullptr, ULW_COLORKEY);
+                }
+                if (ok && !shown_.load()) {
+                    SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    shown_.store(true);
+                }
+            } else if (want == 2 && shown_.load()) {
+                ShowWindow(window_, SW_HIDE);
+                shown_.store(false);
+            }
+        }
+    }
+
+    std::mutex mu_; // the bitmap: the frame thread while it draws, the window's thread while it shows it
+    HANDLE thread_ = nullptr, wake_ = nullptr;
+    HMODULE module_ = nullptr;
+    std::atomic<int> want_{0}; // 1: show what was drawn, 2: hide
+    std::atomic<bool> shown_{false};
+    POINT show_at_{};
+    SIZE show_size_{};
+    bool locked_ = false;
 
     HWND window_ = nullptr;
     HDC dc_ = nullptr;

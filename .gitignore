@@ -7,3 +7,4 @@ native/out/
 *.log
 *.orig
 vicemp.id
+run/

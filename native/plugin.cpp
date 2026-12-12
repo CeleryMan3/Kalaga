@@ -1505,7 +1505,7 @@ void frame() {
             g_can.windows = native_exists(native::kWindowIntact) && native_exists(native::kRemoveWindow);
             g_can.jump = native_exists(native::kPedJumping); g_can.climb = native_exists(native::kPedClimbing);
             g_can.fall = native_exists(native::kPedFalling); g_can.swim = native_exists(native::kPedSwimming);
-            g_can.reload = native_exists(native::kPedReloading); g_can.chute = native_exists(native::kParachuteState);
+            g_can.reload = native_exists(native::kPedReloading); g_can.chute = false; // (its native faulted in the game, 2026-12-12, and the game died a second later: not asked)
             g_can.cover = native_exists(native::kIntoCover) && native_exists(native::kAimFromCover);
             g_can.task_jump = native_exists(native::kTaskJump); g_can.task_climb = native_exists(native::kTaskClimb);
             g_can.loading = native_exists(native::kLoadingScreen); g_can.switching = native_exists(native::kPlayerSwitch);
