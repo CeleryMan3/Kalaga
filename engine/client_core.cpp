@@ -47,34 +47,41 @@ void ClientCore::harm(uint16_t id, int amount, bool killed) {
     if (state_ != St::Active || !is_entity(id) || (amount <= 0 && !killed)) return;
     const Replica& r = replicas_[id];
     if (!r.valid) return;
-    if (harmed_.size() >= 512 && !harmed_.count(id)) {
-        for (auto it = harmed_.begin(); it != harmed_.end();) {
-            const Replica& old = replicas_[it->first];
-            it = !old.valid && old.gen != it->second.gen ? harmed_.erase(it) : std::next(it);
-        }
-        if (harmed_.size() >= 512) return;
-    }
+    if (pending_harm_.size() >= 512 && !pending_harm_.count(id)) return;
     Harmed& h = harmed_[id];
     if (h.gen != r.gen) h = Harmed{r.gen, 0, 0, 0};
     if (h.total == kHarmKilled) return;
     h.total = killed ? kHarmKilled : static_cast<uint16_t>(h.total + std::min(amount, kHarmKilled - 1 - h.total));
     h.tries = 0; h.sent_us = 0;
+    pending_harm_.insert(id);
 }
 
 void ClientCore::update(uint64_t now) {
     if (state_ == St::Active) {
+        // Street life can stop being heard when we walk away. Use the local clock so a
+        // lost snapshot, or a run of them, cannot put off the sweep.
+        if (now >= next_replica_sweep_us_) {
+            next_replica_sweep_us_ = now + 4'000'000;
+            for (size_t i = live_.size(); i-- > 0;) {
+                const uint16_t id = live_[i];
+                if (is_entity(id) && now > replicas_[id].updated_local_us + 10'000'000) clear_replica(id, true);
+            }
+        }
         if (chat_tries_ && (!chat_sent_us_ || now - chat_sent_us_ >= 100'000)) {
             uint8_t b[128];
             send_sealed(b, encode(ChatMsg{token_, chat_seq_, chat_text_}, id_, b, sizeof b), kClientPrefix);
             chat_sent_us_ = now;
             --chat_tries_;
         }
-        for (auto& [id, h] : harmed_) {
-            if (h.tries >= 5 || (h.sent_us && now - h.sent_us < 100'000)) continue;
-            h.tries++; h.sent_us = now;
+        for (auto it = pending_harm_.begin(); it != pending_harm_.end();) {
+            const uint16_t id = *it;
+            Harmed& h = harmed_.at(id);
+            if (h.sent_us && now - h.sent_us < 100'000) { ++it; continue; }
+            h.sent_us = now;
             HarmMsg m{token_, id, h.gen, h.total};
             uint8_t b[64];
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+            it = ++h.tries == 5 ? pending_harm_.erase(it) : std::next(it);
         }
         for (auto it = asks_.begin(); it != asks_.end();) {
             Ask& a = it->second;
@@ -319,6 +326,7 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
             const uint16_t id = entity_id(m.player, k);
             replicas_.owned_.erase(id);
             harmed_.erase(id);
+            pending_harm_.erase(id);
         }
         live_.erase(std::remove_if(live_.begin(), live_.end(), [&](uint16_t id) {
             return is_entity(id) && owner_of(id) == m.player;
@@ -332,7 +340,7 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
 void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     SnapshotHeader h;
     if (!decode(h, r)) return;
-    if (last_snap_seq_ && static_cast<int32_t>(h.seq - last_snap_seq_) <= 0) return; // old or duplicated
+    if (have_health_ && static_cast<int32_t>(h.seq - last_snap_seq_) <= 0) return; // old or duplicated, even after a wrap
     // Check the whole packet before its sequence, health or replicas take effect.
     EntityRecord records[kMaxRecords];
     if (h.count > kMaxRecords) return;
@@ -349,16 +357,6 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         pending_hit_damage_ = 0;
         if (life_ == pending_hit_life_ && on_damage_) on_damage_(life_, damage);
     }
-    // Street life this client walked away from is never said to be gone: forget what has
-    // not been heard of for 10 s, one look every few seconds.
-    if (h.seq % 256 == 0)
-        for (size_t i = live_.size(); i-- > 0;) {
-            uint16_t id = live_[i];
-            if (is_entity(id) && now - replicas_[id].updated_local_us > 10'000'000) clear_replica(id, true);
-        }
-    // Keep harm totals while the same ped is out of view. It can come back with
-    // the same generation, and the server still remembers what it heard.
-
     if (h.echo_client_time && h.echo_client_time <= now) {
         int64_t rtt = static_cast<int64_t>(now - h.echo_client_time) - static_cast<int64_t>(h.hold_us);
         if (rtt >= 0) {
@@ -382,14 +380,20 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
             const Replica& old = replicas_[e.id];
             if (old.valid && old.gen == e.gen) clear_replica(e.id, true);
             auto harmed = harmed_.find(e.id);
-            if (harmed != harmed_.end() && harmed->second.gen == e.gen) harmed_.erase(harmed);
+            if (harmed != harmed_.end() && harmed->second.gen == e.gen) {
+                harmed_.erase(harmed);
+                pending_harm_.erase(e.id);
+            }
             continue;
         }
         Replica& rep = replicas_.make(e.id);
         if (is_entity(e.id)) {
             if (rep.gen != e.gen || (!rep.valid && !rep.joined)) {
                 auto harmed = harmed_.find(e.id);
-                if (harmed != harmed_.end() && harmed->second.gen != e.gen) harmed_.erase(harmed);
+                if (harmed != harmed_.end() && harmed->second.gen != e.gen) {
+                    harmed_.erase(harmed);
+                    pending_harm_.erase(e.id);
+                }
                 clear_replica(e.id); rep.gen = e.gen; rep.joined = true;
             } // the id holds something new
         } else if (!rep.joined || rep.gen != e.gen) {

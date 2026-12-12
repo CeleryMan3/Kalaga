@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mp {
@@ -81,7 +82,7 @@ public:
     ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send);
 
     void on_packet(const uint8_t* data, size_t len, uint64_t local_now_us);
-    void update(uint64_t local_now_us); // drives the handshake's resends
+    void update(uint64_t local_now_us); // resends and expiry, even when no packets arrive
     void send_state(uint64_t local_now_us, Vec3 pos, Vec3 vel, float heading, uint8_t flags, const Meta& meta = {}, const Detail& detail = {});
     // The street pedestrians and vehicles this game owns, all of them each time (at most
     // kMaxOwned; sent in as many datagrams as that takes): what is left out is gone within a
@@ -174,7 +175,8 @@ private:
     uint64_t chat_sent_us_ = 0;
     int chat_tries_ = 0;
     struct Harmed { uint8_t gen = 0; uint16_t total = 0; int tries = 0; uint64_t sent_us = 0; };
-    std::unordered_map<uint16_t, Harmed> harmed_; // by replica id: what we did to it
+    std::unordered_map<uint16_t, Harmed> harmed_; // by replica id: totals must survive leaving its area
+    std::unordered_set<uint16_t> pending_harm_; // only ids that still need resends
     std::map<std::string, std::string> vars_;
     struct Ask { std::string value; int tries = 0; uint64_t sent_us = 0; };
     std::map<std::string, Ask> asks_; // world variables proposed and not yet confirmed
@@ -199,6 +201,7 @@ private:
     uint32_t token_ = 0;
     uint32_t seq_ = 0, projectile_seq_ = 0;
     uint32_t last_snap_seq_ = 0;
+    uint64_t next_replica_sweep_us_ = 0;
     uint16_t rel_ack_ = 0;
     // clock: the offset of the lowest-RTT sample of the last 16, slewed in
     struct ClockSample { int64_t rtt; int64_t offset; };

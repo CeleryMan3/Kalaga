@@ -874,47 +874,71 @@ static void test_sync2() {
     }
 }
 
-static void test_hit_before_respawn_snapshot() {
-    constexpr uint64_t nonce = 957;
-    constexpr uint64_t now = 5'000'000;
+// A client with a real session and a server whose clock and packets the test drives.
+struct SealedRig {
+    static constexpr uint64_t nonce = 957;
+    uint64_t now = 5'000'000;
     std::vector<uint8_t> connect;
-    ClientCore core(ClientConfig{}, nonce, [&](const uint8_t* data, size_t n) { connect.assign(data, data + n); });
-    ChallengeMsg challenge;
-    challenge.nonce = nonce;
-    uint8_t sk[32]{}, plain[256], packet[256];
-    CHECK(random_bytes(sk, sizeof sk));
-    x25519_public(challenge.server_pub, sk);
-    core.on_packet(plain, encode(challenge, plain, sizeof plain), now);
-    Reader rd(connect.data(), connect.size());
-    ConnectMsg m;
-    Msg type;
-    if (!parse_header(rd, type) || type != Msg::Connect || !decode_connect_clear(m, rd)) { CHECK(false); return; }
+    std::function<void(const uint8_t*, size_t)> tap;
+    ClientCore core{ClientConfig{}, nonce, [this](const uint8_t* data, size_t n) {
+        if (data[3] == static_cast<uint8_t>(Msg::Connect)) connect.assign(data, data + n);
+        if (tap) tap(data, n);
+    }};
     Session session;
-    CHECK(derive_key(session.key, sk, m.client_pub, m.client_pub, challenge.server_pub, ""));
-    auto deliver = [&](size_t n) {
-        size_t len = seal(session, true, plain, n, kPrefix, packet, sizeof packet);
-        core.on_packet(packet, len, now);
-    };
-    WelcomeMsg welcome;
-    welcome.id = 2; welcome.token = 3; welcome.server_time = now; welcome.tick_rate = 60;
-    deliver(encode(welcome, plain, sizeof plain));
-    CHECK(core.connected());
+    uint8_t plain[kMaxDatagram];
+
+    SealedRig() {
+        ChallengeMsg challenge;
+        challenge.nonce = nonce;
+        uint8_t sk[32]{};
+        CHECK(random_bytes(sk, sizeof sk));
+        x25519_public(challenge.server_pub, sk);
+        core.on_packet(plain, encode(challenge, plain, sizeof plain), now);
+        Reader rd(connect.data(), connect.size());
+        ConnectMsg m;
+        Msg type;
+        if (!parse_header(rd, type) || type != Msg::Connect || !decode_connect_clear(m, rd)) { CHECK(false); return; }
+        CHECK(derive_key(session.key, sk, m.client_pub, m.client_pub, challenge.server_pub, ""));
+        WelcomeMsg welcome;
+        welcome.id = 2; welcome.token = 3; welcome.server_time = now; welcome.tick_rate = 60;
+        deliver(encode(welcome, plain, sizeof plain));
+        CHECK(core.connected());
+    }
+    std::vector<uint8_t> packet(size_t n) {
+        uint8_t out[kMaxDatagram];
+        size_t len = seal(session, true, plain, n, kPrefix, out, sizeof out);
+        return {out, out + len};
+    }
+    void deliver(const std::vector<uint8_t>& p) { core.on_packet(p.data(), p.size(), now); }
+    void deliver(size_t n) { deliver(packet(n)); }
+    void join(uint16_t id, uint16_t seq) {
+        ReliableMsg j;
+        j.id = seq; j.kind = RelKind::PlayerJoined; j.player = id; j.name = "other";
+        deliver(encode(j, plain, sizeof plain));
+    }
+    size_t snapshot(uint32_t seq, uint8_t life, const EntityRecord* records = nullptr, uint8_t count = 0) {
+        SnapshotHeader h;
+        h.seq = seq; h.life = life; h.health = 40; h.server_time = now; h.count = count;
+        Writer w(plain, sizeof plain);
+        encode(h, w);
+        for (int i = 0; i < count; ++i) encode(records[i], w);
+        return w.size();
+    }
+};
+
+static void test_hit_before_respawn_snapshot() {
+    SealedRig r;
+    ClientCore& core = r.core;
     int applied = 0;
     core.set_damage_hook([&](uint8_t life, int amount) {
         CHECK(life == core.life());
         applied += amount;
     });
-    auto snapshot = [&](uint32_t seq, uint8_t life) {
-        SnapshotHeader h;
-        h.seq = seq; h.life = life; h.health = 40; h.server_time = now;
-        Writer w(plain, sizeof plain);
-        encode(h, w);
-        deliver(w.size());
-    };
+    auto snapshot = [&](uint32_t seq, uint8_t life) { r.deliver(r.snapshot(seq, life)); };
     auto hit = [&](uint16_t seq, uint8_t life) {
         ReliableMsg h;
         h.id = seq; h.kind = RelKind::Hit; h.player = 2; h.other = 1; h.value = 80; h.damage = 20; h.life = life;
-        deliver(encode(h, plain, sizeof plain));
+        r.deliver(encode(h, r.plain, sizeof r.plain));
     };
     snapshot(1, 255);
     hit(1, 0); hit(2, 0); hit(2, 0);
@@ -926,6 +950,61 @@ static void test_hit_before_respawn_snapshot() {
     CHECK(applied == 40);
     hit(4, 0);
     CHECK(applied == 60);
+}
+
+static void test_snapshot_wrap_and_expiry() {
+    SealedRig r;
+    r.join(3, 1);
+    EntityRecord npc;
+    npc.id = entity_id(3, kMissionK0); npc.gen = 1;
+    npc.has_meta = true; npc.meta.kind = Kind::Ped; npc.meta.model = 0x435;
+    r.deliver(r.snapshot(UINT32_MAX - 1, 1, &npc, 1));
+    const auto late = r.packet(r.snapshot(UINT32_MAX, 1, &npc, 1));
+    r.deliver(r.snapshot(0, 2));
+    CHECK(r.core.life() == 2 && r.core.replicas()[npc.id].valid);
+    r.deliver(late);
+    CHECK(r.core.life() == 2); // an unseen packet from before the wrap cannot roll it back
+    r.core.update(r.now);
+    r.now += 15'000'000;
+    r.core.update(r.now); // no snapshots at all while the world is loading
+    CHECK(!r.core.replicas()[npc.id].valid && r.core.live().empty());
+}
+
+static void test_harm_after_many_replicas() {
+    SealedRig r;
+    constexpr uint16_t first_owner = 3;
+    auto id_at = [](int i) { return entity_id(first_owner + i / 16, kMissionK0 + i % 16); };
+    uint16_t intro = 0;
+    uint32_t snap = 0;
+    for (int base = 0; base <= 512; base += 16) {
+        r.join(static_cast<uint16_t>(first_owner + base / 16), ++intro);
+        EntityRecord records[16];
+        const int count = std::min(16, 513 - base);
+        for (int i = 0; i < count; ++i) {
+            EntityRecord& e = records[i];
+            e.id = id_at(base + i); e.gen = 1; e.has_meta = true; e.meta.kind = Kind::Ped; e.meta.model = 0x435;
+        }
+        r.deliver(r.snapshot(++snap, 1, records, static_cast<uint8_t>(count)));
+    }
+    int packets = 0;
+    HarmMsg latest;
+    r.tap = [&](const uint8_t* data, size_t n) {
+        uint8_t plain[64];
+        if (data[3] != static_cast<uint8_t>(Msg::Harm)) return;
+        const size_t len = open(r.session, false, data, n, kClientPrefix, plain, sizeof plain);
+        if (len < kClientPrefix) return;
+        Reader rd(plain + kClientPrefix, len - kClientPrefix);
+        if (decode(latest, rd)) ++packets;
+    };
+    for (int i = 0; i < 512; ++i) r.core.harm(id_at(i), 1, false);
+    for (int retry = 0; retry < 5; ++retry) { r.core.update(r.now); r.now += 100'000; }
+    CHECK(packets == 512 * 5);
+    r.core.harm(id_at(512), 3, false);
+    r.core.update(r.now);
+    CHECK(packets == 512 * 5 + 1 && latest.id == id_at(512) && latest.total == 3);
+    r.core.harm(id_at(0), 2, false);
+    r.core.update(r.now);
+    CHECK(packets == 512 * 5 + 2 && latest.id == id_at(0) && latest.total == 3);
 }
 
 static void test_shot_across_teleport() {
@@ -1737,6 +1816,8 @@ int main() {
     test_sync2_wire();
     test_sync2();
     test_hit_before_respawn_snapshot();
+    test_snapshot_wrap_and_expiry();
+    test_harm_after_many_replicas();
     test_shot_across_teleport();
     test_health();
     test_admin();

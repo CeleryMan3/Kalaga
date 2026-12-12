@@ -336,27 +336,40 @@ void spawn_finish(uint64_t now) {
     int id = g_spawning;
     g_spawning = -1;
     if (st < 0) { g_spawn_retry_us = now + 5'000'000; return; }
-    auto it = id >= 0 ? g_puppets.find(static_cast<uint16_t>(id)) : g_puppets.end();
+    const auto key = static_cast<uint16_t>(id);
+    auto it = id >= 0 ? g_puppets.find(key) : g_puppets.end();
     if (it == g_puppets.end()) { delete_entity(e); return; } // what it was for is gone
     Puppet& pu = it->second;
+    const mp::Replica& r = g_core->replicas()[key];
+    const bool owned = mp::is_entity(key);
+    // Creation can finish after the replica was removed, replaced, or given a different part.
+    if (!r.valid || r.gen != pu.gen || (owned && !r.has_meta) || now - r.updated_local_us > 3'000'000) { delete_entity(e); return; }
+    const bool vehicle = owned && r.meta.kind == mp::Kind::Vehicle;
+    const uint64_t body_model = r.has_meta && r.meta.model ? r.meta.model : g_cfg.model;
+    uint64_t model = body_model;
+    if (g_spawning_part == Part::Car) {
+        const bool drives = (r.sample.flags & mp::kFlagVehicle) && (r.meta.link == mp::kNoLink || r.meta.seat == 0);
+        model = drives ? r.meta.model2 : 0;
+    } else if (g_spawning_part == Part::Driver) {
+        const bool has_car = vehicle && pu.body_model == body_model && pu.body.valid() && native::DOES_ENTITY_EXIST(pu.body);
+        model = has_car ? r.meta.model2 : 0;
+    }
+    if (model != g_spawning_model) { delete_entity(e); return; }
     native::SET_ENTITY_AS_MISSION_ENTITY(e);
     // Another game's ped can be hurt here (what it loses is told to its owner); everything
     // else we make cannot: a player's damage is the server's to decide.
-    const bool npc = g_cfg.npc_damage && g_spawning_part == Part::Body && id >= 0 && mp::is_entity(static_cast<uint16_t>(id)) &&
-                     g_core->replicas()[static_cast<size_t>(id)].meta.kind == mp::Kind::Ped;
+    const bool npc = g_cfg.npc_damage && g_spawning_part == Part::Body && owned && r.meta.kind == mp::Kind::Ped;
     if (!npc) native::SET_ENTITY_INVINCIBLE(e, 1);
-    const bool parked = id >= 0 && mp::is_parked(static_cast<uint16_t>(id));
     if (g_spawning_part == Part::Car) { delete_entity(pu.car); pu.car = e; pu.car_model = g_spawning_model; pu.seated = false; native::SET_VEHICLE_ENGINE_ON(e); }
-    else if (g_spawning_part == Part::Driver && !(pu.body.valid() && native::DOES_ENTITY_EXIST(pu.body))) delete_entity(e); // its car went meanwhile: asked for again with the new one
     else if (g_spawning_part == Part::Driver) { delete_entity(pu.driver); pu.driver = e; native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_INTO_VEHICLE(e, pu.body, -1); }
     else {
         delete_entity(pu.body);
         pu.body = e; pu.body_model = g_spawning_model; pu.seated = false; pu.pace = 0; pu.dead = false;
         pu.hp = npc ? native::GET_ENTITY_HEALTH(e) : 0; pu.check_us = 0;
-        if (parked) {} // a car someone left: as it stands
-        else if (mp::is_entity(static_cast<uint16_t>(id)) && g_core->replicas()[static_cast<size_t>(id)].meta.kind == mp::Kind::Vehicle) native::SET_VEHICLE_ENGINE_ON(e);
+        if (mp::is_parked(key)) {} // a car someone left: as it stands
+        else if (vehicle) native::SET_VEHICLE_ENGINE_ON(e);
         else { native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_KEEP_TASK(e, 1); }
-        if (!mp::is_entity(static_cast<uint16_t>(id))) log("player %d is shown", id);
+        if (!owned) log("player %d is shown", id);
     }
 }
 
