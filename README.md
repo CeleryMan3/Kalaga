@@ -29,7 +29,7 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 | Path | What it is |
 |---|---|
-| `engine/messages.hpp`, `wire.hpp` | The protocol (version 7): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 9): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
 | `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
 | `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
 | `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
@@ -90,14 +90,14 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 ## Not built yet
 
-Player accounts (a name is not proof of who it is), a mission's own state (objectives,
-cutscenes, pass and fail: one game runs the mission, the others only take part in it, see
-protocol 6 below), handing street entities to another player when their owner leaves, vehicle pitch and roll, wanted level,
-hole punching or a relay for players behind a NAT the router will not open, a Windows build of
-the server. The server is one thread: at 100 players a tick takes about 4 ms of its 16.7 ms.
+Player accounts beyond a key per name, reading a game's own mission script (the plugin can only
+see that a mission seems to run, see protocol 9 below), handing street pedestrians and traffic to
+another player when their owner leaves, wanted level, props and markers for scripts, hole
+punching or a relay for players behind a NAT the router will not open, a Windows build of the
+server. The server is one thread: at 100 players a tick takes about 4 ms of its 16.7 ms.
 
-Everything in `native/` compiles and is unit-tested where it can be (`model_key`), but the
-walking, vehicle, shot and street code has not yet been run in the game.
+Everything in `native/` compiles and is unit-tested where it can be (`model_key`), but none of
+it has been run in the game yet.
 
 ## Added 2026-12-11 (protocol 4)
 
@@ -179,4 +179,64 @@ Server, bots and plugin must be from this build. Release and ASan + UBSan: 608 c
 - **Saved places belong to a key.** A client may have its own Ed25519 key (`vicemp.id` beside the DLL, made on the first run; `mp-bot --identity HEX`). It signs the handshake; the world file keeps the key with the name, and the same name without that key is refused (`name_taken`). Names saved before this have no key until one is used with them.
 - **Benchmark.** `--busy` adds changing aim and car switches, horns, thrown things and chat lines. Exit code 3: the load generator fell behind; 4: a target was missed. The run prints where a tick's time goes.
 
-Still open from the backlog: testing in the game; server-issued entity ids (ids are still owner slot + index with a 3-bit generation); server-kept NPC health (damage is still passed to the owner's game); mission objectives; real projectiles; more ped and vehicle state; separate reliable lanes; props and markers for scripts.
+Open at that point (most of it closed by protocol 9 below): testing in the game; server-issued entity ids (ids are still owner slot + index with a 3-bit generation); server-kept NPC health (damage is still passed to the owner's game); mission objectives; real projectiles; more ped and vehicle state; separate reliable lanes; props and markers for scripts.
+
+## Added 2026-12-12 (protocol 9): ids, health, missions, projectiles, lanes
+
+Server, bots and plugin must be from this build. Release and ASan + UBSan: 662 checks, 0 failed.
+`vicemp.dll` cross-builds without warnings. 100 players with 12 street things each: tick p99
+4.2 ms (4.5 ms with `--busy`), both runs valid. Nothing in the plugin has run in the game yet.
+
+- **Ids come from the server.** A player is still its slot. Everything else gets an id from the
+  server (1024 and up, handed out in turn), and the id says nothing of its owner: the
+  description carries the owner and the owner's index. A car keeps one id for as long as it
+  exists: driven (`car` in its driver's description), left standing (its owner's parked entry
+  takes the id over), driven off by someone else (the state says `car = id` from its wheel,
+  within 30 m, same model; nobody is told it went and came), and after its owner has left the
+  server (the server keeps it where it stands for `--car-minutes`, 10 by default, 64 at most).
+  A passenger says the id of the car it sits in.
+- **A shared ped's health is the server's count.** Its owner's game says it (and may only say
+  it is lower); what the other games take comes off it; at 0 it is dead for everyone at once.
+  Every viewer is told the count, a late one too, and the owner's game is told what is left.
+- **The session's mission.** One at a time, kept by the server and told to everyone, late
+  joiners included: state (running, passed, failed, over), part, goal, whether a cutscene
+  plays, whose game runs it. Whoever started it is the only one heard until it ends; its owner
+  leaving fails it. Scripts have `mission_start`, `mission_stage`, `mission_end`, `mission()`
+  and a `mission` event (`scripts/mission_example.lua`); the console has `mission [pass|fail|clear]`.
+- **Projectiles have a life.** Each thrown or launched thing has its shooter's number, says
+  where it is and how fast, and ends once (ended, or blew up). Ends are relayed before
+  tracers. `Fire` carries the weapon.
+- **Three reliable lanes**: session (join, leave, variables, mission), combat (hit, harm) and
+  chat, each with its own numbering, acknowledgment and resend. Chat waits when a tick has
+  used a quarter of the player's budget, and a chat burst cannot hold up a hit.
+- **More state.** Peds: jumping, climbing, falling, swimming, reloading, parachute, the weapon
+  in hand. Vehicles: nose up and lean, burst tyres, missing windows.
+
+In the plugin (all unverified in the game; each new native is used only if the game has it):
+
+| Feature | Switch in `vicemp.ini` | Natives it leans on |
+|---|---|---|
+| Cars by id (handover with no second car) | `vehicles` | none new |
+| Ped health from the server | `npc_damage` | none new |
+| Mission state told and shown | `mission_state` | `_IS_CUTSCENE_PLAYING` |
+| Real bullets of the shooter's weapon, no damage | `real_bullets` | `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` |
+| Explosions where things blew up, no damage | `explosions` | `ADD_EXPLOSION` |
+| Jump and climb on remote players | `ped_tasks` | `TASK_JUMP`, `TASK_CLIMB` |
+| Posture bits and labels | `ped_states` | `IS_PED_JUMPING/CLIMBING/FALLING/SWIMMING/RELOADING`, `GET_PED_PARACHUTE_STATE`, cover queries |
+| Tilt, tyres, windows | `vehicle_details` | `GET/SET_ENTITY_ROTATION`, tyre and window natives |
+| Controls off while typing, cursor, scrollback, own key | `chat_focus`, `chat_key` | `SET_PLAYER_CONTROL` |
+| Name over the head | `name_tags` | `GET_PED_BONE_COORDS`, else `GET_MODEL_DIMENSIONS`, else 1.2 m |
+
+What this does not do:
+
+- **The plugin cannot read the game's mission script.** No native for it is known in this
+  build. It says "a mission runs" when script-made things are about or a cutscene plays, counts
+  ended cutscenes as parts, and says failed only if the player died near the end; it cannot say
+  passed, and it has no name or objective text. A server script can do all of that.
+- **A guest's game still does not run the host's mission**: it sees the actors, their health
+  and the mission's state.
+- A thing that vanishes within 20 s of being thrown is told as blown up; the explosion's type
+  is not known (the others show type 2).
+- Explosions are not scored by the server: only bullets take a player's health there.
+- Street pedestrians and traffic still go when their owner leaves; only cars are kept.
+

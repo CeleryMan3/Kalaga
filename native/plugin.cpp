@@ -3,8 +3,9 @@
 // shots), draws one ped per remote player where that player is now (walking on its own
 // legs, or seated in a car of the right model), and shares the street: of players close
 // together one game's pedestrians and traffic are shown to all, the others' are held back.
-// The car a player leaves stays parked for everyone; a player the server says is dead is
-// dead here; the host's time of day and weather are everyone's.
+// The car a player leaves stays parked for everyone, under the one id the server gave it,
+// whoever drives it next; a player the server says is dead is dead here; the host's time of
+// day and weather are everyone's. A shared ped's health is the server's count.
 // A mission is run by one game: what its scripts made (the actors, their cars) is shown to
 // everyone from whichever player's game has it, what the others do to those peds (and to
 // street pedestrians) is done to the real ones, and those who were with the host when its
@@ -53,6 +54,8 @@ struct Settings {
     bool walk = true, vehicles = true, shots = true, street = true, clear_street = true, world = true, restore_position = false;
     bool missions = true, npc_damage = true, follow_host = true, hold_missions = false;
     bool visible_shots = true, ped_states = true, vehicle_details = true, chat = true, name_tags = true;
+    bool real_bullets = true, explosions = true, ped_tasks = true, mission_state = true, chat_focus = true;
+    int chat_key = 'T';
     float street_radius = 90.0f;
 } g_cfg;
 
@@ -62,22 +65,43 @@ sockaddr_storage g_server{};
 int g_server_len = 0;
 std::unique_ptr<mp::ClientCore> g_core;
 Overlay g_overlay;
-std::array<std::pair<mp::Shot, uint64_t>, 96> g_traces;
+std::array<std::pair<mp::Shot, uint64_t>, 96> g_traces; // bullets, and where things blew up
 size_t g_trace_at = 0;
-std::array<std::pair<std::wstring, uint64_t>, 8> g_chat_lines;
+std::array<std::pair<mp::Shot, uint64_t>, 32> g_flying;  // thrown and launched things in the air: one place each
+std::vector<mp::Shot> g_effects;                         // what is still to be done in the game for a shot heard (never from the keep-alive thread)
+std::array<std::pair<std::wstring, uint64_t>, 32> g_chat_lines;
 size_t g_chat_at = 0;
-bool g_typing = false, g_t_down = false;
+bool g_typing = false, g_t_down = false, g_control_off = false;
 std::wstring g_chat_input;
+size_t g_chat_cursor = 0;
+int g_chat_scroll = 0;
+// The session's mission as last drawn, and what this game has told of its own.
+std::atomic<bool> g_mission_dirty{false};
+std::wstring g_mission_note;
+uint64_t g_mission_note_us = 0, g_mission_seen_us = 0, g_mission_since_us = 0, g_mission_died_us = 0;
+bool g_mission_mine = false, g_was_cut = false;
+uint8_t g_mission_stage = 0;
 std::array<BYTE, 256> g_keys{};
 Entity g_sample_car, g_sample_ped;
 mp::Detail g_ped_detail, g_car_detail;
 mp::VehicleLook g_car_look;
 uint64_t g_next_ped_detail_us = 0, g_next_car_detail_us = 0;
 uint64_t g_last_chat_us = 0, g_next_projectile_us = 0;
-Entity g_projectile;
-mp::Vec3 g_projectile_pos;
+// The things we threw or launched that are still about, each with our number for it.
+struct Thrown { Entity e; uint8_t pid = 0; mp::Vec3 pos; uint64_t at_us = 0; uint32_t weapon = 0; };
+std::array<Thrown, 8> g_thrown;
+std::array<uint64_t, 8> g_thrown_born{};
+uint8_t g_next_pid = 0;
+size_t g_thrown_turn = 0;
 bool g_can_project = false, g_can_los = false, g_can_los_coord = false;
 bool g_can_track_projectile = false;
+// What of protocol 9's natives this game has (hook.hpp).
+struct Can {
+    bool cut = false, control = false, bone = false, top = false, rotation = false, bullet = false, explode = false, blast = false;
+    bool tyres = false, windows = false, jump = false, climb = false, fall = false, swim = false, reload = false, chute = false, cover = false;
+    bool task_jump = false, task_climb = false;
+} g_can;
+int g_rot_votes = 0; // the game's rotation in degrees (up) or radians (down), by comparing with its heading
 constexpr float kPi = 3.14159265358979323846f;
 
 // What stands in this game for one remote thing: a player, a street pedestrian, a street car.
@@ -93,9 +117,12 @@ struct Puppet {
     uint8_t gen = 0;
     bool seated = false;
     bool dead = false;  // players: shown dead, as the server says
-    bool taken = false; // a parked car whose body went to a player's puppet (or to us): not made again
+    bool stands = false; // a car that stands where it was left (a player's, or the server's now)
     Entity seated_car;
-    uint16_t took_from = mp::kNoLink;
+    uint16_t car_sid = mp::kNoLink; // players: the server's id for `car`
+    uint64_t car_left_us = 0;       // players: when it was last at that car's wheel
+    uint8_t ped2 = 0;               // the posture bits last acted on
+    uint8_t tyres = 0, windows = 0; // what of the car's look has been done to it
     int seat = 0;  // the seat it was last put in
     int pace = 0; // 0 stands, 1 walks, 2 runs, 3 sprints
     int hp = 0;   // another game's ped: its health here when last looked at (what it loses here is told to its owner)
@@ -134,7 +161,7 @@ bool g_was_connected = false, g_jumped = false, g_warned = false, g_warned_versi
 uint8_t g_damage_life = 0;
 int g_pending_damage = 0, g_shared = 0, g_shared_mission = 0;
 // What other players' games did to peds of ours (from the server; applied on the next frame).
-struct HarmIn { int k; uint8_t gen; uint16_t attacker; int amount; };
+struct HarmIn { int k; uint8_t gen; uint16_t attacker; int amount; int hp; };
 std::vector<HarmIn> g_harms;
 // Following the host: who we were near and when, and the host's last jump (the "warp" variable).
 std::unordered_map<uint16_t, uint64_t> g_near_us;
@@ -148,10 +175,15 @@ Entity g_parked_sent;
 uint8_t g_parked_gen = 0;
 mp::Vec3 g_parked_pos;
 uint64_t g_parked_at_us = 0;
-// A car another player left and we drove off in: for two seconds our state says whose it was.
-Entity g_claim_car;
-uint16_t g_claim_from = 0;
-uint64_t g_claim_until_us = 0;
+// A car is one thing with one id, whoever holds it. Ours: the car we drive or left and the
+// id the server has for it (learned a second into driving it, so the id is this car's).
+struct OwnCar { Entity e; uint16_t sid = mp::kNoLink; } g_own;
+Entity g_drive_e, g_my_car;
+uint64_t g_drive_us = 0;
+// Between holders (its driver's puppet went, the parked entry is a moment away): kept by id
+// for two seconds, for whoever shows it next.
+struct Loose { Entity e; uint64_t model = 0, until_us = 0; };
+std::unordered_map<uint16_t, Loose> g_loose;
 uint8_t g_killed_life = 0;
 bool g_killed = false;        // the server said we are dead and we have acted on it
 // The world's time and weather: what the server says, what we said ourselves, what we applied.
@@ -225,7 +257,13 @@ void load_settings() {
                   "# visible_shots: draw remote shots and tracked projectiles.\nvisible_shots=1\n"
                   "# ped_states: share and show changes in ped posture and aim.\nped_states=1\n"
                   "# vehicle_details: share lights, engine, doors, sirens, horn, paint and damage.\nvehicle_details=1\n"
-                  "# chat: T to type, Enter to send, Escape to cancel.\nchat=1\n"
+                  "# chat: T to type, Enter to send, Escape to cancel, PageUp/PageDown for older lines.\nchat=1\n"
+                  "# chat_key: the key that opens the chat line: a letter or digit, or a virtual-key number (e.g. 0x54).\nchat_key=T\n"
+                  "# chat_focus: while you type, the game's own controls are switched off.\nchat_focus=1\n"
+                  "# real_bullets: another player's shot is fired here as a real bullet of its weapon that does no damage.\nreal_bullets=1\n"
+                  "# explosions: where another player's thrown or launched thing blew up, an explosion that does no damage.\nexplosions=1\n"
+                  "# ped_tasks: remote players are told to jump and climb when theirs do.\nped_tasks=1\n"
+                  "# mission_state: this game tells the server when it seems to run a mission (its actors, its cutscenes),\n# and shows the session's mission on screen.\nmission_state=1\n"
                   "# name_tags: show nearby players' names.\nname_tags=1\n"
                   "# street: pedestrians and traffic are shared between players who are close together.\nstreet=1\n"
                   "# clear_street: while another player's game populates the street, this game's own\n# pedestrians and traffic are removed (never mission ones, never your car).\nclear_street=1\n"
@@ -261,6 +299,16 @@ void load_settings() {
         else if (k == "vehicle_details") g_cfg.vehicle_details = v != "0";
         else if (k == "chat") g_cfg.chat = v != "0";
         else if (k == "name_tags") g_cfg.name_tags = v != "0";
+        else if (k == "real_bullets") g_cfg.real_bullets = v != "0";
+        else if (k == "explosions") g_cfg.explosions = v != "0";
+        else if (k == "ped_tasks") g_cfg.ped_tasks = v != "0";
+        else if (k == "mission_state") g_cfg.mission_state = v != "0";
+        else if (k == "chat_focus") g_cfg.chat_focus = v != "0";
+        else if (k == "chat_key" && !v.empty()) {
+            const int key = v.size() == 1 ? toupper(static_cast<unsigned char>(v[0])) : static_cast<int>(strtol(v.c_str(), nullptr, 0));
+            const bool plain = (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || (key >= VK_F1 && key <= VK_F12) || (key >= VK_OEM_1 && key <= VK_OEM_8);
+            if (plain) g_cfg.chat_key = key;
+        }
         else if (k == "street") g_cfg.street = v != "0";
         else if (k == "clear_street") g_cfg.clear_street = v != "0";
         else if (k == "world") g_cfg.world = v != "0";
@@ -315,14 +363,75 @@ void delete_entity(Entity& e) {
     e = Entity{};
 }
 
-void remove_puppet(uint16_t id) {
+// A car whose holder is gone. With an id it waits two seconds for whoever shows that id
+// next; the car we sit in is ours and only let go of.
+void let_go(uint16_t sid, Entity& e, uint64_t model, uint64_t now) {
+    if (!e.valid()) return;
+    if (e == g_my_car) { e = Entity{}; return; }
+    if (!now || !mp::is_entity(sid) || !native::DOES_ENTITY_EXIST(e)) { delete_entity(e); return; }
+    Loose& l = g_loose[sid];
+    if (l.e.valid() && !(l.e == e) && !(l.e == g_my_car)) delete_entity(l.e);
+    l = {e, model, now + 2'000'000};
+    e = Entity{};
+}
+
+// `now` 0: everything it has is deleted. Otherwise its car (a player's) or its body (a car
+// that stood) may be about to be shown under the same id by another: it is let go, not deleted.
+void remove_puppet(uint16_t id, uint64_t now = 0) {
     auto it = g_puppets.find(id);
     if (it == g_puppets.end()) return;
-    delete_entity(it->second.driver);
-    delete_entity(it->second.body);
-    delete_entity(it->second.car);
+    Puppet& pu = it->second;
+    delete_entity(pu.driver);
+    if (mp::is_entity(id) && pu.stands) let_go(id, pu.body, pu.body_model, now);
+    else delete_entity(pu.body);
+    let_go(pu.car_sid, pu.car, pu.car_model, now);
     g_puppets.erase(it);
     if (g_spawning == id) g_spawning = -2; // its creation is still running: what comes out is deleted
+}
+
+// The car the server calls `sid`, if this game has it already under another holder: a
+// player's puppet that drove it, a car that stood, one let go a moment ago, or our own.
+// It is taken from that holder. `self`: the puppet asking.
+Entity adopt_car(uint16_t sid, uint64_t model, uint16_t self) {
+    if (!mp::is_entity(sid)) return {};
+    auto usable = [&](Entity e, uint64_t m) { return e.valid() && m == model && !(e == g_my_car) && native::DOES_ENTITY_EXIST(e); };
+    if (auto it = g_loose.find(sid); it != g_loose.end()) {
+        Loose l = it->second;
+        g_loose.erase(it);
+        if (usable(l.e, l.model)) return l.e;
+        if (!(l.e == g_my_car)) delete_entity(l.e);
+    }
+    for (auto& [id, pu] : g_puppets) {
+        if (id == self) continue;
+        if (mp::is_entity(id)) {
+            if (id != sid || !pu.stands || !usable(pu.body, pu.body_model)) continue;
+            Entity e = pu.body;
+            pu.body = Entity{};
+            return e;
+        }
+        if (pu.car_sid != sid || !usable(pu.car, pu.car_model)) continue;
+        Entity e = pu.car;
+        pu.car = Entity{}; pu.car_sid = mp::kNoLink; pu.seated = false;
+        return e;
+    }
+    if (sid == g_own.sid && g_own.e.valid() && !(g_own.e == g_my_car) && native::DOES_ENTITY_EXIST(g_own.e) && native::GET_ENTITY_MODEL(g_own.e) == model) {
+        Entity e = g_own.e; // it was ours: our real car goes on as theirs
+        g_own = {};
+        if (g_last_car == e) g_last_car = Entity{};
+        native::SET_ENTITY_AS_MISSION_ENTITY(e);
+        return e;
+    }
+    return {};
+}
+
+// The game's car for an id, wherever it is held (for someone who rides in it).
+Entity car_by_sid(uint16_t sid) {
+    if (!mp::is_entity(sid)) return {};
+    if (sid == g_own.sid && g_own.e.valid()) return g_own.e;
+    if (sid == g_core->my_car() && g_last_car.valid()) return g_last_car; // ours, in its first second
+    if (auto it = g_puppets.find(sid); it != g_puppets.end() && it->second.stands) return it->second.body;
+    for (const auto& [id, pu] : g_puppets) if (!mp::is_entity(id) && pu.car_sid == sid) return pu.car;
+    return {};
 }
 
 // True once the game has the model in memory; asks for it (again every second) until then.
@@ -369,7 +478,7 @@ void spawn_finish(uint64_t now) {
     const uint64_t body_model = r.has_meta && r.meta.model ? r.meta.model : g_cfg.model;
     uint64_t model = body_model;
     if (g_spawning_part == Part::Car) {
-        const bool drives = (r.sample.flags & mp::kFlagVehicle) && (r.meta.link == mp::kNoLink || r.meta.seat == 0);
+        const bool drives = (r.sample.flags & mp::kFlagVehicle) && r.meta.seat == 0 && r.meta.car == pu.car_sid;
         model = drives ? r.meta.model2 : 0;
     } else if (g_spawning_part == Part::Driver) {
         const bool has_car = vehicle && pu.body_model == body_model && pu.body.valid() && native::DOES_ENTITY_EXIST(pu.body);
@@ -381,13 +490,18 @@ void spawn_finish(uint64_t now) {
     // else we make cannot: a player's damage is the server's to decide.
     const bool npc = g_cfg.npc_damage && g_spawning_part == Part::Body && owned && r.meta.kind == mp::Kind::Ped;
     if (!npc) native::SET_ENTITY_INVINCIBLE(e, 1);
-    if (g_spawning_part == Part::Car) { delete_entity(pu.car); pu.car = e; pu.car_model = g_spawning_model; pu.seated = false; native::SET_VEHICLE_ENGINE_ON(e); }
+    if (g_spawning_part == Part::Car) { delete_entity(pu.car); pu.car = e; pu.car_model = g_spawning_model; pu.seated = false; pu.tyres = pu.windows = 0; native::SET_VEHICLE_ENGINE_ON(e); }
     else if (g_spawning_part == Part::Driver) { delete_entity(pu.driver); pu.driver = e; native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_INTO_VEHICLE(e, pu.body, -1); }
     else {
         delete_entity(pu.body);
         pu.body = e; pu.body_model = g_spawning_model; pu.seated = false; pu.pace = 0; pu.dead = false;
-        pu.hp = npc ? native::GET_ENTITY_HEALTH(e) : 0; pu.check_us = 0;
-        if (mp::is_parked(key)) {} // a car someone left: as it stands
+        pu.hp = npc ? native::GET_ENTITY_HEALTH(e) : 0; pu.check_us = 0; pu.ped2 = 0; pu.tyres = pu.windows = 0;
+        // Its health is the server's count: a ped that comes into view hurt is hurt here too.
+        if (npc && r.meta.look.known == mp::kLookHealth && r.meta.look.health > 0 && r.meta.look.health < pu.hp) {
+            native::SET_ENTITY_HEALTH(e, r.meta.look.health);
+            pu.hp = r.meta.look.health;
+        }
+        if (owned && mp::is_parked(r.meta)) {} // a car someone left: as it stands
         else if (vehicle) native::SET_VEHICLE_ENGINE_ON(e);
         else { native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_KEEP_TASK(e, 1); }
         if (!owned) log("player %d is shown", id);
@@ -425,9 +539,17 @@ void drive_on_foot(Puppet& pu, const mp::Replica& r, mp::Vec3 at, float heading,
     pu.pace = pace;
 }
 
+// The unit this game's rotations are in, once comparing them with its headings (radians)
+// has settled it: 1 degrees, -1 radians, 0 not known yet.
+int rotation_unit() { return g_rot_votes >= 8 ? 1 : g_rot_votes <= -8 ? -1 : 0; }
+
 void place_vehicle(Entity car, const mp::Replica& r, mp::Vec3 at, float heading, bool fresh) {
     native::SET_ENTITY_COORDS_NO_OFFSET(car, v3(at));
-    native::SET_ENTITY_HEADING(car, heading);
+    const int unit = g_cfg.vehicle_details && g_can.rotation ? rotation_unit() : 0;
+    if (unit && (r.detail.tilt_pitch || r.detail.tilt_roll)) { // nose up and lean, as its own game has them
+        const float step = unit > 0 ? 180.0f / 128.0f : kPi / 128.0f;
+        native::SET_ENTITY_ROTATION(car, Vector3{r.detail.tilt_pitch * step, r.detail.tilt_roll * step, unit > 0 ? heading * (180.0f / kPi) : heading, 0});
+    } else native::SET_ENTITY_HEADING(car, heading);
     native::SET_ENTITY_VELOCITY(car, fresh ? v3(r.sample.vel) : Vector3{});
 }
 
@@ -477,7 +599,14 @@ mp::Detail read_ped(Entity ped, bool local) {
     mp::Detail d;
     if (native::IS_PED_RAGDOLL(ped)) d.ped |= mp::kPedRagdoll;
     const uint32_t weapon = native::GET_CURRENT_PED_WEAPON(ped);
-    if (weapon && weapon != 0x5595784Fu) d.ped |= mp::kPedArmed; // WEAPON_UNARMED in this build
+    if (weapon && weapon != 0x5595784Fu) { d.ped |= mp::kPedArmed; d.weapon = weapon; } // WEAPON_UNARMED in this build
+    if (g_can.cover && (native::PED_STATE(native::kIntoCover, ped) || native::PED_STATE(native::kAimFromCover, ped))) d.ped |= mp::kPedCover;
+    if (g_can.jump && native::PED_STATE(native::kPedJumping, ped)) d.ped2 |= mp::kPedJump;
+    if (g_can.climb && native::PED_STATE(native::kPedClimbing, ped)) d.ped2 |= mp::kPedClimb;
+    if (g_can.fall && native::PED_STATE(native::kPedFalling, ped)) d.ped2 |= mp::kPedFall;
+    if (g_can.swim && native::PED_STATE(native::kPedSwimming, ped)) d.ped2 |= mp::kPedSwim;
+    if (g_can.reload && native::PED_STATE(native::kPedReloading, ped)) d.ped2 |= mp::kPedReload;
+    if (g_can.chute) { const int st = native::GET_PED_PARACHUTE_STATE(ped); if (st == 1 || st == 2) d.ped2 |= mp::kPedChute; } // opening, open
     if (native::IS_PED_AIMING(ped) || (local && native::IS_AIM_CAM_ACTIVE())) {
         const mp::Vec3 dir = aim_direction(ped, local);
         if (dir.finite() && dir.length2() > 0.5f) {
@@ -513,25 +642,62 @@ void read_vehicle(Entity car, Entity driver, mp::Detail& d, mp::VehicleLook& loo
     if (native::IS_PAINT_ITEM(a)) look.primary = a;
     if (native::IS_PAINT_ITEM(b)) look.secondary = b;
     if (look.primary || look.secondary) look.known |= mp::kLookPaint;
+    if (g_can.tyres) {
+        look.known |= mp::kLookTyres;
+        for (int wheel = 0; wheel < 8; ++wheel) if (native::TYRE_BURST(car, wheel)) look.tyres |= static_cast<uint8_t>(1 << wheel);
+    }
+    if (g_can.windows) {
+        look.known |= mp::kLookWindows;
+        for (int window = 0; window < 8; ++window) if (!native::WINDOW_INTACT(car, window)) look.windows |= static_cast<uint8_t>(1 << window);
+    }
+    if (g_can.rotation) {
+        const Vector3 rot = native::GET_ENTITY_ROTATION(car);
+        if (std::isfinite(rot.x) && std::isfinite(rot.y) && std::isfinite(rot.z)) {
+            // Its third part is the heading, which this game gives in radians: that settles the unit.
+            if (std::abs(g_rot_votes) < 8) {
+                const float h = native::GET_ENTITY_HEADING(car);
+                const float as_deg = std::fabs(mp::wrap_angle(rot.z * (kPi / 180.0f) - h)), as_rad = std::fabs(mp::wrap_angle(rot.z - h));
+                if (std::fabs(h) > 0.3f && as_deg < 0.05f && as_rad > 0.2f) ++g_rot_votes;
+                else if (std::fabs(h) > 0.3f && as_rad < 0.05f && as_deg > 0.2f) --g_rot_votes;
+            }
+            if (const int unit = rotation_unit()) {
+                const float to_steps = unit > 0 ? 128.0f / 180.0f : 128.0f / kPi;
+                auto steps = [&](float a) { return static_cast<int8_t>(std::clamp(static_cast<int>(std::lround(a * to_steps)), -127, 127)); };
+                d.tilt_pitch = steps(rot.x); d.tilt_roll = steps(rot.y);
+                if (std::abs(d.tilt_pitch) < 2) d.tilt_pitch = 0; // level, near enough: nothing to say
+                if (std::abs(d.tilt_roll) < 2) d.tilt_roll = 0;
+            }
+        }
+    }
 }
 
 void apply_vehicle(Puppet& pu, Entity car, const mp::Replica& r, uint64_t now) {
     if (!g_cfg.vehicle_details) return;
     mp::Detail d = r.detail;
-    d.ped = d.yaw = 0; d.pitch = 0;
+    d.ped = d.yaw = 0; d.pitch = 0; d.ped2 = 0; d.weapon = 0; d.tilt_pitch = d.tilt_roll = 0;
     const mp::VehicleLook& look = r.meta.look;
     const bool fresh = !(pu.details_car == car);
     if (fresh) {
         pu.details_car = car;
         pu.car_detail = {}; pu.car_look = {};
         pu.car_detail_us = pu.horn_us = 0;
+        pu.tyres = pu.windows = 0;
     }
     const uint8_t switches = static_cast<uint8_t>(((d.known ^ pu.car_detail.known) | (d.on ^ pu.car_detail.on)) & d.known);
     const bool change = d != pu.car_detail || look != pu.car_look;
     if (change && now - pu.car_detail_us >= 100'000) {
         const bool repair = (look.known & mp::kLookBroken) && (pu.car_look.broken & ~look.broken);
         if (repair && now - pu.car_detail_us < 500'000) return;
-        if (repair) native::REPAIR_VEHICLE(car);
+        if (repair) { native::REPAIR_VEHICLE(car); pu.tyres = pu.windows = 0; }
+        // A tyre that burst and a window that went stay so until the car is repaired.
+        if (g_can.tyres && (look.known & mp::kLookTyres)) for (int wheel = 0; wheel < 8; ++wheel) {
+            const auto bit = static_cast<uint8_t>(1 << wheel);
+            if ((look.tyres & bit) && !(pu.tyres & bit)) { native::BURST_TYRE(car, wheel); pu.tyres |= bit; }
+        }
+        if (g_can.windows && (look.known & mp::kLookWindows)) for (int window = 0; window < 8; ++window) {
+            const auto bit = static_cast<uint8_t>(1 << window);
+            if ((look.windows & bit) && !(pu.windows & bit)) { native::REMOVE_WINDOW(car, window); pu.windows |= bit; }
+        }
         if (switches & mp::kCarEngine) native::SET_ENGINE_RUNNING(car, (d.on & mp::kCarEngine) != 0);
         if (switches & mp::kCarLights) native::SET_HEADLIGHTS(car, (d.on & mp::kCarLights) != 0);
         if (switches & mp::kCarSiren) native::SET_SIREN(car, (d.on & mp::kCarSiren) != 0);
@@ -574,45 +740,91 @@ std::string narrow(std::wstring_view text) {
     return n > 0 ? std::string(out, static_cast<size_t>(n)) : std::string{};
 }
 
+// While a line is typed the game's own controls are off (the keys would drive the
+// player); they come back when typing ends, however it ends.
+void chat_focus(bool typing) {
+    if (!g_cfg.chat_focus || !g_can.control || typing == g_control_off) return;
+    native::SET_PLAYER_CONTROL(!typing);
+    g_control_off = typing;
+}
+void chat_note(const wchar_t* text) { g_chat_lines[g_chat_at++ % g_chat_lines.size()] = {text, mp::now_us()}; }
+void chat_close() { g_typing = false; g_chat_input.clear(); g_chat_cursor = 0; g_chat_scroll = 0; }
+
 void chat_input(uint64_t now) {
     if (!g_cfg.chat) return;
-    const bool t = (GetAsyncKeyState('T') & 0x8000) != 0;
-    if (!g_overlay.foreground()) { g_t_down = t; return; }
+    const bool t = (GetAsyncKeyState(g_cfg.chat_key) & 0x8000) != 0;
+    if (!g_overlay.foreground()) { g_t_down = t; if (g_typing) chat_close(); chat_focus(false); return; }
     if (!g_typing && t && !g_t_down) {
-        g_typing = true;
+        g_typing = true; g_chat_cursor = 0; g_chat_scroll = 0;
         for (int key = 0; key < 256; ++key) g_keys[key] = (GetAsyncKeyState(key) & 0x8000) ? 0x80 : 0;
     }
     g_t_down = t;
+    chat_focus(g_typing);
     if (!g_typing) return;
     std::array<BYTE, 256> keys{};
     for (int key = 0; key < 256; ++key) keys[key] = (GetAsyncKeyState(key) & 0x8000) ? 0x80 : 0;
     for (int key : {VK_CAPITAL, VK_NUMLOCK, VK_SCROLL}) keys[key] |= static_cast<BYTE>(GetKeyState(key) & 1);
     auto pressed = [&](int key) { return (keys[key] & 0x80) && !(g_keys[key] & 0x80); };
-    if (pressed(VK_ESCAPE)) { g_typing = false; g_chat_input.clear(); }
+    // One step over a character, whole: a pair of surrogates is one.
+    auto back = [&](size_t at) { if (at) --at; if (at && g_chat_input[at] >= 0xDC00 && g_chat_input[at] <= 0xDFFF) --at; return at; };
+    auto forth = [&](size_t at) { if (at < g_chat_input.size()) ++at; if (at < g_chat_input.size() && g_chat_input[at] >= 0xDC00 && g_chat_input[at] <= 0xDFFF) ++at; return at; };
+    g_chat_cursor = std::min(g_chat_cursor, g_chat_input.size());
+    if (pressed(VK_ESCAPE)) chat_close();
     else if (pressed(VK_RETURN)) {
         const std::string line = narrow(g_chat_input);
-        if (mp::valid_chat(line) && now - g_last_chat_us >= 1'050'000 && g_core->send_chat(line)) {
-            g_last_chat_us = now;
-            g_typing = false; g_chat_input.clear();
-        }
-    } else if (pressed(VK_BACK) && !g_chat_input.empty()) {
-        const wchar_t last = g_chat_input.back();
-        g_chat_input.pop_back();
-        if (last >= 0xDC00 && last <= 0xDFFF && !g_chat_input.empty()) g_chat_input.pop_back();
-    } else {
+        if (line.empty()) chat_close();
+        else if (!mp::valid_chat(line)) chat_note(L"(not sent: that line cannot be sent)");
+        else if (now - g_last_chat_us < 1'050'000) chat_note(L"(wait a second between lines)");
+        else if (g_core->send_chat(line)) { g_last_chat_us = now; chat_close(); }
+    }
+    else if (pressed(VK_LEFT)) g_chat_cursor = back(g_chat_cursor);
+    else if (pressed(VK_RIGHT)) g_chat_cursor = forth(g_chat_cursor);
+    else if (pressed(VK_HOME)) g_chat_cursor = 0;
+    else if (pressed(VK_END)) g_chat_cursor = g_chat_input.size();
+    else if (pressed(VK_PRIOR)) g_chat_scroll = std::min(g_chat_scroll + 6, static_cast<int>(g_chat_lines.size()) - 8);
+    else if (pressed(VK_NEXT)) g_chat_scroll = std::max(g_chat_scroll - 6, 0);
+    else if (pressed(VK_BACK)) {
+        const size_t from = back(g_chat_cursor);
+        g_chat_input.erase(from, g_chat_cursor - from);
+        g_chat_cursor = from;
+    } else if (pressed(VK_DELETE)) g_chat_input.erase(g_chat_cursor, forth(g_chat_cursor) - g_chat_cursor);
+    else {
         const HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
         for (UINT key = VK_SPACE; key < 255; ++key) {
             if (!pressed(static_cast<int>(key))) continue;
             wchar_t chars[8]{};
             const int n = ToUnicodeEx(key, MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout), keys.data(), chars, 8, 4, layout);
             if (n <= 0 || n > 8) continue;
-            const auto before = g_chat_input.size();
-            g_chat_input.append(chars, static_cast<size_t>(n));
+            const std::wstring before = g_chat_input;
+            g_chat_input.insert(g_chat_cursor, chars, static_cast<size_t>(n));
             std::string line = narrow(g_chat_input);
-            if (line.empty() || !mp::valid_value(line)) g_chat_input.resize(before);
+            if (line.empty() || !mp::valid_value(line)) g_chat_input = before;
+            else g_chat_cursor += static_cast<size_t>(n);
         }
     }
     g_keys = keys;
+    chat_focus(g_typing);
+}
+
+// Where a ped's name goes: over its head. The head bone when the game gives one that is
+// where a head can be; else the top of its model; else a usual height.
+mp::Vec3 over_head(Entity ped, uint64_t model, mp::Vec3 at) {
+    if (g_can.bone) {
+        const mp::Vec3 head = vec(native::GET_PED_BONE_COORDS(ped, native::kHeadBone));
+        const mp::Vec3 d = head - at;
+        if (head.finite() && d.x * d.x + d.y * d.y < 1.5f * 1.5f && d.z > -1.2f && d.z < 2.2f && d.length2() > 0.01f) return head + mp::Vec3{0, 0, 0.32f};
+    }
+    static std::unordered_map<uint64_t, float> tops;
+    if (g_can.top && model) {
+        auto it = tops.find(model);
+        if (it == tops.end()) {
+            float top = 0;
+            if (tops.size() > 256) tops.clear();
+            it = tops.emplace(model, native::MODEL_TOP(model, top) ? top : 0.0f).first;
+        }
+        if (it->second > 0) return at + mp::Vec3{0, 0, it->second + 0.25f};
+    }
+    return at + mp::Vec3{0, 0, 1.2f};
 }
 
 bool draw_ray(mp::Vec3 from, mp::Vec3 to, COLORREF colour) {
@@ -623,27 +835,41 @@ bool draw_ray(mp::Vec3 from, mp::Vec3 to, COLORREF colour) {
 }
 
 void draw_scene(Entity me, mp::Vec3 here, uint64_t now) {
-    if (!(g_cfg.chat || g_cfg.name_tags || g_cfg.ped_states || g_cfg.visible_shots) || !g_overlay.begin(g_module)) return;
-    if (g_can_project && g_cfg.visible_shots) for (const auto& [s, heard] : g_traces) {
-        if (!heard || now - heard > (s.reach_dm ? 130'000u : 250'000u)) continue;
-        const auto it = g_puppets.find(s.shooter);
-        if (it == g_puppets.end() || it->second.gen != s.gen || !it->second.body.valid()) continue;
-        if (!s.reach_dm) {
+    if (!(g_cfg.chat || g_cfg.name_tags || g_cfg.ped_states || g_cfg.visible_shots || g_cfg.mission_state) || !g_overlay.begin(g_module)) return;
+    if (g_can_project && g_cfg.visible_shots) {
+        for (const auto& [s, heard] : g_traces) {
+            if (!heard) continue;
+            if (s.kind == mp::ShotKind::Exploded) { // where something blew up: a star, for half a second
+                float x, y;
+                if (now - heard > 500'000 || !native::WORLD_TO_SCREEN(v3(s.origin), x, y)) continue;
+                const float grow = 0.006f + 0.02f * static_cast<float>(now - heard) / 500'000.0f;
+                for (int i = 0; i < 8; ++i) {
+                    const float a = static_cast<float>(i) * (kPi / 4.0f);
+                    g_overlay.line(x + std::cos(a) * grow * 0.3f, y + std::sin(a) * grow * 0.5f, x + std::cos(a) * grow, y + std::sin(a) * grow * 1.7f, RGB(255, 150, 60));
+                }
+                continue;
+            }
+            if (s.kind != mp::ShotKind::Bullet || now - heard > 130'000) continue;
+            const auto it = g_puppets.find(s.shooter);
+            if (it == g_puppets.end() || it->second.gen != s.gen || !it->second.body.valid()) continue;
+            const Entity ped = it->second.body;
+            if (g_can_los && !native::CLEAR_LOS(me, ped)) continue;
+            mp::Vec3 from = vec(native::GET_ENTITY_COORDS(ped)) + mp::Vec3{0, 0, 0.4f} + s.dir * 0.6f;
+            const float range = std::min(s.reach_dm / 10.0f, 20.0f);
+            for (float scale : {1.0f, 0.5f, 0.125f}) {
+                mp::Vec3 to = from + s.dir * (range * scale);
+                if (g_can_los_coord && !native::CLEAR_LOS(ped, v3(to))) continue;
+                if (draw_ray(from, to, RGB(255, 218, 138))) break;
+            }
+        }
+        for (const auto& [s, heard] : g_flying) { // a thrown thing: a cross where it is by now
+            if (!heard || now - heard > 400'000) continue;
+            const mp::Vec3 at = s.origin + s.dir * (static_cast<float>(now - heard) * 1e-6f);
             float x, y;
-            if ((!g_can_los_coord || native::CLEAR_LOS(me, v3(s.origin))) && native::WORLD_TO_SCREEN(v3(s.origin), x, y)) {
+            if ((!g_can_los_coord || native::CLEAR_LOS(me, v3(at))) && native::WORLD_TO_SCREEN(v3(at), x, y)) {
                 g_overlay.line(x - 0.003f, y, x + 0.003f, y, RGB(255, 181, 72));
                 g_overlay.line(x, y - 0.004f, x, y + 0.004f, RGB(255, 181, 72));
             }
-            continue;
-        }
-        const Entity ped = it->second.body;
-        if (g_can_los && !native::CLEAR_LOS(me, ped)) continue;
-        mp::Vec3 from = vec(native::GET_ENTITY_COORDS(ped)) + mp::Vec3{0, 0, 0.4f} + s.dir * 0.6f;
-        const float range = std::min(s.reach_dm / 10.0f, 20.0f);
-        for (float scale : {1.0f, 0.5f, 0.125f}) {
-            mp::Vec3 to = from + s.dir * (range * scale);
-            if (g_can_los_coord && !native::CLEAR_LOS(ped, v3(to))) continue;
-            if (draw_ray(from, to, RGB(255, 218, 138))) break;
         }
     }
     if (g_can_project && (g_cfg.name_tags || g_cfg.ped_states)) for (const auto& [id, pu] : g_puppets) {
@@ -651,15 +877,17 @@ void draw_scene(Entity me, mp::Vec3 here, uint64_t now) {
         const bool player = !mp::is_entity(id);
         if (!pu.body.valid() || pu.dead || !r.valid || (!player && r.meta.kind != mp::Kind::Ped)) continue;
         const bool named = player && g_cfg.name_tags && !r.name.empty();
-        const uint8_t state = g_cfg.ped_states ? r.detail.ped : 0;
-        if (!named && !state) continue;
+        const uint8_t state = g_cfg.ped_states ? r.detail.ped : 0, more = g_cfg.ped_states ? r.detail.ped2 : 0;
+        if (!named && !state && !more) continue;
         mp::Vec3 at = g_core->render_pos(r, now);
         if ((at - here).length2() > 900.0f || (g_can_los && !native::CLEAR_LOS(me, pu.body))) continue;
         at = vec(native::GET_ENTITY_COORDS(pu.body));
         float x, y;
-        if (native::WORLD_TO_SCREEN(v3(at + mp::Vec3{0, 0, 1.2f}), x, y)) {
+        if (native::WORLD_TO_SCREEN(v3(pu.seated ? at + mp::Vec3{0, 0, 1.2f} : over_head(pu.body, pu.body_model, at)), x, y)) {
             if (named) g_overlay.text(x, y, wide(r.name), true);
-            const wchar_t* status = state & mp::kPedRagdoll ? L"Ragdoll" : state & mp::kPedCover ? L"In cover" :
+            const wchar_t* status = state & mp::kPedRagdoll ? L"Ragdoll" : more & mp::kPedChute ? L"Parachute" : more & mp::kPedSwim ? L"Swimming" :
+                                    more & mp::kPedClimb ? L"Climbing" : more & mp::kPedJump ? L"Jumping" : more & mp::kPedFall ? L"Falling" :
+                                    state & mp::kPedCover ? L"In cover" : more & mp::kPedReload ? L"Reloading" :
                                     state & mp::kPedAim ? L"Aiming" : state & mp::kPedArmed ? L"Weapon drawn" : nullptr;
             if (status) g_overlay.text(x, y + (named ? 0.018f : 0.0f), status, true);
         }
@@ -670,17 +898,136 @@ void draw_scene(Entity me, mp::Vec3 here, uint64_t now) {
             if (!g_can_los_coord || native::CLEAR_LOS(pu.body, v3(to))) draw_ray(from, to, RGB(132, 208, 249));
         }
     }
+    if (g_cfg.mission_state) { // the session's mission: while it runs, and for eight seconds after it ends
+        const mp::MissionView& m = g_core->mission();
+        const bool running = m.state == mp::MissionSt::Running;
+        if (running || (m.state != mp::MissionSt::None && now - g_mission_note_us < 8'000'000)) {
+            std::wstring line = running ? L"Mission: " : m.state == mp::MissionSt::Passed ? L"Mission passed: " : m.state == mp::MissionSt::Failed ? L"Mission failed: " : L"Mission over: ";
+            line += wide(m.name);
+            if (running && m.stage) line += L" (part " + std::to_wstring(m.stage + 1) + L")";
+            const auto& reps = g_core->replicas();
+            if (m.owner == g_core->id()) line += L" - this game's";
+            else if (m.owner != mp::kNoLink && m.owner < reps.size() && !reps[m.owner].name.empty()) line += L" - " + wide(reps[m.owner].name) + L"'s game";
+            if (running && m.cutscene) line += L" - cutscene";
+            g_overlay.text(0.5f, 0.045f, line, true);
+            if (!m.goal.empty()) g_overlay.text(0.5f, 0.067f, wide(m.goal), true);
+        }
+    }
     if (g_cfg.chat) {
         float y = 0.68f;
-        for (size_t i = 0; i < g_chat_lines.size(); ++i) {
-            const auto& [line, heard] = g_chat_lines[(g_chat_at + i) % g_chat_lines.size()];
+        const size_t n = g_chat_lines.size();
+        const size_t skip = g_typing ? static_cast<size_t>(g_chat_scroll) : 0;
+        for (size_t i = 8; i-- > 0;) { // the last eight, oldest first; PageUp shows the ones before
+            const size_t back = i + skip;
+            if (back >= n || back >= g_chat_at) continue;
+            const auto& [line, heard] = g_chat_lines[(g_chat_at - 1 - back) % n];
             if (line.empty() || (!g_typing && now - heard > 15'000'000)) continue;
             g_overlay.text(0.035f, y, line);
             y += 0.022f;
         }
-        if (g_typing) g_overlay.text(0.035f, y, L"> " + g_chat_input + L"_   [Enter / Esc]");
+        if (g_typing) {
+            const size_t cut = std::min(g_chat_cursor, g_chat_input.size());
+            g_overlay.text(0.035f, y, L"> " + g_chat_input.substr(0, cut) + L"|" + g_chat_input.substr(cut) + L"   [Enter / Esc]");
+        }
     }
     g_overlay.end();
+}
+
+// What a shot heard from another game is to be here beyond a line on the screen: a real
+// bullet of its weapon from its shooter's puppet, an explosion where its thing blew up.
+// Neither does damage: who is hit is the server's to say.
+void do_effects() {
+    int done = 0;
+    for (const mp::Shot& s : g_effects) {
+        if (++done > 8) break; // a burst of them is cut short, not spread over the next frames
+        if (s.kind == mp::ShotKind::Exploded) { native::ADD_EXPLOSION(v3(s.origin), s.aux ? s.aux : 2, 0.0f); continue; }
+        const auto it = g_puppets.find(s.shooter);
+        if (s.kind != mp::ShotKind::Bullet || it == g_puppets.end() || it->second.gen != s.gen || it->second.dead || !it->second.body.valid() ||
+            !native::DOES_ENTITY_EXIST(it->second.body)) continue;
+        const mp::Vec3 from = vec(native::GET_ENTITY_COORDS(it->second.body)) + mp::Vec3{0, 0, 0.4f} + s.dir * 0.9f;
+        const mp::Vec3 to = from + s.dir * std::max(s.reach_dm / 10.0f - 0.9f, 1.0f);
+        if (from.finite() && to.finite()) native::SHOOT_BULLET(v3(from), v3(to), s.weapon, it->second.body);
+    }
+    g_effects.clear();
+}
+
+// The things we threw or launched: each gets a number when first seen, says where it is
+// while it moves, and says once that it ended. One message a turn (25 a second), an end first.
+void track_thrown(Entity me, uint64_t now) {
+    const Entity latest = native::GET_PROJECTILE_LAUNCHED_BY_PED(me);
+    if (latest.valid() && native::DOES_ENTITY_EXIST(latest)) {
+        Thrown* place = nullptr;
+        bool known = false;
+        for (Thrown& t : g_thrown) {
+            if (t.pid && t.e == latest) known = true;
+            else if (!t.pid && !place) place = &t;
+        }
+        if (!known && place) {
+            if (++g_next_pid == 0) ++g_next_pid;
+            *place = Thrown{latest, g_next_pid, vec(native::GET_ENTITY_COORDS(latest)), 0, native::GET_CURRENT_PED_WEAPON(me)};
+            g_thrown_born[static_cast<size_t>(place - g_thrown.data())] = now;
+        }
+    }
+    for (size_t i = 0; i < g_thrown.size(); ++i) {
+        Thrown& t = g_thrown[i];
+        if (!t.pid || native::DOES_ENTITY_EXIST(t.e)) continue;
+        // It is gone. A thing that lay about for a long time was cleared away; anything else went off.
+        const bool blew = now - g_thrown_born[i] < 20'000'000;
+        if (mp::world_pos(t.pos)) g_core->send_projectile(t.pid, blew ? mp::ShotKind::Exploded : mp::ShotKind::Ended, 0, t.weapon, t.pos, {});
+        t = Thrown{};
+        return;
+    }
+    for (size_t i = 0; i < g_thrown.size(); ++i) {
+        const size_t at_i = (g_thrown_turn + i) % g_thrown.size();
+        Thrown& t = g_thrown[at_i];
+        if (!t.pid) continue;
+        const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(t.e));
+        if (!mp::world_pos(at) || (t.at_us && (at - t.pos).length2() < 0.0025f)) continue; // it lies still: nothing new to say
+        const float dt = t.at_us ? static_cast<float>(now - t.at_us) * 1e-6f : 0.0f;
+        mp::Vec3 v = dt > 0.01f && dt < 1.0f ? (at - t.pos) * (1.0f / dt) : mp::Vec3{};
+        if (!v.finite() || v.length() > 290.0f) v = {};
+        g_core->send_projectile(t.pid, mp::ShotKind::Flying, 0, t.weapon, at, v);
+        t.pos = at; t.at_us = now;
+        g_thrown_turn = (at_i + 1) % g_thrown.size();
+        return;
+    }
+}
+
+// The session has one mission, kept by the server. This game cannot ask its own story what
+// it is doing (this build has no such native that we know), so it goes by what it can see:
+// things a script made are about, or a cutscene plays. When that holds for two seconds and
+// nobody else's mission is running, this game says it runs one; each cutscene that ends is
+// a part done; five seconds with nothing to see and it is over (failed, if we died near
+// the end). A server script can say more: it can start, step and end missions itself.
+void mission_watch(bool me_dead, uint64_t now) {
+    const mp::MissionView& m = g_core->mission();
+    if (g_mission_dirty.exchange(false)) {
+        g_mission_note_us = now;
+        const char* word = m.state == mp::MissionSt::Running ? "running" : m.state == mp::MissionSt::Passed ? "passed" : m.state == mp::MissionSt::Failed ? "failed" :
+                           m.state == mp::MissionSt::Over ? "over" : "none";
+        log("the session's mission: %s '%s' part %d%s (%s)%s%s", word, m.name.c_str(), m.stage + 1, m.cutscene ? ", in a cutscene" : "",
+            m.owner == g_core->id() ? "this game's" : m.owner == mp::kNoLink ? "the server's" : "another player's", m.goal.empty() ? "" : ": ", m.goal.c_str());
+    }
+    if (!g_cfg.mission_state || !g_cfg.missions) return;
+    const bool cut = g_can.cut && native::IS_CUTSCENE_PLAYING();
+    if (g_shared_mission > 0 || cut) g_mission_seen_us = now;
+    const bool evidence = g_mission_seen_us && now - g_mission_seen_us < 5'000'000;
+    if (!evidence) g_mission_since_us = 0;
+    else if (!g_mission_since_us) g_mission_since_us = now;
+    if (!g_mission_mine) {
+        const bool other = m.state == mp::MissionSt::Running && m.owner != g_core->id();
+        if (!evidence || other || now - g_mission_since_us < 2'000'000) return;
+        g_mission_mine = true; g_mission_stage = 0; g_mission_died_us = 0; g_was_cut = false;
+        log("this game seems to run a mission (%d of its things are about%s): telling the server", g_shared_mission, cut ? ", a cutscene plays" : "");
+    }
+    if (me_dead) g_mission_died_us = now;
+    if (g_was_cut && !cut && g_mission_stage < 255) ++g_mission_stage;
+    g_was_cut = cut;
+    if (evidence) { g_core->report_mission(mp::MissionSt::Running, g_mission_stage, cut, "Story mission", ""); return; }
+    const bool died = g_mission_died_us && now - g_mission_died_us < 15'000'000;
+    g_core->report_mission(died ? mp::MissionSt::Failed : mp::MissionSt::Over, g_mission_stage, false, "Story mission", "");
+    g_mission_mine = false;
+    log("this game's mission seems to have ended%s", died ? " (we died: failed)" : "");
 }
 
 // A new session: a new key pair and nonce. Used at start and whenever the old session is dead.
@@ -707,7 +1054,7 @@ void new_session(uint64_t now) {
     // The keep-alive thread can receive these. It holds the same turn as the frame.
     g_core->set_text_hook([](const std::string& text) {
         log("server: %s", text.c_str());
-        if (g_cfg.chat) g_chat_lines[g_chat_at++ % g_chat_lines.size()] = {wide(text), mp::now_us()};
+        if (g_cfg.chat) { g_chat_lines[g_chat_at++ % g_chat_lines.size()] = {wide(text), mp::now_us()}; if (g_chat_scroll) g_chat_scroll = std::min(g_chat_scroll + 1, static_cast<int>(g_chat_lines.size()) - 8); }
     });
     g_core->set_chat_end_hook([](mp::ChatEnd how) {
         if (how == mp::ChatEnd::Sent || !g_cfg.chat) return;
@@ -715,26 +1062,43 @@ void new_session(uint64_t now) {
         g_chat_lines[g_chat_at++ % g_chat_lines.size()] = {why, mp::now_us()};
     });
     if (g_cfg.visible_shots) g_core->set_shot_hook([](const mp::Shot& s, uint64_t heard) {
-        if (!s.reach_dm) { // keep one reported position per shooter
-            for (auto& tr : g_traces) if (tr.second && !tr.first.reach_dm && tr.first.shooter == s.shooter) { tr = {s, heard}; return; }
+        if (s.kind == mp::ShotKind::Flying) { // one place per thing: its latest
+            auto* slot = &g_flying[0];
+            for (auto& f : g_flying) {
+                if (f.second && f.first.shooter == s.shooter && f.first.pid == s.pid) { slot = &f; break; }
+                if (f.second < slot->second) slot = &f;
+            }
+            *slot = {s, heard};
+            return;
+        }
+        if (s.kind != mp::ShotKind::Bullet) { // it ended
+            for (auto& f : g_flying) if (f.second && f.first.shooter == s.shooter && f.first.pid == s.pid) f.second = 0;
+            if (s.kind != mp::ShotKind::Exploded) return;
+            if (g_cfg.explosions && g_can.explode && g_effects.size() < 32) g_effects.push_back(s);
+        } else if (g_cfg.real_bullets && g_can.bullet && s.weapon && g_effects.size() < 32) {
+            g_effects.push_back(s); // the game draws its own bullet
+            return;
         }
         g_traces[g_trace_at++ % g_traces.size()] = {s, heard};
     });
+    g_core->set_mission_hook([](const mp::MissionView&) { g_mission_dirty = true; });
     g_core->set_var_hook([](const std::string& key, const std::string&) {
         if (key == "time" || key == "weather") g_world_dirty = true;
         else if (key == "warp") g_warp_dirty = true;
     });
-    g_core->set_harm_hook([](int k, uint8_t gen, uint16_t attacker, int amount) { if (g_harms.size() < 256) g_harms.push_back({k, gen, attacker, amount}); });
+    g_core->set_harm_hook([](int k, uint8_t gen, uint16_t attacker, int amount, int hp) { if (g_harms.size() < 256) g_harms.push_back({k, gen, attacker, amount, hp}); });
     g_harms.clear(); g_last = {};
     g_pending_damage = 0; g_was_shooting = false; g_last_fire_us = 0;
-    g_traces = {}; g_trace_at = 0; g_chat_lines = {}; g_chat_at = 0;
-    g_typing = false; g_chat_input.clear(); g_keys = {}; g_t_down = false; g_last_chat_us = 0;
-    g_projectile = {}; g_next_projectile_us = 0;
+    g_traces = {}; g_trace_at = 0; g_flying = {}; g_effects.clear(); g_chat_lines = {}; g_chat_at = 0;
+    chat_close(); g_keys = {}; g_t_down = false; g_last_chat_us = 0;
+    g_thrown = {}; g_thrown_born = {}; g_next_projectile_us = 0;
+    g_mission_dirty = false; g_mission_mine = false; g_mission_seen_us = g_mission_since_us = g_mission_note_us = 0;
+    g_own = {}; g_drive_e = {}; g_drive_us = 0; // ids are a session's
     g_sample_car = {}; g_sample_ped = {}; g_ped_detail = {}; g_next_ped_detail_us = g_next_car_detail_us = 0;
     g_model_asked.clear(); g_warned_version = false; g_near_us.clear(); g_warp_dirty = false; g_listed = false;
     g_world_dirty = false;
     g_sent_time.clear(); g_sent_weather.clear(); g_applied_time.clear(); g_applied_weather.clear();
-    g_next_world_us = 0; g_was_host = false; g_killed = false; g_claim_until_us = 0;
+    g_next_world_us = 0; g_was_host = false; g_killed = false;
     g_session_start_us = now;
     g_retry_at_us = 0;
     g_prev_us = 0; // the first state of a session places us
@@ -745,6 +1109,8 @@ void new_session(uint64_t now) {
 bool is_ours(Entity e) {
     for (const auto& [id, pu] : g_puppets)
         if (e == pu.body || e == pu.car || e == pu.driver) return true;
+    for (const auto& [sid, l] : g_loose)
+        if (e == l.e) return true;
     return false;
 }
 
@@ -906,7 +1272,13 @@ void share_world(Entity me, Entity my_car, mp::Vec3 here, uint64_t now, bool str
         if (x.kind == mp::Kind::Vehicle) {
             o.model2 = driver_model(x.e, x.vel.length());
             if (g_cfg.vehicle_details) read_vehicle(x.e, native::GET_PED_IN_VEHICLE_SEAT(x.e, -1), o.detail, o.look);
-        } else if (g_cfg.ped_states && !x.dead) o.detail = read_ped(x.e, false);
+        } else if (!x.dead) {
+            if (g_cfg.ped_states) o.detail = read_ped(x.e, false);
+            if (g_cfg.npc_damage) { // its health, for the server to keep: what the other games do to it comes off that
+                const int hp = native::GET_ENTITY_HEALTH(x.e);
+                if (hp > 0) { o.look.known = mp::kLookHealth; o.look.health = static_cast<uint16_t>(std::min<int>(hp, mp::kMaxLookHealth)); }
+            }
+        }
         if (x.mission) missions++;
     }
     g_shared = count - missions; g_shared_mission = missions;
@@ -967,7 +1339,7 @@ DWORD WINAPI keepalive(LPVOID) {
                 if (g_last.have) {
                     mp::Detail detail = g_last.detail;
                     detail.ped &= static_cast<uint8_t>(~(mp::kPedAim | mp::kPedCover));
-                    detail.yaw = 0; detail.pitch = 0;
+                    detail.yaw = 0; detail.pitch = 0; detail.ped2 = 0;
                     detail.on &= static_cast<uint8_t>(~mp::kCarHorn);
                     g_core->send_state(now, g_last.pos, {}, g_last.heading, g_last.flags, g_last.meta, detail);
                 }
@@ -1000,6 +1372,25 @@ void frame() {
             g_can_los = native_exists(native::kLosEntity);
             g_can_los_coord = native_exists(native::kLosCoord);
             g_can_track_projectile = native_exists(0x45C31B9F8782A497ull);
+            g_can.cut = native_exists(native::kCutscenePlaying);
+            g_can.control = native_exists(native::kSetPlayerControl) && native_exists(native::kPlayerIndex);
+            g_can.bone = native_exists(native::kBoneCoords);
+            g_can.top = native_exists(native::kModelDimensions);
+            g_can.rotation = native_exists(native::kGetRotation) && native_exists(native::kSetRotation);
+            g_can.bullet = native_exists(native::kShootBullet);
+            g_can.explode = native_exists(native::kAddExplosion);
+            g_can.tyres = native_exists(native::kTyreBurst) && native_exists(native::kSetTyreBurst);
+            g_can.windows = native_exists(native::kWindowIntact) && native_exists(native::kRemoveWindow);
+            g_can.jump = native_exists(native::kPedJumping); g_can.climb = native_exists(native::kPedClimbing);
+            g_can.fall = native_exists(native::kPedFalling); g_can.swim = native_exists(native::kPedSwimming);
+            g_can.reload = native_exists(native::kPedReloading); g_can.chute = native_exists(native::kParachuteState);
+            g_can.cover = native_exists(native::kIntoCover) && native_exists(native::kAimFromCover);
+            g_can.task_jump = native_exists(native::kTaskJump); g_can.task_climb = native_exists(native::kTaskClimb);
+            log("real_bullets=%d explosions=%d ped_tasks=%d mission_state=%d chat_focus=%d chat_key=0x%02X", g_cfg.real_bullets, g_cfg.explosions, g_cfg.ped_tasks, g_cfg.mission_state, g_cfg.chat_focus, g_cfg.chat_key);
+            log("this game has: cutscene %d, controls %d, head bone %d, model size %d, rotation %d, bullet %d, explosion %d, tyres %d, windows %d, "
+                "jump %d climb %d fall %d swim %d reload %d parachute %d cover %d, jump task %d, climb task %d",
+                g_can.cut, g_can.control, g_can.bone, g_can.top, g_can.rotation, g_can.bullet, g_can.explode, g_can.tyres, g_can.windows,
+                g_can.jump, g_can.climb, g_can.fall, g_can.swim, g_can.reload, g_can.chute, g_can.cover, g_can.task_jump, g_can.task_climb);
             if (!g_can_project && (g_cfg.visible_shots || g_cfg.name_tags || g_cfg.ped_states)) log("world projection is missing: no tracers, tags or ped indicators");
             if (HANDLE t = CreateThread(nullptr, 0, keepalive, nullptr, 0, nullptr)) CloseHandle(t);
         }
@@ -1026,7 +1417,11 @@ void frame() {
                 : why == mp::Bye::Banned ? "banned by the server's admin: trying again in 10 minutes"
                 : why == mp::Bye::Closing ? "the server was stopped: connecting again when it is back" : "lost the server, connecting again");
             g_overlay.hide();
+            if (g_typing) chat_close();
+            chat_focus(false); // the controls are never left off
             while (!g_puppets.empty()) remove_puppet(g_puppets.begin()->first);
+            for (auto& [sid, l] : g_loose) if (!(l.e == g_my_car)) delete_entity(l.e);
+            g_loose.clear();
             if (g_weather_forced) { native::CLEAR_WEATHER_TYPE_PERSIST(); g_weather_forced = false; } // the weather is the game's own again
             if (g_mission_flag_set) { native::SET_MISSION_FLAG(0); g_mission_flag_set = false; }       // and so are its missions
             g_was_connected = false;
@@ -1077,11 +1472,32 @@ void frame() {
         my_car = native::GET_VEHICLE_PED_IS_USING(me);
         if (my_car == me) my_car = Entity{};
     }
+    g_my_car = my_car;
+    const bool at_wheel = my_car.valid() && native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me;
+    // Whose the car we sit in is, as this game holds it: a car that stands (`held` its id), a
+    // player's puppet's (`host` that player), or neither: then it is our own.
+    uint16_t held = mp::kNoLink, host = mp::kNoLink;
     if (my_car.valid()) {
-        bool theirs = false; // a car we made for another player is not ours to keep
-        for (const auto& [id, pu] : g_puppets) if (pu.car == my_car || pu.body == my_car) { theirs = true; break; }
-        if (!theirs && native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me) g_last_car = my_car;
+        for (const auto& [id, pu] : g_puppets) {
+            if (mp::is_entity(id) ? pu.stands && pu.body == my_car : pu.car == my_car) { (mp::is_entity(id) ? held : host) = id; break; }
+        }
+        if (auto it = std::find_if(g_loose.begin(), g_loose.end(), [&](const auto& l) { return l.second.e == my_car; }); it != g_loose.end()) {
+            if (at_wheel) held = it->first; // let go a moment ago, and we are at its wheel: ours, once the server agrees
+        }
+        if (held == mp::kNoLink && host == mp::kNoLink && at_wheel) g_last_car = my_car;
     } else if (g_last_car.valid() && !native::DOES_ENTITY_EXIST(g_last_car)) g_last_car = Entity{};
+    if (g_own.e.valid() && !(g_own.e == g_last_car)) g_own = {}; // the car that id was for is not ours any more
+    // The id the server has for our own car is known a second into driving it (the answer
+    // to the first state from its wheel is back by then); it is said again when we get back in.
+    const bool own_drive = at_wheel && held == mp::kNoLink && host == mp::kNoLink;
+    if (!own_drive) g_drive_e = Entity{};
+    else if (!(g_drive_e == my_car)) { g_drive_e = my_car; g_drive_us = now; }
+    else if (now - g_drive_us > 1'000'000 && mp::is_entity(g_core->my_car())) g_own = {my_car, g_core->my_car()};
+    for (auto it = g_loose.begin(); it != g_loose.end();) { // a car nobody showed again goes; one we drive is ours
+        if (it->second.e == my_car && at_wheel && g_core->my_car() == it->first) it = g_loose.erase(it);
+        else if (now >= it->second.until_us && !(it->second.e == my_car)) { delete_entity(it->second.e); it = g_loose.erase(it); }
+        else ++it;
+    }
     Entity where = my_car.valid() ? my_car : me; // in a car, the car is what moves
     Vector3 p = native::GET_ENTITY_COORDS(where);
     float heading = native::GET_ENTITY_HEADING(where);
@@ -1132,26 +1548,20 @@ void frame() {
             // Which seat (on the wire: 0 the driver's, 1 the front passenger's, ...).
             int seat = native::GET_SEAT_PED_IS_USING(me);
             meta.seat = static_cast<uint8_t>(seat >= -1 && seat <= 14 ? seat + 1 : 0);
-            // In a car this game made for another player, and not at its wheel: we are that
-            // player's passenger. At its wheel we have taken it: it is our car now.
-            // (While that player is in it the wheel is theirs, whatever the game says our seat is.)
-            // In a car another player left (it is here as that player's parked car): the state
-            // says whose. At its wheel (seat 0) that is "I drove off in it": it becomes ours.
+            // The car has one id on the server, whoever holds it. At the wheel (seat 0) of a
+            // car that stands here, or of one a player's puppet has left: "I drive it now",
+            // and it becomes ours under its id. In a car whose player is at its wheel, or not
+            // at the wheel of any of these: we ride in it. Our own car: its id, once known.
             const auto& reps = g_core->replicas();
-            if (native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me) meta.seat = 0; // measured in game by Kerosene: trusted over the seat number
-            for (const auto& [id, pu] : g_puppets) {
-                if (mp::is_entity(id)) {
-                    if (!mp::is_parked(id) || !(pu.body == my_car)) continue;
-                    meta.link = static_cast<uint16_t>(mp::owner_of(id));
-                    break;
-                }
-                if (pu.car != my_car) continue;
-                const bool owner_in = id < reps.size() && reps[id].valid && (reps[id].sample.flags & mp::kFlagVehicle) && (reps[id].meta.link == mp::kNoLink || reps[id].meta.seat == 0);
-                if (owner_in && meta.seat == 0) meta.seat = 1;
-                if (meta.seat != 0) meta.link = id;
-                break;
-            }
-            if (now < g_claim_until_us && my_car == g_claim_car) { meta.link = g_claim_from; meta.seat = 0; }
+            if (at_wheel) meta.seat = 0; // measured in game by Kerosene: trusted over the seat number
+            if (held != mp::kNoLink) meta.car = held;
+            else if (host != mp::kNoLink) {
+                const Puppet& theirs = g_puppets[host];
+                const bool owner_in = host < reps.size() && reps[host].valid && (reps[host].sample.flags & mp::kFlagVehicle) && reps[host].meta.seat == 0 &&
+                                      reps[host].meta.car == theirs.car_sid;
+                if (owner_in && meta.seat == 0) meta.seat = 1; // while that player is in it the wheel is theirs, whatever the game says our seat is
+                meta.car = theirs.car_sid;
+            } else if (g_own.e == my_car) meta.car = g_own.sid;
         }
         if (g_cfg.vehicle_details && !me_dead && my_car.valid() && meta.seat == 0 &&
             native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me) {
@@ -1184,7 +1594,7 @@ void frame() {
                 const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(me));
                 if (mp::world_pos(at) && f.finite()) {
                     const mp::Vec3 from = at + f * 0.6f + mp::Vec3{0, 0, 0.4f};
-                    g_core->send_fire(now, from, f, bullet_reach(me, from, f));
+                    g_core->send_fire(now, from, f, bullet_reach(me, from, f), weapon);
                 }
             }
         }
@@ -1204,18 +1614,12 @@ void frame() {
         }
     }
 
-    if (g_cfg.shots && g_cfg.visible_shots && g_can_track_projectile && !me_dead && now >= g_next_projectile_us) {
-        g_next_projectile_us = now + 100'000;
-        const Entity projectile = native::GET_PROJECTILE_LAUNCHED_BY_PED(me);
-        if (projectile.valid() && native::DOES_ENTITY_EXIST(projectile)) {
-            const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(projectile));
-            if (!(g_projectile == projectile) || (at - g_projectile_pos).length2() > 0.0025f) {
-                g_core->send_projectile(at);
-                g_projectile_pos = at;
-            }
-        }
-        g_projectile = projectile;
+    if (g_cfg.shots && g_cfg.visible_shots && g_can_track_projectile && now >= g_next_projectile_us) {
+        g_next_projectile_us = now + 40'000;
+        track_thrown(me, now);
     }
+    if (!g_effects.empty()) do_effects();
+    mission_watch(me_dead, now);
 
     // --- what the other games did to peds of ours: done to the real ones ---
     for (const HarmIn& h : g_harms) {
@@ -1223,11 +1627,13 @@ void frame() {
         Mine& x = g_mine[h.k];
         if (!x.used || x.gen != h.gen || x.kind != mp::Kind::Ped || x.dead || !native::DOES_ENTITY_EXIST(x.e)) continue;
         int hp = native::GET_ENTITY_HEALTH(x.e);
-        const bool kill = h.amount >= mp::kHarmKill || hp <= h.amount;
-        native::SET_ENTITY_HEALTH(x.e, kill ? 0 : hp - h.amount);
+        // The server keeps its health and says what is left (hp); a server that was never told it says only what was taken.
+        const int left = h.hp >= 0 ? std::min(hp, h.hp) : hp - h.amount;
+        const bool kill = h.amount >= mp::kHarmKill || left <= 0;
+        native::SET_ENTITY_HEALTH(x.e, kill ? 0 : left);
         if (kill) { x.dead = true; x.dead_us = now; }
         static int said = 0;
-        if (said < 20) { said++; log("player %u %s a %s of this game (health %d)", h.attacker, kill ? "killed" : "hurt", x.mission ? "mission actor" : "pedestrian", kill ? 0 : hp - h.amount); }
+        if (said < 20) { said++; log("player %u %s a %s of this game (health %d)", h.attacker, kill ? "killed" : "hurt", x.mission ? "mission actor" : "pedestrian", kill ? 0 : left); }
     }
     g_harms.clear();
     // --- while another player hosts, this game's own story is asked to start no mission ---
@@ -1262,12 +1668,12 @@ void frame() {
     gone.clear();
     for (const auto& [id, pu] : g_puppets)
         if (id >= reps.size() || !reps[id].valid || reps[id].gen != pu.gen || now - reps[id].updated_local_us > 3'000'000) gone.push_back(id);
-    for (uint16_t id : gone) remove_puppet(id);
+    for (uint16_t id : gone) remove_puppet(id, now); // a car among them may be shown again at once, under its id, by another holder
     int players = 0, street = 0;
     for (uint16_t id : g_core->live()) {
         const mp::Replica& r = reps[id];
         if (now - r.updated_local_us > 3'000'000) continue;
-        const bool ent = mp::is_entity(id), parked = mp::is_parked(id), mission = mp::is_mission(id);
+        const bool ent = mp::is_entity(id), parked = ent && r.has_meta && mp::is_parked(r.meta), mission = ent && r.has_meta && mp::is_mission(r.meta);
         if (ent && (!r.has_meta || !(parked ? g_cfg.vehicles : mission ? g_cfg.missions : g_cfg.street))) continue;
         mp::Vec3 at = g_core->render_pos(r, now);
         // The authority's own game fills the street around it: another game's street life is
@@ -1281,36 +1687,20 @@ void frame() {
         float h = g_core->render_heading(r, now);
         const bool fresh = now - r.updated_local_us < 400'000; // older: its velocity is not to be trusted
         Puppet& pu = g_puppets[id];
-        pu.gen = r.gen;
+        pu.gen = r.gen; pu.stands = parked;
         const bool is_car = ent && r.meta.kind == mp::Kind::Vehicle;
         uint64_t model = r.has_meta && r.meta.model ? r.meta.model : g_cfg.model;
         if (pu.body.valid() && (!native::DOES_ENTITY_EXIST(pu.body) || pu.body_model != model)) { delete_entity(pu.driver); delete_entity(pu.body); } // the game removed it, or it is someone else now
-        if (parked) {
-            // We are at the wheel of the car that player left: it is ours now. For two seconds
-            // our state says so (see the sender above); its owner's game then stops listing it.
-            if (pu.body.valid() && pu.body == my_car && native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me) {
-                g_claim_car = my_car; g_claim_from = static_cast<uint16_t>(mp::owner_of(id)); g_claim_until_us = now + 2'000'000;
-                pu.body = Entity{}; pu.taken = true;
-                log("drove off in the car player %d left", mp::owner_of(id));
-            }
-            if (pu.taken) continue;
-            if (!pu.body.valid()) {
-                const auto owner = static_cast<uint16_t>(mp::owner_of(id));
-                auto ow = g_puppets.find(owner);
-                const mp::Replica& o = reps[owner];
-                const bool in_it = o.valid && (o.sample.flags & mp::kFlagVehicle) && o.has_meta && o.meta.model2 == model && (o.meta.link == mp::kNoLink || o.meta.seat == 0);
-                if (in_it) continue; // its owner is back in it: this entry is a moment behind
-                if (ow != g_puppets.end() && ow->second.car.valid() && ow->second.car_model == model && native::DOES_ENTITY_EXIST(ow->second.car)) {
-                    // The car its owner's puppet stepped out of is this one: it carries on as the parked car.
-                    pu.body = ow->second.car; pu.body_model = model;
-                    ow->second.car = Entity{}; ow->second.seated = false;
-                }
-            }
+        // A car that stands may be here already, held under its id by whoever drove it last.
+        if (parked && !pu.body.valid()) {
+            pu.body = adopt_car(id, model, id);
+            if (pu.body.valid()) { pu.body_model = model; pu.tyres = pu.windows = 0; }
         }
         if (!pu.body.valid()) { want(id, Part::Body, model, at, h, now); continue; }
         (ent ? street : players)++;
         if (is_car) {
             if (!(pu.body == my_car)) apply_vehicle(pu, pu.body, r, now);
+            if (parked && pu.body == my_car) continue; // we sit in it: it is not pulled back to where it stood
             if (parked) { // it stands: moved only when it is not where its owner's game has it (pushed, rolled)
                 Vector3 c = native::GET_ENTITY_COORDS(pu.body);
                 if ((mp::Vec3{c.x, c.y, c.z} - at).length2() > 0.25f || std::fabs(mp::wrap_angle(native::GET_ENTITY_HEADING(pu.body) - h)) > 0.1f) place_vehicle(pu.body, r, at, h, fresh);
@@ -1335,10 +1725,15 @@ void frame() {
                     pu.dead = true; pu.dead_us = now;
                     g_core->harm(id, 0, true);
                     static int said = 0;
-                    if (said < 20) { said++; log("killed a %s of player %d's game: telling it", mission ? "mission actor" : "pedestrian", mp::owner_of(id)); }
+                    if (said < 20) { said++; log("killed a %s of player %d's game: telling it", mission ? "mission actor" : "pedestrian", r.meta.owner); }
                 } else {
                     int hp = native::GET_ENTITY_HEALTH(pu.body);
-                    if (hp < pu.hp) g_core->harm(id, pu.hp - hp, false);
+                    if (hp < pu.hp) g_core->harm(id, pu.hp - hp, false); // what it lost here
+                    // Its health is the server's count: lower there (another game hurt it, or its own street did) is lower here.
+                    if (r.meta.look.known == mp::kLookHealth && r.meta.look.health > 0 && r.meta.look.health < hp) {
+                        hp = r.meta.look.health;
+                        native::SET_ENTITY_HEALTH(pu.body, hp);
+                    }
                     pu.hp = hp;
                 }
             } else if (pu.dead && !dead && now - pu.dead_us > 5'000'000) {
@@ -1367,46 +1762,31 @@ void frame() {
         uint64_t car_model = !ent && g_cfg.vehicles && r.has_meta && (r.sample.flags & mp::kFlagVehicle) ? r.meta.model2 : 0;
         Entity ride;
         int seat = -1;
-        // At the wheel of the car `link` left: it drove off in it, the car is this player's now.
-        const bool took = car_model && r.meta.link != mp::kNoLink && r.meta.seat == 0;
-        if (!took) pu.took_from = mp::kNoLink;
-        else if (r.meta.link != pu.took_from) {
-            pu.took_from = r.meta.link;
-            if (r.meta.link == g_core->id() && g_last_car.valid() && !(g_last_car == my_car) && native::DOES_ENTITY_EXIST(g_last_car) &&
-                native::GET_ENTITY_MODEL(g_last_car) == car_model) {
-                // It was ours: our real car goes on as that player's.
-                delete_entity(pu.car);
-                pu.car = g_last_car; pu.car_model = car_model; pu.seated = false;
-                g_last_car = Entity{};
-                native::SET_ENTITY_AS_MISSION_ENTITY(pu.car);
-                log("player %u drove off in the car you left", id);
-            }
-        }
-        if (car_model && r.meta.link != mp::kNoLink && !took) { // someone else's car: sit in the puppet car of that player, once it exists
-            auto it = g_puppets.find(r.meta.link);
-            if (r.meta.link == g_core->id()) ride = my_car.valid() ? my_car : g_last_car; // our passenger: the car is our real one
-            else {
-                if (it != g_puppets.end()) ride = it->second.car;
-                if (!ride.valid()) { // or the car that player left parked
-                    auto pk = g_puppets.find(mp::entity_id(r.meta.link, mp::kParkedK));
-                    if (pk != g_puppets.end()) ride = pk->second.body;
-                }
-            }
-            seat = r.meta.seat >= 1 && r.meta.seat <= 15 ? r.meta.seat - 1 : 0; // the seat it says; the front passenger's when it does not
+        const uint16_t sid = car_model ? r.meta.car : mp::kNoLink;
+        if (car_model && r.meta.seat != 0) { // it rides: in the car that id is, wherever this game holds it
+            ride = car_by_sid(sid);
+            if (ride.valid() && !native::DOES_ENTITY_EXIST(ride)) ride = Entity{};
+            seat = r.meta.seat <= 15 ? r.meta.seat - 1 : 0;
             car_model = 0;
             if (!ride.valid()) { native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at)); continue; }
         }
-        if (pu.car.valid() && pu.car == my_car && car_model) pu.car = Entity{}; // we took the car it left: it is ours, the player gets a new one
-        // The car a player steps out of stays where it was left, until that player is in another one.
-        if (pu.car.valid() && (!native::DOES_ENTITY_EXIST(pu.car) || (car_model && pu.car_model != car_model))) { delete_entity(pu.car); pu.seated = false; }
+        if (car_model) pu.car_left_us = now;
+        // Its car is another one now (another id, or another model), or the game removed it:
+        // the old one is let go, for whoever shows that id next. On foot it keeps the car it
+        // left for a while: the entry that says where it stands is a moment away.
+        if (pu.car.valid() && (!native::DOES_ENTITY_EXIST(pu.car) || (pu.car == my_car && mp::is_entity(pu.car_sid) && g_core->my_car() == pu.car_sid) || (car_model && (pu.car_model != car_model || pu.car_sid != sid)) ||
+                               (!car_model && now - pu.car_left_us > 6'000'000))) {
+            let_go(pu.car_sid, pu.car, pu.car_model, now);
+            pu.car_sid = mp::kNoLink; pu.seated = false;
+        }
         if (car_model && !pu.car.valid()) {
-            // The car it needs may be standing here already: the one it left parked, or the one
-            // it took from whoever parked it. That body carries on as this player's car.
-            auto pk = g_puppets.find(mp::entity_id(took ? r.meta.link : id, mp::kParkedK));
-            if (pk != g_puppets.end() && pk->second.body.valid() && pk->second.body_model == car_model && !(pk->second.body == my_car) && native::DOES_ENTITY_EXIST(pk->second.body)) {
-                pu.car = pk->second.body; pu.car_model = car_model; pu.seated = false;
-                pk->second.body = Entity{}; pk->second.taken = true;
+            pu.car_sid = sid;
+            pu.car = adopt_car(sid, car_model, id); // the car it needs may be standing here already, under that id
+            if (pu.car.valid()) {
+                pu.car_model = car_model; pu.seated = false; pu.tyres = pu.windows = 0;
                 native::SET_VEHICLE_ENGINE_ON(pu.car);
+                static int said = 0;
+                if (said < 20) { said++; log("player %u drives a car that was standing here (id %u)", id, sid); }
             } else want(id, Part::Car, car_model, at, h, now);
         }
         if (car_model && pu.car.valid()) {
@@ -1439,7 +1819,11 @@ void frame() {
         } else {
             pu.ragdoll_us = 0;
             drive_on_foot(pu, r, at, h, now, fresh);
+            const uint8_t began = g_cfg.ped_states && g_cfg.ped_tasks && !ent ? static_cast<uint8_t>(r.detail.ped2 & ~pu.ped2) : 0;
+            if ((began & mp::kPedJump) && g_can.task_jump) { native::TASK_JUMP(pu.body); pu.task_us = now; }
+            else if ((began & mp::kPedClimb) && g_can.task_climb) { native::TASK_CLIMB(pu.body); pu.task_us = now; }
         }
+        pu.ped2 = r.detail.ped2;
     }
     draw_scene(me, pos, now);
     if (now - g_last_status_us > 10'000'000) {

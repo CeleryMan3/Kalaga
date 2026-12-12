@@ -26,7 +26,16 @@ struct ClientConfig {
     std::string identity;         // this player's own secret key, 64 hex digits (empty: none): a server keeps a name's saved place for the key that first used it
 };
 
-// A player (index = its slot) or something a player owns (index = its id, from kEntityBase up).
+// What the server says of the session's mission (messages.hpp: RelKind::Mission).
+struct MissionView {
+    MissionSt state = MissionSt::None;
+    bool cutscene = false;
+    uint8_t stage = 0;
+    uint16_t serial = 0, owner = kNoLink; // owner: whose game runs it (kNoLink: a server script)
+    std::string name, goal;
+};
+
+// A player (index = its slot) or something a player owns (index = the id the server gave it, from kEntityBase up).
 struct Replica {
     bool valid = false;
     bool joined = false;   // players: the server has introduced it (its name and generation are known)
@@ -79,8 +88,10 @@ public:
     using TextFn = std::function<void(const std::string& text)>;
     using ChatEndFn = std::function<void(ChatEnd how)>; // what became of the line given to send_chat
     using VarFn = std::function<void(const std::string& key, const std::string& value)>;
-    // A ped this game owns (its index, its generation as we listed it) was hurt in `attacker`'s game: `amount` health, kHarmKill: killed.
-    using HarmFn = std::function<void(int k, uint8_t gen, uint16_t attacker, int amount)>;
+    // A ped this game owns (its index, its generation as we listed it) was hurt in `attacker`'s game: `amount` health,
+    // kHarmKill: killed. `hp`: its health as the server now keeps it (-1: the server was never told its health).
+    using HarmFn = std::function<void(int k, uint8_t gen, uint16_t attacker, int amount, int hp)>;
+    using MissionFn = std::function<void(const MissionView&)>;
 
     ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send);
 
@@ -95,8 +106,14 @@ public:
     // A shot along `dir` from `origin`. The server decides what it hit, against where the
     // others were when this client saw them, and answers with a hit event if any.
     // reach_m: how far the bullet went before the world stopped it, as the game says (0: not known).
-    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir, float reach_m = 0);
-    void send_projectile(Vec3 pos);
+    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir, float reach_m = 0, uint32_t weapon = 0);
+    // One step in the life of a thrown or launched thing: `pid` is this game's number for it
+    // (1..255, not used again while the last eight are remembered), Flying with its velocity
+    // while it lasts, then once Ended or Exploded (`aux`: the explosion's type).
+    void send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32_t weapon, Vec3 pos, Vec3 vel);
+    // What this game says of the mission it runs (nothing while another's is running: the
+    // server hears only whoever started the one it has). Said again until the server agrees.
+    void report_mission(MissionSt state, uint8_t stage, bool cutscene, const std::string& name, const std::string& goal);
     void disconnect();
     bool send_chat(const std::string& text);
     // Proposes a world variable (the host's time of day, weather). Asked again a few times
@@ -125,6 +142,13 @@ public:
     uint8_t server_protocol() const { return server_protocol_; } // not 0: the server speaks this other version
     uint64_t last_recv_us() const { return last_recv_us_; } // local time of the last packet the server proved it sent
     uint16_t id() const { return id_; }
+    uint16_t my_car() const { return my_car_; }             // the server's id for the car we drive or left (kNoLink: none)
+    const MissionView& mission() const { return mission_; }
+    // The id of what `owner` lists at its index `k`, if it is shown here (kNoLink: it is not).
+    uint16_t find_owned(uint16_t owner, int k) const {
+        auto it = owned_key_.find(static_cast<uint32_t>(owner) * kMaxOwned + static_cast<uint32_t>(k));
+        return it == owned_key_.end() ? kNoLink : it->second;
+    }
     float rtt_ms() const { return rtt_ms_; }
     bool clock_ready() const { return clock_ready_; }
     uint64_t server_time(uint64_t local_now_us) const { return static_cast<uint64_t>(static_cast<int64_t>(local_now_us) + offset_us_); }
@@ -142,6 +166,7 @@ public:
     void set_chat_end_hook(ChatEndFn fn) { on_chat_end_ = std::move(fn); }
     void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
+    void set_mission_hook(MissionFn fn) { on_mission_ = std::move(fn); }
 
 private:
     enum class St { Hello, Connect, Active, Rejected, Closed };
@@ -165,6 +190,12 @@ private:
     ChatEndFn on_chat_end_;
     VarFn on_var_;
     HarmFn on_harm_;
+    MissionFn on_mission_;
+    MissionView mission_;
+    struct MissionOut { MissionMsg m; int tries = 0; uint64_t sent_us = 0; bool used = false; } mission_out_;
+    uint16_t my_car_ = kNoLink;
+    std::unordered_map<uint32_t, uint16_t> owned_key_; // owner * kMaxOwned + k -> id, for what is shown here
+    void forget_key(uint16_t id, const Meta& m);
     // Two more copies of a change, then a refresh in case all three were lost. No
     // extra bytes for a client that has never sent details.
     struct DetailOut {
@@ -208,10 +239,10 @@ private:
     uint32_t seq_ = 0, projectile_seq_ = 0;
     uint32_t last_snap_seq_ = 0;
     uint64_t next_replica_sweep_us_ = 0;
-    uint16_t rel_ack_ = 0;
-    static constexpr size_t kRelHeld = 32; // reliable messages that came before their turn
+    uint16_t rel_ack_[kLanes] = {};
+    static constexpr size_t kRelHeld = 32; // reliable messages that came before their turn, per lane
     struct Held { bool used = false; uint64_t ctr = 0; ReliableMsg m; };
-    std::array<Held, kRelHeld> held_;
+    std::array<Held, kRelHeld> held_[kLanes];
     void apply_reliable(const ReliableMsg& m, uint64_t ctr);
     // clock: the offset of the lowest-RTT sample of the last 16, slewed in
     struct ClockSample { int64_t rtt; int64_t offset; };

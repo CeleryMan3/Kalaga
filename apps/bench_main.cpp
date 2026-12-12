@@ -90,6 +90,7 @@ struct SimClient {
     uint64_t measure_from_us = 0; // others' pictures of this player count from here (a moment after it joined)
     uint64_t next_fire_us = 0, next_npc_us = 0, next_extra_us = 0;
     uint64_t shots = 0, hits = 0;
+    unsigned throws = 0;
     std::vector<Agent> npcs;
     std::vector<uint8_t> npc_gen;
     int64_t clock_skew_us = 0; // this client's own clock is off by this much
@@ -328,7 +329,11 @@ int main(int argc, char** argv) {
                     c.core->send_state(local, g.pos, g.vel(), g.heading, g.driver ? kFlagVehicle : 0, meta, det);
                     if (a.busy && now >= c.next_extra_us) {
                         c.next_extra_us = now + 2'000'000;
-                        if (c.shooter) c.core->send_projectile(g.pos + Vec3{5, 0, 1});
+                        if (c.shooter) { // a throw: it flies, then it goes off
+                            const uint8_t pid = static_cast<uint8_t>(1 + c.throws++ % 255);
+                            c.core->send_projectile(pid, ShotKind::Flying, 0, 0x1234, g.pos + Vec3{5, 0, 1}, {8, 0, 2});
+                            c.core->send_projectile(pid, ShotKind::Exploded, 3, 0x1234, g.pos + Vec3{9, 0, 0}, {});
+                        }
                         if (i % 25 == 0 && (now / 2'000'000) % 3 == 0) c.core->send_chat("a line from the benchmark");
                     }
                 }
@@ -391,8 +396,9 @@ int main(int argc, char** argv) {
                     const Replica& r = reps[id];
                     if (local - r.updated_local_us > 1'000'000) continue;
                     if (is_entity(id)) { // someone's street pedestrian
-                        int oi = index_of_id[owner_of(id)];
-                        size_t k = (id - kEntityBase) % kMaxOwned;
+                        if (!r.has_meta || r.meta.owner == kNoLink) continue;
+                        int oi = index_of_id[r.meta.owner];
+                        size_t k = r.meta.k;
                         if (oi < 0 || now < clients[static_cast<size_t>(oi)]->measure_from_us || k >= clients[static_cast<size_t>(oi)]->npcs.size()) continue;
                         const Agent& n = clients[static_cast<size_t>(oi)]->npcs[k];
                         if (r.sample.pos.x == 0 && r.sample.pos.y == 0) continue;

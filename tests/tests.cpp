@@ -35,6 +35,16 @@ static std::string temp_dir() {
 static std::string slurp(const std::string& path) { std::ifstream f(path); std::stringstream ss; ss << f.rdbuf(); return ss.str(); }
 #define CHECK(x) do { ++g_checks; if (!(x)) { ++g_failed; std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
 
+// What a player lists at one of its indices. The id the server gave it is looked up where it is shown.
+struct Key { uint16_t owner; int k; };
+static Key entity_id(uint16_t owner, int k) { return {owner, k}; }
+static uint16_t sid_of(const ClientCore& c, Key key) { return c.find_owned(key.owner, key.k); }
+static const Replica* shown(const ClientCore& c, uint16_t id) {
+    const auto& r = c.replicas();
+    return id != kNoLink && id < r.size() && r[id].valid ? &r[id] : nullptr;
+}
+static const Replica* shown(const ClientCore& c, Key key) { return shown(c, sid_of(c, key)); }
+
 static void test_wire() {
     uint8_t b[64];
     Writer w(b, sizeof b);
@@ -55,15 +65,15 @@ static void test_wire() {
 static void test_messages() {
     uint8_t b[kMaxDatagram];
     StateMsg s;
-    s.token = 9; s.seq = 5; s.client_time = 111; s.sample_time = 222; s.rel_ack = 3;
+    s.token = 9; s.seq = 5; s.client_time = 111; s.sample_time = 222; s.rel_ack[0] = 3; s.rel_ack[1] = 4; s.rel_ack[2] = 5;
     s.pos = {1234.56f, -789.01f, 12.3f}; s.vel = {10.5f, -3.25f, 0.1f}; s.heading = 1.0f; s.flags = kFlagVehicle;
-    s.meta.model = 0x1122334455667788ull; s.meta.model2 = 0xAABBCCDD00112233ull; s.meta.link = 7; s.meta.seat = 2;
+    s.meta.model = 0x1122334455667788ull; s.meta.model2 = 0xAABBCCDD00112233ull; s.meta.car = 1500; s.meta.seat = 2;
     size_t n = encode(s, 513, b, sizeof b);
     Reader r(b, n);
     Msg t;
     StateMsg d;
     CHECK(parse_header(r, t) && t == Msg::State && r.u16() == 513 && decode(d, r));
-    CHECK(d.token == 9 && d.seq == 5 && d.client_time == 111 && d.sample_time == 222 && d.rel_ack == 3 && d.flags == kFlagVehicle);
+    CHECK(d.token == 9 && d.seq == 5 && d.client_time == 111 && d.sample_time == 222 && d.rel_ack[0] == 3 && d.rel_ack[1] == 4 && d.rel_ack[2] == 5 && d.flags == kFlagVehicle);
     CHECK(d.meta == s.meta && r.left() == 0);
     CHECK(d.pos.x == s.pos.x && std::fabs(d.vel.x - 10.5f) < 0.006f && std::fabs(d.heading - 1.0f) < 0.001f);
 
@@ -76,7 +86,7 @@ static void test_messages() {
     e.gen = 5; e.flags = kFlagVehicle | kFlagTeleport;
     encode(e, w);
     EntityRecord em = e; // the same with a description: 20 bytes more
-    em.id = entity_id(3, 7); em.has_meta = true; em.meta.kind = Kind::Vehicle; em.meta.model = 0xDEADBEEF12345678ull; em.meta.model2 = 99; em.gen = 7;
+    em.id = 2000; em.meta.owner = 3; em.meta.k = 7; em.has_meta = true; em.meta.kind = Kind::Vehicle; em.meta.model = 0xDEADBEEF12345678ull; em.meta.model2 = 99; em.gen = 7;
     encode(em, w);
     CHECK(w.size() == kSnapshotHeaderSize + 2 * kRecordSize + kMetaSize);
     Reader r2(b, w.size());
@@ -84,7 +94,7 @@ static void test_messages() {
     EntityRecord ed, edm;
     CHECK(parse_header(r2, t) && t == Msg::Snapshot && decode(hd, r2) && hd.count == 2 && hd.you == kYouAuthority && decode(ed, r2) && decode(edm, r2) && r2.left() == 0);
     CHECK(ed.id == 42 && ed.age_ms == 17 && ed.gen == 5 && !ed.has_meta && ed.flags == (kFlagVehicle | kFlagTeleport));
-    CHECK(edm.has_meta && edm.meta == em.meta && edm.gen == 7 && is_entity(edm.id) && owner_of(edm.id) == 3 && edm.id - kEntityBase - 3 * kMaxOwned == 7);
+    CHECK(edm.has_meta && edm.meta == em.meta && edm.gen == 7 && is_entity(edm.id) && edm.meta.owner == 3 && edm.meta.k == 7);
     CHECK(std::fabs(ed.pos.x - e.pos.x) < 0.011f && std::fabs(ed.pos.y - e.pos.y) < 0.011f && std::fabs(ed.pos.z - e.pos.z) < 0.021f);
     CHECK(std::fabs(ed.vel.x - e.vel.x) < 0.006f && std::fabs(wrap_angle(ed.heading - e.heading)) < 0.001f);
     // A snapshot whose count does not match its length is refused.
@@ -93,7 +103,7 @@ static void test_messages() {
     Reader r4(b, kSnapshotHeaderSize + kRecordSize + 5);
     CHECK(parse_header(r4, t) && !decode(hd, r4)); // fewer bytes than the count needs
     CHECK(!valid_name("") && !valid_name("has space") && valid_name("Jason_01") && !valid_name(std::string(21, 'a')));
-    CHECK(kMaxRecords == 57);
+    CHECK(kMaxRecords == 56);
     // The game's model keys: checked against the player key read in the game.
     CHECK(vmp::model_key("player_story000_00") == 0x6B13B6B43F959856ull && vmp::model_key("PLAYER_STORY000_00") == 0x6B13B6B43F959856ull);
     CHECK(vmp::model_key("0x1234") == 0x1234 && vmp::model_key("a_m_y_skater_01") != 0);
@@ -133,8 +143,9 @@ static void test_messages() {
         Reader rb(m, encode(bad, 2, m, sizeof m));
         CHECK(parse_header(rb, t) && rb.u16() == 2 && !decode(sd, rb)); // a key with a space in it
         CHECK(valid_value("a b c") && !valid_value("a\nb") && !valid_value(std::string(kMaxText + 1, 'x')));
-        CHECK(is_parked(entity_id(4, kParkedK)) && !is_parked(entity_id(4, 0)) && !is_parked(4) && index_of(entity_id(9, 17)) == 17 && owner_of(entity_id(9, 17)) == 9);
-        CHECK(entity_id(999, kParkedK) == 65023); // a thousand players' things still fit 16-bit ids
+        CHECK(parked_k(kParkedK) && !parked_k(0) && is_entity(kEntityBase) && !is_entity(kEntityBase - 1) && !is_entity(kNoLink));
+        Meta own; own.kind = Kind::Vehicle; own.owner = 4; own.k = kParkedK;
+        CHECK(is_parked(own) && !is_mission(own));
         EntityRecord dr, dd;
         dr.id = 1; dr.flags = kFlagDead | kFlagVehicle;
         Writer wr(m, sizeof m);
@@ -405,10 +416,7 @@ struct Rig {
         Addr a = sa;
         c[i].core = std::make_unique<ClientCore>(cc, 9000 + static_cast<uint64_t>(now_us() & 0xFFFF), [s, a](const uint8_t* d, size_t n) { s->send(d, n, a); });
     }
-    const Replica* seen(int viewer, uint16_t id) {
-        const auto& r = c[viewer].core->replicas();
-        return id < r.size() && r[id].valid ? &r[id] : nullptr;
-    }
+    template <class Id> const Replica* seen(int viewer, Id id) { return shown(*c[viewer].core, id); }
     ~Rig() { if (th.joinable()) { stop = true; th.join(); } }
 };
 
@@ -417,21 +425,21 @@ struct Rig {
 // a dead one is seen dead.
 static void test_missions() {
     {
-        HarmMsg m{7, entity_id(3, kMissionK0), 5, 42}, back;
+        HarmMsg m{7, 2000, 5, 42}, back;
         uint8_t b[64];
         size_t n = encode(m, 3, b, sizeof b);
         Reader rd(b + kClientPrefix, n - kClientPrefix);
         CHECK(decode(back, rd) && back.token == 7 && back.id == m.id && back.gen == 5 && back.total == 42);
-        CHECK(is_mission(entity_id(3, kMissionK0)) && is_mission(entity_id(3, kParkedK - 1)) && !is_mission(entity_id(3, kParkedK)) && !is_mission(entity_id(3, kMissionK0 - 1)) && !is_mission(3));
+        CHECK(mission_k(kMissionK0) && mission_k(kParkedK - 1) && !mission_k(kParkedK) && !mission_k(kMissionK0 - 1));
         CHECK((harm_who(9, 13) & 0x0FFF) == 9 && (harm_who(9, 13) >> 12) == 13);
     }
     Rig r;
     Vec3 pos[2] = {{0, 0, 0}, {30, 0, 0}};
     OwnedEntity list[2][8];
     int count[2] = {0, 0};
-    struct Got { int k; uint8_t gen; uint16_t attacker; int amount; };
+    struct Got { int k; uint8_t gen; uint16_t attacker; int amount; int hp; };
     std::vector<Got> got[2];
-    for (int i = 0; i < 2; ++i) r.c[i].core->set_harm_hook([&got, i](int k, uint8_t gen, uint16_t attacker, int amount) { got[i].push_back({k, gen, attacker, amount}); });
+    for (int i = 0; i < 2; ++i) r.c[i].core->set_harm_hook([&got, i](int k, uint8_t gen, uint16_t attacker, int amount, int hp) { got[i].push_back({k, gen, attacker, amount, hp}); });
     uint64_t next_entities = 0;
     auto run = [&](int ms) {
         uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
@@ -465,20 +473,21 @@ static void test_missions() {
     list[hi][2].model2 = 0x77;
     count[hi] = 4;
     run(1600); // longer than the second after which unlisted things are forgotten: these stay
-    const uint16_t actor = entity_id(hi_id, kMissionK0), car = entity_id(hi_id, kMissionK0 + 1), second = entity_id(hi_id, kMissionK0 + 2);
+    const Key actor = entity_id(hi_id, kMissionK0), car = entity_id(hi_id, kMissionK0 + 1), second = entity_id(hi_id, kMissionK0 + 2);
+    auto sid = [&](Key key) { return sid_of(*r.c[lo].core, key); };
     CHECK(!r.seen(lo, entity_id(hi_id, 0)));
     CHECK(r.seen(lo, actor) && r.seen(lo, actor)->has_meta && r.seen(lo, actor)->meta.model == 0x6000 && r.seen(lo, actor)->meta.kind == Kind::Ped);
     CHECK(r.seen(lo, car) && r.seen(lo, car)->meta.model2 == 0x77 && r.seen(lo, second));
     // The other player's game hurts the actor twice, then a car (nothing), then kills the actor.
-    r.c[lo].core->harm(actor, 30, false);
+    r.c[lo].core->harm(sid(actor), 30, false);
     run(700); // all five copies have gone out
-    CHECK(got[hi].size() == 1 && got[hi][0].k == kMissionK0 && got[hi][0].gen == 3 && got[hi][0].attacker == lo_id && got[hi][0].amount == 30);
-    r.c[lo].core->harm(actor, 12, false);
-    r.c[lo].core->harm(car, 50, false);
+    CHECK(got[hi].size() == 1 && got[hi][0].k == kMissionK0 && got[hi][0].gen == 3 && got[hi][0].attacker == lo_id && got[hi][0].amount == 30 && got[hi][0].hp == -1);
+    r.c[lo].core->harm(sid(actor), 12, false);
+    r.c[lo].core->harm(sid(car), 50, false);
     run(700);
     CHECK(got[hi].size() == 2 && got[hi][1].amount == 12);
-    r.c[lo].core->harm(actor, 0, true);
-    r.c[lo].core->harm(actor, 10, false); // nothing more after a kill
+    r.c[lo].core->harm(sid(actor), 0, true);
+    r.c[lo].core->harm(sid(actor), 10, false); // nothing more after a kill
     run(700);
     CHECK(got[hi].size() == 3 && got[hi][2].amount == kHarmKill && got[lo].empty());
     // Its owner's game shows it dead: the others are told.
@@ -487,13 +496,13 @@ static void test_missions() {
     list[hi][2].flags = kFlagDead; // a car has no such state
     run(300);
     CHECK(r.seen(lo, actor) && (r.seen(lo, actor)->sample.flags & kFlagDead) && r.seen(lo, car) && !(r.seen(lo, car)->sample.flags & kFlagDead));
-    r.c[lo].core->harm(second, 5, false);
+    r.c[lo].core->harm(sid(second), 5, false);
     run(300);
     CHECK(got[hi].size() == 4 && got[hi][3].k == kMissionK0 + 2 && got[hi][3].amount == 5);
     // From across the map nothing can be done to it.
     pos[lo] = {2000, 0, 0};
     run(400);
-    r.c[lo].core->harm(second, 40, false);
+    r.c[lo].core->harm(sid(second), 40, false);
     run(700);
     CHECK(got[hi].size() == 4);
     const ServerStats& st = r.finish();
@@ -521,21 +530,22 @@ static void test_missions() {
             }
         };
         go(600);
-        const uint16_t left = entity_id(pk.c[0].core->id(), kParkedK);
+        const Key left = entity_id(pk.c[0].core->id(), kParkedK);
         CHECK(pk.seen(1, left) && pk.seen(1, left)->meta.model == 0x4444);
+        const uint16_t left_sid = sid_of(*pk.c[1].core, left);
         flags = kFlagVehicle;
         const uint16_t taker_id = pk.c[1].core->id();
-        taker.model = 0xAA; taker.model2 = 0x5555; taker.link = pk.c[0].core->id(); taker.seat = 0;
+        taker.model = 0xAA; taker.model2 = 0x5555; taker.car = left_sid; taker.seat = 0; // not that car's model
         go(220);
-        CHECK(pk.seen(1, left) && pk.seen(0, taker_id) && pk.seen(0, taker_id)->meta.link == kNoLink);
+        CHECK(is_entity(left_sid) && pk.seen(1, left) && pk.seen(0, taker_id) && pk.seen(0, taker_id)->meta.car != left_sid);
         at2[1] = {6, 0, 0};
         taker.model2 = 0x4444;
         go(1200);
-        CHECK(!pk.seen(1, left));
-        CHECK(pk.seen(0, taker_id) && pk.seen(0, taker_id)->meta.link == pk.c[0].core->id());
+        CHECK(!pk.seen(1, left) && !pk.seen(1, left_sid));
+        CHECK(pk.seen(0, taker_id) && pk.seen(0, taker_id)->meta.car == left_sid && pk.c[1].core->my_car() == left_sid); // the same car, under the same id
         theirs.gen = 3; theirs.pos = {60, 0, 0}; // the owner parks another car: heard again
         go(500);
-        CHECK(pk.seen(1, left) && std::fabs(pk.seen(1, left)->sample.pos.x - 60.0f) < 0.02f);
+        CHECK(pk.seen(1, left) && std::fabs(pk.seen(1, left)->sample.pos.x - 60.0f) < 0.02f && sid_of(*pk.c[1].core, left) != left_sid);
         theirs.pos = {8, 0, 0}; // the same repeat cannot take the new car, even in reach
         go(350);
         CHECK(pk.seen(1, left) && std::fabs(pk.seen(1, left)->sample.pos.x - 8.0f) < 0.02f);
@@ -555,6 +565,180 @@ static void test_missions() {
         }
         CHECK(off.c[0].core->connected() && off.c[1].core->connected());
         CHECK(!off.seen(0, entity_id(off.c[1].core->id(), kMissionK0)) && !off.seen(1, entity_id(off.c[0].core->id(), kMissionK0)));
+    }
+}
+
+// One car, one id: driven, left standing, kept by the server when its owner goes, and
+// driven off by someone else. A ped's health is the server's count. The session's mission.
+static void test_ids_health_mission() {
+    CHECK(lane_of(RelKind::Hit) == kLaneCombat && lane_of(RelKind::Harm) == kLaneCombat && lane_of(RelKind::Text) == kLaneChat && lane_of(RelKind::ChatResult) == kLaneChat);
+    CHECK(lane_of(RelKind::PlayerJoined) == kLaneSession && lane_of(RelKind::Mission) == kLaneSession && lane_of(RelKind::Var) == kLaneSession);
+    Rig r;
+    Vec3 pos[2] = {{0, 0, 0}, {12, 0, 0}};
+    Meta meta[2];
+    uint8_t flags[2]{};
+    OwnedEntity list[2][2];
+    int count[2] = {0, 0};
+    bool on[2] = {true, true};
+    struct Got { int k, amount, hp; };
+    std::vector<Got> got;
+    r.c[0].core->set_harm_hook([&](int k, uint8_t, uint16_t, int amount, int hp) { got.push_back({k, amount, hp}); });
+    int told[2] = {0, 0};
+    uint64_t next_entities = 0;
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            const uint64_t now = now_us();
+            const bool share = now >= next_entities;
+            if (share) next_entities = now + 100'000;
+            for (int i = 0; i < 2; ++i) {
+                r.io(i);
+                if (!on[i]) continue;
+                r.c[i].core->send_state(now, pos[i], {}, 0, flags[i], meta[i]);
+                if (share) r.c[i].core->send_entities(now, list[i], count[i]);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    auto hooks = [&] { for (int i = 0; i < 2; ++i) r.c[i].core->set_mission_hook([&told, i](const MissionView&) { ++told[i]; }); };
+    hooks();
+    run(450);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected());
+    const uint16_t a = r.c[0].core->id(), b = r.c[1].core->id();
+    CHECK(r.c[0].core->my_car() == kNoLink);
+    // Player 0 drives.
+    flags[0] = kFlagVehicle; meta[0].model = 0xAA; meta[0].model2 = 0x4444;
+    run(300);
+    const uint16_t car = r.c[0].core->my_car();
+    CHECK(is_entity(car) && r.seen(1, a) && r.seen(1, a)->meta.car == car && !r.seen(1, car));
+    // A passenger says which car it sits in: one that is there, and of that model.
+    flags[1] = kFlagVehicle; meta[1].model2 = 0x4444; meta[1].seat = 1; meta[1].car = car;
+    run(250);
+    CHECK(r.seen(0, b) && r.seen(0, b)->meta.car == car && r.seen(0, b)->meta.seat == 1 && r.c[1].core->my_car() == kNoLink);
+    meta[1].car = static_cast<uint16_t>(car + 1); // no such car
+    run(250);
+    CHECK(r.seen(0, b) && r.seen(0, b)->meta.car == kNoLink);
+    flags[1] = 0; meta[1] = {};
+    // It gets out and lists the car where it stands: the same id.
+    flags[0] = 0; meta[0].model2 = 0;
+    list[0][0].k = kParkedK; list[0][0].kind = Kind::Vehicle; list[0][0].model = 0x4444; list[0][0].pos = {3, 0, 0};
+    count[0] = 1;
+    run(400);
+    const Key stands = entity_id(a, kParkedK);
+    CHECK(r.seen(1, stands) && sid_of(*r.c[1].core, stands) == car && r.c[0].core->my_car() == car && r.seen(1, a) && r.seen(1, a)->meta.car == kNoLink);
+    // And back in, and out again: still that id, and nothing left behind in between.
+    flags[0] = kFlagVehicle; meta[0].model2 = 0x4444; meta[0].car = car; count[0] = 0;
+    run(400);
+    CHECK(!r.seen(1, car) && r.seen(1, a) && r.seen(1, a)->meta.car == car && r.c[0].core->my_car() == car);
+    flags[0] = 0; meta[0].model2 = 0; meta[0].car = kNoLink; count[0] = 1;
+    run(400);
+    CHECK(r.seen(1, stands) && sid_of(*r.c[1].core, stands) == car);
+    // Its owner goes. The car stays, the server's now.
+    r.c[0].core->disconnect();
+    on[0] = false;
+    run(400);
+    CHECK(!r.seen(1, a) && r.seen(1, car) && r.seen(1, car)->meta.owner == kNoLink && r.seen(1, car)->meta.model == 0x4444 && std::fabs(r.seen(1, car)->sample.pos.x - 3.0f) < 0.02f);
+    // The other player drives off in it: its id again.
+    pos[1] = {4, 0, 0};
+    flags[1] = kFlagVehicle; meta[1].model = 0xBB; meta[1].model2 = 0x4444; meta[1].car = car;
+    run(400);
+    CHECK(r.c[1].core->my_car() == car && !r.seen(1, car));
+    // The first one is back and sees it driven, then parked, under the id it always had.
+    r.rejoin(0, "back");
+    hooks();
+    r.c[0].core->set_harm_hook([&](int k, uint8_t, uint16_t, int amount, int hp) { got.push_back({k, amount, hp}); });
+    on[0] = true; count[0] = 0;
+    run(500);
+    CHECK(r.c[0].core->connected() && r.seen(0, b) && r.seen(0, b)->meta.car == car && r.c[0].core->my_car() == kNoLink);
+    flags[1] = 0; meta[1].model2 = 0; meta[1].car = kNoLink;
+    list[1][0].k = kParkedK; list[1][0].kind = Kind::Vehicle; list[1][0].model = 0x4444; list[1][0].pos = {6, 0, 0};
+    count[1] = 1;
+    run(400);
+    CHECK(r.seen(0, entity_id(b, kParkedK)) && sid_of(*r.c[0].core, entity_id(b, kParkedK)) == car);
+
+    // A ped with its health, as its owner's game counts it.
+    OwnedEntity& ped = list[0][0];
+    ped = OwnedEntity{};
+    ped.k = kMissionK0; ped.kind = Kind::Ped; ped.model = 0x6000; ped.pos = {2, 2, 0};
+    ped.look.known = kLookHealth; ped.look.health = 200;
+    count[0] = 1;
+    run(400);
+    const Key actor = entity_id(r.c[0].core->id(), kMissionK0);
+    auto health = [&] { const Replica* p = r.seen(1, actor); return p && p->meta.look.known == kLookHealth ? static_cast<int>(p->meta.look.health) : -1; };
+    CHECK(health() == 200);
+    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 50, false);
+    run(400);
+    CHECK(health() == 150 && got.size() == 1 && got[0].k == kMissionK0 && got[0].amount == 50 && got[0].hp == 150);
+    ped.look.health = 180; // its owner's game has not caught up: the count only goes down
+    run(400);
+    CHECK(health() == 150);
+    ped.look.health = 120; // hurt in its own game
+    run(400);
+    CHECK(health() == 120);
+    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 130, false);
+    run(400);
+    CHECK(health() == 0 && r.seen(1, actor) && (r.seen(1, actor)->sample.flags & kFlagDead)); // dead for everyone at once
+    CHECK(got.size() == 2 && got[1].amount == kHarmKill && got[1].hp == 0);
+    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 10, false); // nothing more can be done to it
+    run(300);
+    CHECK(got.size() == 2);
+    count[0] = 0;
+
+    // The mission: one for the session, and only whoever started it is heard.
+    CHECK(r.c[1].core->mission().state == MissionSt::None);
+    r.c[0].core->report_mission(MissionSt::Running, 1, false, "The Job", "Get to the car");
+    run(400);
+    const MissionView seen = r.c[1].core->mission();
+    CHECK(seen.state == MissionSt::Running && seen.name == "The Job" && seen.goal == "Get to the car" && seen.stage == 1 && !seen.cutscene && seen.owner == r.c[0].core->id());
+    CHECK(r.c[0].core->mission().state == MissionSt::Running && told[0] >= 1 && told[1] >= 1);
+    r.c[1].core->report_mission(MissionSt::Running, 0, false, "Another", "");
+    run(400);
+    CHECK(r.c[1].core->mission().name == "The Job" && r.c[0].core->mission().name == "The Job");
+    r.c[0].core->report_mission(MissionSt::Running, 2, true, "The Job", "Lose the cops");
+    run(400);
+    const MissionView cut = r.c[1].core->mission();
+    CHECK(cut.stage == 2 && cut.cutscene && cut.goal == "Lose the cops" && cut.state == MissionSt::Running && cut.serial == seen.serial);
+    const uint16_t serial = seen.serial;
+    r.rejoin(1, "late"); // someone who comes in the middle is told
+    hooks();
+    run(500);
+    CHECK(r.c[1].core->connected() && r.c[1].core->mission().state == MissionSt::Running && r.c[1].core->mission().name == "The Job" && r.c[1].core->mission().serial == serial);
+    r.c[0].core->report_mission(MissionSt::Passed, 2, false, "The Job", "");
+    run(400);
+    CHECK(r.c[1].core->mission().state == MissionSt::Passed && r.c[1].core->mission().serial == serial);
+    r.c[1].core->report_mission(MissionSt::Running, 0, false, "Another", "Wait"); // the next one can be anyone's
+    run(400);
+    CHECK(r.c[0].core->mission().state == MissionSt::Running && r.c[0].core->mission().name == "Another" && r.c[0].core->mission().serial != serial && r.c[0].core->mission().owner == r.c[1].core->id());
+    r.c[1].core->disconnect(); // whoever runs it goes: it has failed
+    on[1] = false;
+    run(400);
+    CHECK(r.c[0].core->mission().state == MissionSt::Failed && r.c[0].core->mission().name == "Another");
+    r.server->command("mission clear");
+    run(300);
+    CHECK(r.c[0].core->mission().state == MissionSt::None);
+    CHECK(r.logged("mission") >= 3);
+    r.finish();
+    { // A server that keeps no cars.
+        Rig none(5000, [](ServerConfig& c) { c.orphan_car_s = 0; });
+        OwnedEntity left;
+        left.k = kParkedK; left.kind = Kind::Vehicle; left.model = 0x4444; left.pos = {3, 0, 0};
+        bool here = true;
+        auto go = [&](int ms) {
+            const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+            while (now_us() < until) {
+                for (int i = 0; i < 2; ++i) none.io(i);
+                if (here) { none.c[0].core->send_state(now_us(), {0, 0, 0}, {}, 0, 0); none.c[0].core->send_entities(now_us(), &left, 1); }
+                none.c[1].core->send_state(now_us(), {10, 0, 0}, {}, 0, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+        go(500);
+        const uint16_t id = sid_of(*none.c[1].core, entity_id(none.c[0].core->id(), kParkedK));
+        CHECK(is_entity(id) && none.seen(1, id));
+        none.c[0].core->disconnect();
+        here = false;
+        go(400);
+        CHECK(!none.seen(1, id));
     }
 }
 
@@ -620,7 +804,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 8);
+    CHECK(kProtocol == 9);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -647,7 +831,7 @@ static void test_sync2_wire() {
     CHECK(!read(state_back, encode(state, 1, b, sizeof b), kClientPrefix));
     state.detail = d; state.detail.open = 64;
     CHECK(!read(state_back, encode(state, 1, b, sizeof b), kClientPrefix));
-    state.detail = d; state.meta.look.health = 1001;
+    state.detail = d; state.meta.look.health = kMaxLookHealth + 1;
     CHECK(!read(state_back, encode(state, 1, b, sizeof b), kClientPrefix));
     state.meta.look = look; state.meta.look.broken = 255;
     CHECK(!read(state_back, encode(state, 1, b, sizeof b), kClientPrefix));
@@ -673,27 +857,63 @@ static void test_sync2_wire() {
 
     ShotsMsg shots, shots_back;
     shots.count = kMaxShotsPerMsg;
-    for (int i = 0; i < shots.count; ++i) shots.shots[i] = {static_cast<uint16_t>(i), 7, {12, -20, 3}, {0, 1, 0}, 2000};
-    shots.shots[1].reach_dm = 0; shots.shots[1].dir = {};
+    for (int i = 0; i < shots.count; ++i) {
+        Shot& s = shots.shots[i];
+        s.shooter = static_cast<uint16_t>(i); s.gen = 7; s.weapon = 0xABCD0000u + static_cast<uint32_t>(i);
+        s.origin = {12, -20, 3}; s.dir = {0, 1, 0}; s.reach_dm = 2000;
+    }
+    Shot& flying = shots.shots[1];
+    flying.kind = ShotKind::Flying; flying.pid = 9; flying.reach_dm = 0; flying.dir = {3, 0, -2};
+    Shot& burst = shots.shots[2];
+    burst.kind = ShotKind::Exploded; burst.pid = 9; burst.aux = 4; burst.reach_dm = 0; burst.dir = {};
     n = encode(shots, b, sizeof b);
-    CHECK(n + kSealOverhead <= kMaxDatagram && read(shots_back, n, kPrefix) && shots_back.count == kMaxShotsPerMsg);
-    CHECK(shots_back.shots[0].dir.y == 1 && shots_back.shots[1].reach_dm == 0 && shots_back.shots[1].origin.y == -20);
+    CHECK(n + kSealOverhead <= kMaxDatagram && n == kPrefix + 1 + kMaxShotsPerMsg * kShotSize && read(shots_back, n, kPrefix) && shots_back.count == kMaxShotsPerMsg);
+    CHECK(shots_back.shots[0].dir.y == 1 && shots_back.shots[0].weapon == 0xABCD0000u && shots_back.shots[0].kind == ShotKind::Bullet && shots_back.shots[0].origin.y == -20);
+    CHECK(shots_back.shots[1].kind == ShotKind::Flying && shots_back.shots[1].pid == 9 && shots_back.shots[1].dir.x == 3 && shots_back.shots[1].dir.z == -2 && shots_back.shots[1].reach_dm == 0);
+    CHECK(shots_back.shots[2].kind == ShotKind::Exploded && shots_back.shots[2].aux == 4 && shots_back.shots[2].pid == 9);
     CHECK(truncated(shots_back, n, kPrefix) && !read(shots_back, n + 1, kPrefix));
     b[kPrefix] = 255;
     CHECK(!read(shots_back, n, kPrefix));
-    shots.shots[1].dir = {1, 0, 0}; // a projectile position cannot carry a ray
+    burst.dir = {1, 0, 0}; // where a thing ended carries no velocity
     CHECK(encode(shots, b, sizeof b) == 0);
-    shots.shots[1].reach_dm = 10;
+    burst.dir = {};
+    flying.reach_dm = 10; // and only a bullet has a reach
+    CHECK(encode(shots, b, sizeof b) == 0);
+    flying.reach_dm = 0;
+    shots.shots[0].reach_dm = 10;
     n = encode(shots, b, sizeof b);
-    b[kPrefix + 1 + 2 * kShotSize - 2] = 0; // change the second reach to zero while keeping its ray
+    CHECK(n > 0);
+    b[kPrefix + 1 + kShotSize - 2] = 0; // a bullet that went nowhere
+    CHECK(!read(shots_back, n, kPrefix));
+    n = encode(shots, b, sizeof b);
+    b[kPrefix + 1 + 3] = 9; // a kind there is not
     CHECK(!read(shots_back, n, kPrefix));
 
-    ProjectileMsg projectile{42, 1, {17, -19, 4}}, projectile_back;
+    ProjectileMsg projectile{42, 1, 7, ShotKind::Flying, 0, 0xBEEF, {17, -19, 4}, {5, 0, 1}}, projectile_back;
     n = encode(projectile, 1, b, sizeof b);
-    CHECK(read(projectile_back, n, kClientPrefix) && projectile_back.token == 42 && projectile_back.pos.y == -19);
+    CHECK(read(projectile_back, n, kClientPrefix) && projectile_back.token == 42 && projectile_back.pos.y == -19 && projectile_back.pid == 7 && projectile_back.weapon == 0xBEEF && projectile_back.vel.x == 5);
     CHECK(truncated(projectile_back, n, kClientPrefix) && !read(projectile_back, n + 1, kClientPrefix));
+    projectile.pid = 0; // every thrown thing has a number
+    CHECK(encode(projectile, 1, b, sizeof b) == 0);
+    projectile.pid = 7; projectile.kind = ShotKind::Ended; // an end with a velocity
+    CHECK(encode(projectile, 1, b, sizeof b) == 0);
+    projectile.vel = {}; projectile.aux = 3; // only an explosion has a type
+    CHECK(encode(projectile, 1, b, sizeof b) == 0);
+    projectile.kind = ShotKind::Exploded;
+    n = encode(projectile, 1, b, sizeof b);
+    CHECK(read(projectile_back, n, kClientPrefix) && projectile_back.kind == ShotKind::Exploded && projectile_back.aux == 3);
     projectile.pos.x = std::numeric_limits<float>::infinity();
     CHECK(encode(projectile, 1, b, sizeof b) == 0);
+    {
+        MissionMsg mission{42, 3, static_cast<uint8_t>(static_cast<uint8_t>(MissionSt::Running) | kMissionCut), 2, "The Job", "Reach the docks"}, mission_back;
+        n = encode(mission, 1, b, sizeof b);
+        CHECK(read(mission_back, n, kClientPrefix) && mission_back.name == "The Job" && mission_back.goal == "Reach the docks" && mission_back.stage == 2 && mission_back.state == mission.state);
+        CHECK(truncated(mission_back, n, kClientPrefix) && !read(mission_back, n + 1, kClientPrefix));
+        mission.state = 7; // not a state
+        CHECK(encode(mission, 1, b, sizeof b) == 0);
+        mission.state = 1; mission.name = "two\nlines";
+        CHECK(encode(mission, 1, b, sizeof b) == 0);
+    }
     const std::string max_line(kMaxChat, 'a');
     ChatMsg chat{42, 3, max_line}, chat_back;
     n = encode(chat, 1, b, sizeof b);
@@ -731,18 +951,20 @@ static void test_sync2() {
     OwnedEntity target;
     target.k = kMissionK0; target.model = 817; target.pos = {16, 0, 0};
     uint64_t next_entities = 0;
-    size_t shot_sizes[2]{}, traces[2]{}, projectiles[2]{};
+    size_t shot_sizes[2]{}, traces[2]{}, projectiles[2]{}, bursts[2]{};
+    Shot last_burst;
     std::vector<std::string> lines[2];
     int damage = 0, harms = 0;
     std::vector<int> victim_harms;
-    r.c[0].core->set_harm_hook([&](int, uint8_t, uint16_t, int) { ++harms; });
-    r.c[1].core->set_harm_hook([&](int, uint8_t, uint16_t, int amount) { victim_harms.push_back(amount); });
+    r.c[0].core->set_harm_hook([&](int, uint8_t, uint16_t, int, int) { ++harms; });
+    r.c[1].core->set_harm_hook([&](int, uint8_t, uint16_t, int amount, int) { victim_harms.push_back(amount); });
     r.c[1].core->set_damage_hook([&](uint8_t life, int amount) { if (life == r.c[1].core->life()) damage += amount; });
     for (int i = 0; i < 2; ++i) {
         r.c[i].core->set_text_hook([&, i](const std::string& line) { lines[i].push_back(line); });
         r.c[i].core->set_shot_hook([&, i](const Shot& shot, uint64_t) {
-            if (shot.reach_dm) ++traces[i];
-            else ++projectiles[i];
+            if (shot.kind == ShotKind::Bullet) ++traces[i];
+            else if (shot.kind == ShotKind::Flying) ++projectiles[i];
+            else { ++bursts[i]; last_burst = shot; }
         });
     }
     uint8_t state_buf[128];
@@ -810,18 +1032,23 @@ static void test_sync2() {
 
     r.c[0].core->send_fire(now_us(), pos[0], {10, 0, 0}); // a direction vector may be unnormalized
     r.c[0].core->send_fire(now_us(), pos[0], {1, 0, 0}); // a second trigger at the same instant
-    r.c[0].core->send_projectile({5, 0, 0});
-    r.c[0].core->send_projectile({6, 0, 0});
+    r.c[0].core->send_projectile(1, ShotKind::Flying, 0, 0x77, {5, 0, 0}, {10, 0, 0});
+    r.c[0].core->send_projectile(1, ShotKind::Flying, 0, 0x77, {6, 0, 0}, {10, 0, 0}); // too soon after the first
     run(220);
     CHECK(traces[0] == 0 && traces[1] == 1 && projectiles[0] == 0 && projectiles[1] == 1);
     CHECK(r.c[1].core->health() == 75 && damage == 25 && harms == 0);
     r.c[0].core->send_fire(now_us(), {100, 0, 0}, {-1, 0, 0}); // forged origin
-    r.c[0].core->send_projectile({300, 0, 0}); // outside the owner's reach
+    r.c[0].core->send_projectile(2, ShotKind::Flying, 0, 0x77, {300, 0, 0}, {}); // outside the owner's reach
     run(120);
     CHECK(traces[1] == 1 && projectiles[1] == 1 && damage == 25);
     r.c[0].core->send_fire(now_us(), pos[0], {-1, 0, 0}); // a miss is visible too
     run(120);
     CHECK(traces[1] == 2 && damage == 25);
+    r.c[0].core->send_projectile(1, ShotKind::Exploded, 3, 0x77, {7, 0, 0}, {});
+    r.c[0].core->send_projectile(1, ShotKind::Exploded, 3, 0x77, {7, 0, 0}, {}); // a thing ends once
+    r.c[0].core->send_projectile(1, ShotKind::Ended, 0, 0x77, {7, 0, 0}, {});
+    run(150);
+    CHECK(bursts[1] == 1 && bursts[0] == 0 && last_burst.pid == 1 && last_burst.aux == 3 && last_burst.weapon == 0x77 && last_burst.shooter == r.c[0].core->id());
     pos[1] = {150, 0, 0}; run(350);
     r.c[0].core->send_fire(now_us(), pos[0], {0, 1, 0}); // too far to draw
     run(150);
@@ -848,7 +1075,7 @@ static void test_sync2() {
     run(850);
     CHECK(r.seen0() && !(r.seen0()->sample.flags & kFlagDead) && r.seen0()->detail == Detail{});
     const auto theirs = entity_id(r.c[1].core->id(), kMissionK0);
-    r.c[0].core->harm(theirs, 25, false);
+    r.c[0].core->harm(sid_of(*r.c[0].core, theirs), 25, false);
     run(250);
     CHECK(victim_harms == std::vector<int>{25});
     r.c[0].core->disconnect();
@@ -860,7 +1087,7 @@ static void test_sync2() {
     CHECK(r.seen0() && r.seen0()->name == "rejoined" && r.seen0()->detail == Detail{});
     CHECK(!r.seen(1, ped) && !r.seen(1, car));
     CHECK(r.c[0].core->id() == a && r.seen(0, theirs));
-    r.c[0].core->harm(theirs, 5, false);
+    r.c[0].core->harm(sid_of(*r.c[0].core, theirs), 5, false);
     run(250);
     CHECK((victim_harms == std::vector<int>{25, 5})); // totals belong to a session, not to a slot
     const ServerStats& st = r.finish();
@@ -983,7 +1210,7 @@ static void test_snapshot_wrap_and_expiry() {
     SealedRig r;
     r.join(3, 1);
     EntityRecord npc;
-    npc.id = entity_id(3, kMissionK0); npc.gen = 1;
+    npc.id = 2000; npc.gen = 1; npc.meta.owner = 3; npc.meta.k = kMissionK0;
     npc.has_meta = true; npc.meta.kind = Kind::Ped; npc.meta.model = 0x435;
     r.deliver(r.snapshot(UINT32_MAX - 1, 1, &npc, 1));
     const auto late = r.packet(r.snapshot(UINT32_MAX, 1, &npc, 1));
@@ -1000,7 +1227,7 @@ static void test_snapshot_wrap_and_expiry() {
 static void test_harm_after_many_replicas() {
     SealedRig r;
     constexpr uint16_t first_owner = 3;
-    auto id_at = [](int i) { return entity_id(first_owner + i / 16, kMissionK0 + i % 16); };
+    auto id_at = [](int i) { return static_cast<uint16_t>(kEntityBase + 100 + i); };
     uint16_t intro = 0;
     uint32_t snap = 0;
     for (int base = 0; base <= 512; base += 16) {
@@ -1010,6 +1237,7 @@ static void test_harm_after_many_replicas() {
         for (int i = 0; i < count; ++i) {
             EntityRecord& e = records[i];
             e.id = id_at(base + i); e.gen = 1; e.has_meta = true; e.meta.kind = Kind::Ped; e.meta.model = 0x435;
+            e.meta.owner = static_cast<uint16_t>(first_owner + (base + i) / 16); e.meta.k = static_cast<uint8_t>(kMissionK0 + (base + i) % 16);
         }
         r.deliver(r.snapshot(++snap, 1, records, static_cast<uint8_t>(count)));
     }
@@ -1385,7 +1613,7 @@ static void test_version_and_noise() {
     r.hold({0, 0, 0}, {10, 0, 0}, {}, 300);
     UdpSocket raw;
     CHECK(raw.open("127.0.0.1", 0));
-    uint8_t pkt[kHelloSize] = {static_cast<uint8_t>(kMagic & 0xFF), static_cast<uint8_t>(kMagic >> 8), 9, 1};
+    uint8_t pkt[kHelloSize] = {static_cast<uint8_t>(kMagic & 0xFF), static_cast<uint8_t>(kMagic >> 8), static_cast<uint8_t>(kProtocol + 1), 1};
     raw.send(pkt, sizeof pkt, r.sa);
     raw.send(pkt, 10, r.sa); // too short to be answered
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1495,10 +1723,7 @@ static void test_entities() {
     count[hi] = 1;
     meta[lo].model = 0xAA; meta[lo].model2 = 0xBB; meta[lo].seat = 1;
     run(400);
-    auto at = [&](int viewer, uint16_t id) -> const Replica* {
-        const auto& reps = r.c[viewer].core->replicas();
-        return id < reps.size() && reps[id].valid ? &reps[id] : nullptr;
-    };
+    auto at = [&](int viewer, auto id) -> const Replica* { return shown(*r.c[viewer].core, id); };
     for (int k = 0; k < 3; ++k) {
         const Replica* e = at(hi, entity_id(lo_id, k));
         CHECK(e && e->has_meta && e->meta.model == 0x1000 + static_cast<uint64_t>(k) && e->meta.kind == (k == 2 ? Kind::Vehicle : Kind::Ped));
@@ -1518,11 +1743,11 @@ static void test_entities() {
     run(1400);
     CHECK(at(hi, entity_id(lo_id, 0)) && !at(hi, entity_id(lo_id, 1)) && at(hi, entity_id(lo_id, 2)));
     // Index 0 is used again for something else: the viewer gets a new thing, not the old one moved.
-    uint8_t old_gen = at(hi, entity_id(lo_id, 0)) ? at(hi, entity_id(lo_id, 0))->gen : 0;
+    const uint16_t old_sid = sid_of(*r.c[hi].core, entity_id(lo_id, 0));
     list[lo][0].gen = 1; list[lo][0].model = 0x2000; list[lo][0].pos = {pos[lo].x + 30, 0, 0};
     run(300);
     const Replica* again = at(hi, entity_id(lo_id, 0));
-    CHECK(again && again->gen != old_gen && again->has_meta && again->meta.model == 0x2000 && std::fabs(again->sample.pos.x - list[lo][0].pos.x) < 0.02f);
+    CHECK(again && sid_of(*r.c[hi].core, entity_id(lo_id, 0)) != old_sid && !shown(*r.c[hi].core, old_sid) && again->has_meta && again->meta.model == 0x2000 && std::fabs(again->sample.pos.x - list[lo][0].pos.x) < 0.02f);
     // Something listed far from its owner is refused.
     list[lo][1] = list[lo][0];
     list[lo][1].k = 5; list[lo][1].pos = {pos[lo].x + 5000, 0, 0};
@@ -1928,6 +2153,7 @@ int main() {
     test_portmap();
     test_entities();
     test_missions();
+    test_ids_health_mission();
     test_mission_removals_under_budget();
     test_metadata_first_copy_lost();
     test_sync2_wire();

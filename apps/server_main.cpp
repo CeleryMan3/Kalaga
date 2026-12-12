@@ -4,6 +4,7 @@
 //                  [--open-port] [--check-router] [--close-port]
 //                  [--world FILE] [--ban-file FILE] [--script FILE.lua]... [--hit-damage N] [--respawn-ms N] [--max-street N]
 // --max-street: how many street pedestrians and vehicles one player's game may share (40; about 24 for a full 100-player server).
+// --car-minutes: how long a car stays where it stands after its owner has left the server (10; 0: it goes with its owner).
 // --open-port asks the home router to forward the port (NAT-PMP or UPnP) for as long as the
 // server runs, and prints the address friends connect to. --check-router only looks.
 // --close-port removes a forwarding that a run which died (a power cut) left on the router.
@@ -68,6 +69,7 @@ int main(int argc, char** argv) {
         else if (arg("--hit-damage")) cfg.hit_damage = std::atoi(argv[++i]);
         else if (arg("--respawn-ms")) cfg.respawn_ms = std::atoi(argv[++i]);
         else if (arg("--max-street")) cfg.max_street = std::atoi(argv[++i]);
+        else if (arg("--car-minutes")) cfg.orphan_car_s = std::max(0, std::atoi(argv[++i])) * 60;
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
     if (check_router) { // look, change nothing

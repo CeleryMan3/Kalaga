@@ -36,6 +36,15 @@
 // stopped it (the server has no map: a wall is only known to a game), and the server judges
 // a shot against the victim's posture. A reliable ChatResult answers every Chat.
 //
+// Protocol 9: the server gives out the ids of what players own (a record's id no longer says
+// whose it is: its description does, and the id stays with the thing when its owner changes).
+// A car has one id whether it is driven, left parked, driven off by someone else, or kept by
+// the server after its owner has gone. The health of a shared ped is the server's. Reliable
+// events travel in three lanes (session, combat, chat) that do not wait on each other. A
+// mission's state (running, its part and goal, a cutscene, how it ended) is the server's and
+// every client is told. Shots carry the weapon; projectiles have their own numbers, a
+// velocity and an end. Details carry more of a ped's posture and a vehicle's tilt.
+//
 // Sealed client messages carry the player's slot in clear after the header, so the
 // server finds the session by slot, not by address: a client whose address changes
 // (a NAT rebinding, Wi-Fi to mobile) just carries on.
@@ -52,22 +61,35 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 8;
+constexpr uint8_t kProtocol = 9;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
 constexpr size_t kMaxText = 120; // a line of text from the server, or a world variable's value
 constexpr size_t kHelloSize = 64; // padded so the Challenge reply is never larger than the request
 
-enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile };
-constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Projectile);
+enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission };
+constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Mission);
 // Hit: `other` shot `player`, whose health is now `value`. Text: a line for the player to read.
 // Var: the world variable `name` is now `text` (the time of day, the weather, whatever a script keeps).
-// Harm (to the owner only): the ped at the owner's index `player` lost `value` health in another
-// player's game (kHarmKill: it was killed there); `other` is harm_who(attacker, the owner's gen).
+// Harm (to the owner only): the ped at the owner's index `player` was hurt in another player's game
+// (`value` health, kHarmKill: killed there) and its health, which is the server's, is now `hp`;
+// `other` is harm_who(attacker, the owner's gen).
 // ChatResult (to the sender only): what became of its Chat number `other` (the low 16 bits): `value` is a ChatEnd.
-enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7 };
-constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::ChatResult);
+// Mission: the session's mission as the server has it: `player` whose game runs it (kNoLink: a
+// script's), `other` its number, `value` a MissionSt with kMissionCut, `damage` its part,
+// `name` its name, `text` what is to be done now.
+enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7, Mission = 8 };
+constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::Mission);
+// Reliable events travel in lanes, each with its own numbering and acknowledgment, so a burst
+// in one (chat) never holds up another (a hit, a join).
+enum : int { kLaneSession = 0, kLaneCombat = 1, kLaneChat = 2, kLanes = 3 };
+inline int lane_of(RelKind k) {
+    return k == RelKind::Hit || k == RelKind::Harm ? kLaneCombat : k == RelKind::Text || k == RelKind::ChatResult ? kLaneChat : kLaneSession;
+}
+// Over: it ended and the game did not say how.
+enum class MissionSt : uint8_t { None = 0, Running = 1, Passed = 2, Failed = 3, Over = 4 };
+constexpr uint8_t kMissionCut = 8; // with the state: the mission's game is showing a cutscene
 enum class ChatEnd : uint8_t { Sent = 0, TooFast = 1, Refused = 2, NoAnswer = 3 }; // NoAnswer: never sent, the client's own verdict
 constexpr uint8_t kHarmKill = 255;
 constexpr uint16_t kHarmKilled = 0xFFFF; // in a Harm message's total
@@ -85,7 +107,9 @@ constexpr uint8_t kFlagsOfOwned = kFlagTeleport | kFlagDead; // what a client ma
 constexpr uint8_t kFlagsInRecord = kFlagVehicle | kFlagTeleport | kFlagGone | kFlagDead;
 enum class Kind : uint8_t { Player = 0, Ped = 1, Vehicle = 2 };
 
-// Ids: players are their slot; what a player owns is kEntityBase + slot * kMaxOwned + its own index.
+// Ids: players are their slot. Everything else has an id the server gave it, from kEntityBase
+// up, which says nothing of whose it is: a thing's description (Meta) names its owner and the
+// owner's own index for it, and the id stays with the thing when either changes.
 constexpr uint16_t kEntityBase = 1024;
 constexpr int kMaxOwned = 64;
 // The last index is the car its owner last drove and left: heard from any player, not only
@@ -96,45 +120,60 @@ constexpr int kParkedK = kMaxOwned - 1;
 // any player and shown to all, so one player's mission is there for the others too.
 constexpr int kMissionK0 = 40;
 constexpr uint16_t kNoLink = 0xFFFF;
-inline bool is_entity(uint16_t id) { return id >= kEntityBase; }
-inline uint16_t entity_id(int owner, int k) { return static_cast<uint16_t>(kEntityBase + owner * kMaxOwned + k); }
-inline int owner_of(uint16_t id) { return (id - kEntityBase) / kMaxOwned; }
-inline int index_of(uint16_t id) { return (id - kEntityBase) % kMaxOwned; }
-inline bool is_parked(uint16_t id) { return is_entity(id) && index_of(id) == kParkedK; }
-inline bool is_mission(uint16_t id) { return is_entity(id) && index_of(id) >= kMissionK0 && index_of(id) < kParkedK; }
+inline bool is_entity(uint16_t id) { return id >= kEntityBase && id != kNoLink; }
+inline bool parked_k(int k) { return k == kParkedK; }
+inline bool mission_k(int k) { return k >= kMissionK0 && k < kParkedK; }
 
 // Ped bits travel together. Aim is yaw from +Y and pitch in degrees, only when aiming.
 enum : uint8_t { kPedAim = 1, kPedRagdoll = 2, kPedCover = 4, kPedArmed = 8 };
+// More of a ped's posture (`ped2`), each only what its game could tell.
+enum : uint8_t { kPedJump = 1, kPedClimb = 2, kPedFall = 4, kPedSwim = 8, kPedReload = 16, kPedChute = 32 };
 enum : uint8_t { kCarEngine = 1, kCarLights = 2, kCarSiren = 4, kCarHorn = 8, kCarDoors = 16 };
 constexpr uint8_t kDoorMask = 63; // up to four side doors, hood and trunk
 struct Detail {
     uint8_t ped = 0, yaw = 0;
     int8_t pitch = 0;
     uint8_t known = 0, on = 0, open = 0; // which car switches this game can read, which are on, which doors are open
+    uint8_t ped2 = 0;
+    uint32_t weapon = 0;                 // with kPedArmed: the weapon in hand, as the game names it (0: it did not say)
+    int8_t tilt_pitch = 0, tilt_roll = 0; // a vehicle's nose up and lean, in steps of 180/128 degrees
     bool operator==(const Detail&) const = default;
 };
-enum : uint8_t { kLookPaint = 1, kLookHealth = 2, kLookBroken = 4 };
+// kLookHealth alone is also how a ped's health travels: in its game's own points, kept by the server.
+enum : uint8_t { kLookPaint = 1, kLookHealth = 2, kLookBroken = 4, kLookTyres = 8, kLookWindows = 16 };
+constexpr uint16_t kMaxLookHealth = 10000;
 struct VehicleLook {
     uint8_t known = 0, broken = 0;
     uint32_t primary = 0, secondary = 0;
     uint16_t health = 0;
+    uint8_t tyres = 0, windows = 0; // burst tyres, windows that are gone: a bit each, up to eight
     bool operator==(const VehicleLook&) const = default;
 };
 
 // What a thing is, as far as another game needs to know to draw it. Sent with the first
 // record of an id, on every change, and every 2 s.
 //   Player:  model = the ped, model2 = the vehicle it sits in (0: on foot),
-//            link = the player whose vehicle that is (kNoLink: its own), seat = which seat.
+//            car = that vehicle's id (kNoLink: the server knows none), seat = which seat (0: the driver's).
+//            From a client, `car` is the car it says it is in: one it saw (a parked car, another
+//            player's), or kNoLink for one of its own game the server has not numbered yet.
 //   Vehicle: model = the vehicle, model2 = its driver's ped (0: empty).
-//   Ped:     model = the ped.
+//   Ped:     model = the ped; look.health = its health, kept by the server.
+//   Ped and Vehicle: owner = whose game has it (kNoLink: nobody's, the server keeps it where it
+//            stands), k = that game's index for it (which says what it is: street life, a
+//            mission's, the car a player left).
+// On the wire `car` and `owner` share two bytes, `seat` and `k` one.
 struct Meta {
     uint64_t model = 0, model2 = 0;
-    uint16_t link = kNoLink;
+    uint16_t car = kNoLink;
     uint8_t seat = 0;
+    uint16_t owner = kNoLink;
+    uint8_t k = 0;
     Kind kind = Kind::Player;
     VehicleLook look;
     bool operator==(const Meta&) const = default;
 };
+inline bool is_parked(const Meta& m) { return m.kind != Kind::Player && parked_k(m.k); }
+inline bool is_mission(const Meta& m) { return m.kind != Kind::Player && mission_k(m.k); }
 constexpr size_t kMetaSize = 8 + 8 + 2 + 1 + 1;
 
 struct ChallengeMsg { uint64_t nonce = 0, cookie = 0; uint8_t server_pub[32] = {}; };
@@ -159,7 +198,7 @@ struct StateMsg {
     uint32_t token = 0, seq = 0;
     uint64_t client_time = 0; // the client's own clock at send: echoed back for RTT
     uint64_t sample_time = 0; // when this state was sampled, in the client's estimate of server time
-    uint16_t rel_ack = 0;     // highest reliable message received in order
+    uint16_t rel_ack[kLanes] = {}; // per lane: the highest reliable message received in order
     Vec3 pos, vel;
     float heading = 0;
     uint8_t flags = 0;
@@ -173,6 +212,7 @@ struct SnapshotHeader {
     uint64_t echo_client_time = 0; // the newest State.client_time from this client (0: none)
     uint32_t hold_us = 0;          // how long the server held that State before this reply
     uint32_t ack_seq = 0;
+    uint16_t car = kNoLink;        // the server's id for the car this client drives, or the one it left
     uint8_t health = 0;            // this client's health as the server keeps it, 0..100 (0: dead)
     uint8_t you = 0;               // kYouAuthority: this client's game is the one that populates its street
     uint8_t life = 0;              // changes on respawn
@@ -213,7 +253,7 @@ struct EntitiesMsg {
     uint8_t count = 0;
     OwnedEntity e[kMaxEntitiesPerMsg];
 };
-struct ReliableMsg { uint16_t id = 0; RelKind kind = RelKind::PlayerJoined; uint16_t player = 0; std::string name; uint16_t other = 0; uint8_t value = 0; std::string text; uint8_t damage = 0, life = 0; };
+struct ReliableMsg { uint16_t id = 0; RelKind kind = RelKind::PlayerJoined; uint16_t player = 0; std::string name; uint16_t other = 0; uint8_t value = 0; std::string text; uint8_t damage = 0, life = 0; uint16_t hp = 0; };
 struct SetVarMsg { uint32_t token = 0; std::string key, value; };
 // What this client's game has done, in all, to the ped `id` (generation `gen` as its records
 // say): health taken, or kHarmKilled. A running total, so a repeat or a lost copy does no harm.
@@ -223,23 +263,34 @@ struct FireMsg {
     uint64_t view_time = 0; // server time of the picture the shooter aimed at
     Vec3 origin, dir;
     uint16_t reach_dm = 0; // decimetres to what the bullet hit in the shooter's game (0: it did not look)
+    uint32_t weapon = 0;   // as the game names it (0: not said): the other games fire the same
 };
+// C->S Mission: what this client's game says of the mission it runs. The server keeps one
+// mission for the session; whoever started it is heard until it ends.
+struct MissionMsg { uint32_t token = 0, seq = 0; uint8_t state = 0, stage = 0; std::string name, goal; };
 
 constexpr size_t kMaxChat = kMaxText - kMaxName - 2; // room in Text for the name and ": "
 struct ChatMsg { uint32_t token = 0, seq = 0; std::string_view text; };
+// A bullet (a ray: `dir` is its direction, `reach_dm` how far it went) or one step in the life
+// of a projectile (a thrown or launched thing, `pid` its shooter's number for it): where it
+// is and how fast (`dir` is its velocity, m/s), or where it ended, and with what explosion.
+enum class ShotKind : uint8_t { Bullet = 0, Flying = 1, Ended = 2, Exploded = 3 };
 struct Shot {
     uint16_t shooter = 0;
     uint8_t gen = 0;
+    ShotKind kind = ShotKind::Bullet;
+    uint8_t pid = 0, aux = 0; // aux: the explosion's type as the shooter's game names it
+    uint32_t weapon = 0;
     Vec3 origin, dir;
-    uint16_t reach_dm = 0; // decimetres; zero is a cosmetic projectile position (no ray)
+    uint16_t reach_dm = 0; // decimetres; a bullet's only
 };
-constexpr size_t kShotSize = 19;
-constexpr int kMaxShotsPerMsg = 60;
+constexpr size_t kShotSize = 26;
+constexpr int kMaxShotsPerMsg = 44;
 static_assert(kPrefix + 1 + kMaxShotsPerMsg * kShotSize + kSealOverhead <= kMaxDatagram);
 struct ShotsMsg { uint8_t count = 0; Shot shots[kMaxShotsPerMsg]; };
-struct ProjectileMsg { uint32_t token = 0, seq = 0; Vec3 pos; };
+struct ProjectileMsg { uint32_t token = 0, seq = 0; uint8_t pid = 0; ShotKind kind = ShotKind::Flying; uint8_t aux = 0; uint32_t weapon = 0; Vec3 pos, vel; };
 
-constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 1 + 1 + 1 + 1;
+constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 2 + 1 + 1 + 1 + 1;
 constexpr size_t kRecordSize = 20;
 constexpr size_t kMaxRecords = (kMaxDatagram - kSealOverhead - kSnapshotHeaderSize) / kRecordSize;
 
@@ -321,78 +372,109 @@ inline float read_heading(Reader& r, bool& has_detail) {
     has_detail = (h & 0x8000) != 0;
     return dq_heading(static_cast<uint16_t>((h & 0x7FFF) << 1));
 }
+// The first byte: the ped's four bits, then which parts follow: 16 the car's switches,
+// 32 more posture, 64 a tilt. A weapon follows whenever the ped is armed.
 inline size_t detail_size(const Detail& d) {
-    return 1u + ((d.ped & kPedAim) ? 2u : 0u) + (d.known ? 2u : 0u) + ((d.known & kCarDoors) ? 1u : 0u);
+    return 1u + ((d.ped & kPedAim) ? 2u : 0u) + ((d.ped & kPedArmed) ? 4u : 0u) + (d.known ? 2u : 0u) + ((d.known & kCarDoors) ? 1u : 0u) +
+           (d.ped2 ? 1u : 0u) + (d.tilt_pitch || d.tilt_roll ? 2u : 0u);
 }
 inline void put_detail(Writer& w, const Detail& d) {
-    w.u8(static_cast<uint8_t>(d.ped | (d.known ? 16 : 0)));
+    const bool tilt = d.tilt_pitch || d.tilt_roll;
+    w.u8(static_cast<uint8_t>((d.ped & 15) | (d.known ? 16 : 0) | (d.ped2 ? 32 : 0) | (tilt ? 64 : 0)));
     if (d.ped & kPedAim) { w.u8(d.yaw); w.u8(static_cast<uint8_t>(d.pitch)); }
+    if (d.ped & kPedArmed) w.u32(d.weapon);
     if (d.known) {
         w.u8(d.known); w.u8(d.on);
         if (d.known & kCarDoors) w.u8(d.open);
     }
+    if (d.ped2) w.u8(d.ped2);
+    if (tilt) { w.u8(static_cast<uint8_t>(d.tilt_pitch)); w.u8(static_cast<uint8_t>(d.tilt_roll)); }
 }
 inline bool get_detail(Reader& r, Detail& d) {
     uint8_t bits = r.u8();
-    if (bits & ~31) return false;
+    if (bits & 128) return false;
     d = {};
     d.ped = bits & 15;
     if (d.ped & kPedAim) {
         d.yaw = r.u8(); d.pitch = static_cast<int8_t>(r.u8());
         if (d.pitch < -90 || d.pitch > 90) return false;
     }
+    if (d.ped & kPedArmed) d.weapon = r.u32();
     if (bits & 16) {
         d.known = r.u8(); d.on = r.u8();
         if (!d.known || (d.known & ~31) || (d.on & ~(d.known & 15))) return false;
         if (d.known & kCarDoors) { d.open = r.u8(); if (d.open & ~kDoorMask) return false; }
     }
+    if (bits & 32) { d.ped2 = r.u8(); if (!d.ped2 || (d.ped2 & ~63)) return false; }
+    if (bits & 64) {
+        d.tilt_pitch = static_cast<int8_t>(r.u8()); d.tilt_roll = static_cast<int8_t>(r.u8());
+        if ((!d.tilt_pitch && !d.tilt_roll) || d.tilt_pitch == -128 || d.tilt_roll == -128) return false;
+    }
     return r.ok();
 }
+// What of a detail belongs to a ped, and what to a vehicle.
+inline bool ped_part(const Detail& d) { return d.ped || d.ped2 || d.yaw || d.pitch || d.weapon; }
+inline bool car_part(const Detail& d) { return d.known || d.on || d.open || d.tilt_pitch || d.tilt_roll; }
 inline size_t look_size(const VehicleLook& v) {
-    return 1u + ((v.known & kLookPaint) ? 8u : 0u) + ((v.known & kLookHealth) ? 2u : 0u) + ((v.known & kLookBroken) ? 1u : 0u);
+    return 1u + ((v.known & kLookPaint) ? 8u : 0u) + ((v.known & kLookHealth) ? 2u : 0u) + ((v.known & kLookBroken) ? 1u : 0u) +
+           ((v.known & kLookTyres) ? 1u : 0u) + ((v.known & kLookWindows) ? 1u : 0u);
 }
 inline void put_look(Writer& w, const VehicleLook& v) {
     w.u8(v.known);
     if (v.known & kLookPaint) { w.u32(v.primary); w.u32(v.secondary); }
     if (v.known & kLookHealth) w.u16(v.health);
     if (v.known & kLookBroken) w.u8(v.broken);
+    if (v.known & kLookTyres) w.u8(v.tyres);
+    if (v.known & kLookWindows) w.u8(v.windows);
 }
 inline bool get_look(Reader& r, VehicleLook& v) {
     v = {};
     v.known = r.u8();
-    if (v.known & ~7) return false;
+    if (v.known & ~31) return false;
     if (v.known & kLookPaint) { v.primary = r.u32(); v.secondary = r.u32(); if (!(v.primary || v.secondary)) return false; }
-    if (v.known & kLookHealth) { v.health = r.u16(); if (v.health > 1000) return false; }
+    if (v.known & kLookHealth) { v.health = r.u16(); if (v.health > kMaxLookHealth) return false; }
     if (v.known & kLookBroken) { v.broken = r.u8(); if (v.broken & ~kDoorMask) return false; }
+    if (v.known & kLookTyres) v.tyres = r.u8();
+    if (v.known & kLookWindows) v.windows = r.u8();
     return r.ok();
 }
 inline void put_meta(Writer& w, const Meta& m) {
-    w.u64(m.model); w.u64(m.model2); w.u16(m.link); w.u8(m.seat);
+    const bool player = m.kind == Kind::Player;
+    w.u64(m.model); w.u64(m.model2); w.u16(player ? m.car : m.owner); w.u8(player ? m.seat : m.k);
     w.u8(static_cast<uint8_t>(static_cast<uint8_t>(m.kind) | (m.look.known ? 128 : 0)));
     if (m.look.known) put_look(w, m.look);
 }
 inline bool get_meta(Reader& r, Meta& m) {
-    m.model = r.u64(); m.model2 = r.u64(); m.link = r.u16(); m.seat = r.u8();
+    m = {};
+    m.model = r.u64(); m.model2 = r.u64();
+    const uint16_t who = r.u16(); const uint8_t which = r.u8();
     uint8_t k = r.u8();
     if (!r.ok() || (k & 127) > static_cast<uint8_t>(Kind::Vehicle)) return false;
     m.kind = static_cast<Kind>(k & 127);
-    m.look = {};
-    return !(k & 128) || ((m.kind == Kind::Vehicle || (m.kind == Kind::Player && m.model2)) && get_look(r, m.look) && m.look.known);
+    if (m.kind == Kind::Player) { m.car = who; m.seat = which; if (m.seat > 15 || (m.car != kNoLink && !is_entity(m.car))) return false; }
+    else { m.owner = who; m.k = which; if (m.k >= kMaxOwned || (m.owner != kNoLink && m.owner >= kEntityBase)) return false; }
+    if (!(k & 128)) return true;
+    if (!get_look(r, m.look) || !m.look.known) return false;
+    if (m.kind == Kind::Ped) return m.look.known == kLookHealth;
+    return m.kind == Kind::Vehicle || m.model2 != 0;
 }
 
 // The sealed client messages: after the header and the slot (begin_client), the rest.
 inline size_t encode(const StateMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin_client(w, Msg::State, slot);
-    w.u32(m.token); w.u32(m.seq); w.u64(m.client_time); w.u64(m.sample_time); w.u16(m.rel_ack);
+    w.u32(m.token); w.u32(m.seq); w.u64(m.client_time); w.u64(m.sample_time);
+    for (uint16_t a : m.rel_ack) w.u16(a);
     w.f32(m.pos.x); w.f32(m.pos.y); w.f32(m.pos.z); put_vel(w, m.vel); w.u16(move_heading(m.heading, m.has_detail)); w.u8(m.flags);
-    w.u64(m.meta.model); w.u64(m.meta.model2); w.u16(m.meta.link); w.u8(m.meta.seat);
+    w.u64(m.meta.model); w.u64(m.meta.model2); w.u16(m.meta.car); w.u8(m.meta.seat);
     if (m.has_detail) { put_detail(w, m.detail); put_look(w, m.meta.look); }
     return w.size();
 }
 inline bool decode(StateMsg& m, Reader& r) {
-    m.token = r.u32(); m.seq = r.u32(); m.client_time = r.u64(); m.sample_time = r.u64(); m.rel_ack = r.u16();
+    m.token = r.u32(); m.seq = r.u32(); m.client_time = r.u64(); m.sample_time = r.u64();
+    for (uint16_t& a : m.rel_ack) a = r.u16();
     m.pos.x = r.f32(); m.pos.y = r.f32(); m.pos.z = r.f32(); m.vel = get_vel(r); m.heading = read_heading(r, m.has_detail); m.flags = r.u8();
-    m.meta.model = r.u64(); m.meta.model2 = r.u64(); m.meta.link = r.u16(); m.meta.seat = r.u8(); m.meta.kind = Kind::Player;
+    m.meta = {};
+    m.meta.model = r.u64(); m.meta.model2 = r.u64(); m.meta.car = r.u16(); m.meta.seat = r.u8(); m.meta.kind = Kind::Player;
     m.detail = {}; m.meta.look = {};
     if (m.has_detail && (!get_detail(r, m.detail) || !get_look(r, m.meta.look))) return false;
     return r.ok() && r.left() == 0;
@@ -435,11 +517,11 @@ inline bool decode(EntitiesMsg& m, Reader& r) {
 
 inline void encode(const SnapshotHeader& h, Writer& w) {
     begin(w, Msg::Snapshot);
-    w.u32(h.seq); w.u64(h.server_time); w.u64(h.echo_client_time); w.u32(h.hold_us); w.u32(h.ack_seq); w.u8(h.health); w.u8(h.you); w.u8(h.life); w.u8(h.count);
+    w.u32(h.seq); w.u64(h.server_time); w.u64(h.echo_client_time); w.u32(h.hold_us); w.u32(h.ack_seq); w.u16(h.car); w.u8(h.health); w.u8(h.you); w.u8(h.life); w.u8(h.count);
 }
 constexpr size_t kSnapshotCountOffset = kSnapshotHeaderSize - 1;
 inline bool decode(SnapshotHeader& h, Reader& r) {
-    h.seq = r.u32(); h.server_time = r.u64(); h.echo_client_time = r.u64(); h.hold_us = r.u32(); h.ack_seq = r.u32(); h.health = r.u8(); h.you = r.u8(); h.life = r.u8(); h.count = r.u8();
+    h.seq = r.u32(); h.server_time = r.u64(); h.echo_client_time = r.u64(); h.hold_us = r.u32(); h.ack_seq = r.u32(); h.car = r.u16(); h.health = r.u8(); h.you = r.u8(); h.life = r.u8(); h.count = r.u8();
     return r.ok() && r.left() >= static_cast<size_t>(h.count) * kRecordSize; // every record has at least its movement
 }
 inline void encode(const EntityRecord& e, Writer& w) {
@@ -462,36 +544,45 @@ inline bool decode(EntityRecord& e, Reader& r) {
     return r.ok();
 }
 
+// `id` counts within the lane of `kind` (lane_of).
 inline size_t encode_reliable(uint16_t id, RelKind kind, uint16_t player, std::string_view name, uint16_t other,
-                              uint8_t value, std::string_view text, uint8_t damage, uint8_t life, uint8_t* b, size_t cap) {
+                              uint8_t value, std::string_view text, uint8_t damage, uint8_t life, uint16_t hp, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin(w, Msg::Reliable); w.u16(id); w.u8(static_cast<uint8_t>(kind)); w.u16(player);
     w.u16(other); w.u8(value); w.str(name); w.str(text);
     if (kind == RelKind::Hit) { w.u8(damage); w.u8(life); }
+    else if (kind == RelKind::Harm) { w.u16(hp); w.u8(life); } // life: 1 when `hp` is the server's count, 0 when the ped's health was never said
+    else if (kind == RelKind::Mission) w.u8(damage);
     return w.size();
 }
 inline size_t encode(const ReliableMsg& m, uint8_t* b, size_t cap) {
-    return encode_reliable(m.id, m.kind, m.player, m.name, m.other, m.value, m.text, m.damage, m.life, b, cap);
+    return encode_reliable(m.id, m.kind, m.player, m.name, m.other, m.value, m.text, m.damage, m.life, m.hp, b, cap);
 }
 inline bool decode(ReliableMsg& m, Reader& r) {
     m.id = r.u16(); uint8_t k = r.u8(); m.player = r.u16(); m.other = r.u16(); m.value = r.u8(); m.name = r.str(kMaxName); m.text = r.str(kMaxText);
     if (!r.ok() || k < 1 || k > kLastRel) return false;
     m.kind = static_cast<RelKind>(k);
-    m.damage = m.life = 0;
+    m.damage = m.life = 0; m.hp = 0;
     if (m.kind == RelKind::Hit) {
         m.damage = r.u8(); m.life = r.u8();
         if (m.player >= kEntityBase || m.other >= kEntityBase || m.value > 100 || m.damage > 100 - m.value) return false;
+    } else if (m.kind == RelKind::Harm) {
+        m.hp = r.u16(); m.life = r.u8();
+        if (m.hp > kMaxLookHealth || m.life > 1) return false;
+    } else if (m.kind == RelKind::Mission) {
+        m.damage = r.u8();
+        if ((m.value & 7) > static_cast<uint8_t>(MissionSt::Over) || (m.value & ~(7 | kMissionCut))) return false;
     }
     return r.ok() && !r.left();
 }
 
 inline size_t encode(const FireMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin_client(w, Msg::Fire, slot); w.u32(m.token); w.u64(m.view_time);
-    w.f32(m.origin.x); w.f32(m.origin.y); w.f32(m.origin.z); w.f32(m.dir.x); w.f32(m.dir.y); w.f32(m.dir.z); w.u16(m.reach_dm);
+    w.f32(m.origin.x); w.f32(m.origin.y); w.f32(m.origin.z); w.f32(m.dir.x); w.f32(m.dir.y); w.f32(m.dir.z); w.u16(m.reach_dm); w.u32(m.weapon);
     return w.size();
 }
 inline bool decode(FireMsg& m, Reader& r) {
     m.token = r.u32(); m.view_time = r.u64();
-    m.origin.x = r.f32(); m.origin.y = r.f32(); m.origin.z = r.f32(); m.dir.x = r.f32(); m.dir.y = r.f32(); m.dir.z = r.f32(); m.reach_dm = r.u16();
+    m.origin.x = r.f32(); m.origin.y = r.f32(); m.origin.z = r.f32(); m.dir.x = r.f32(); m.dir.y = r.f32(); m.dir.z = r.f32(); m.reach_dm = r.u16(); m.weapon = r.u32();
     return r.ok() && r.left() == 0 && m.reach_dm <= 4000;
 }
 
@@ -499,9 +590,31 @@ inline bool world_pos(Vec3 p) {
     return p.finite() && std::fabs(p.x) <= kWorldXY && std::fabs(p.y) <= kWorldXY && std::fabs(p.z) <= kWorldZ;
 }
 inline bool valid_shot(const Shot& s) {
+    if (s.shooter >= kEntityBase || s.gen > 7 || !world_pos(s.origin) || !s.dir.finite()) return false;
     const float len2 = s.dir.length2();
-    return s.shooter < kEntityBase && s.gen <= 7 && world_pos(s.origin) && s.reach_dm <= 4000 &&
-           (s.reach_dm ? len2 >= 0.96f && len2 <= 1.04f : len2 == 0);
+    switch (s.kind) {
+    case ShotKind::Bullet: return s.reach_dm >= 1 && s.reach_dm <= 4000 && len2 >= 0.96f && len2 <= 1.04f && !s.pid && !s.aux;
+    case ShotKind::Flying: return !s.reach_dm && !s.aux && len2 <= 300.0f * 300.0f;
+    case ShotKind::Ended: return !s.reach_dm && !s.aux && len2 == 0;
+    case ShotKind::Exploded: return !s.reach_dm && len2 == 0;
+    }
+    return false;
+}
+inline void put_shot_body(Writer& w, ShotKind kind, uint8_t pid, uint8_t aux, uint32_t weapon, Vec3 at, Vec3 dir) {
+    w.u8(static_cast<uint8_t>(kind)); w.u8(pid); w.u8(aux); w.u32(weapon);
+    w.i24(q_xy(at.x)); w.i24(q_xy(at.y)); w.i16(q_z(at.z));
+    // A bullet's direction in ten-thousandths, a projectile's velocity in cm/s.
+    if (kind == ShotKind::Bullet) { w.i16(static_cast<int16_t>(std::lround(dir.x * 10000.0f))); w.i16(static_cast<int16_t>(std::lround(dir.y * 10000.0f))); w.i16(static_cast<int16_t>(std::lround(dir.z * 10000.0f))); }
+    else put_vel(w, dir);
+}
+inline bool get_shot_body(Reader& r, ShotKind& kind, uint8_t& pid, uint8_t& aux, uint32_t& weapon, Vec3& at, Vec3& dir) {
+    const uint8_t k = r.u8(); pid = r.u8(); aux = r.u8(); weapon = r.u32();
+    if (k > static_cast<uint8_t>(ShotKind::Exploded)) return false;
+    kind = static_cast<ShotKind>(k);
+    at.x = static_cast<float>(r.i24()) / 100.0f; at.y = static_cast<float>(r.i24()) / 100.0f; at.z = r.i16() / 50.0f;
+    if (kind == ShotKind::Bullet) { float x = r.i16() / 10000.0f, y = r.i16() / 10000.0f, z = r.i16() / 10000.0f; dir = {x, y, z}; }
+    else dir = get_vel(r);
+    return r.ok();
 }
 inline size_t encode(const ShotsMsg& m, uint8_t* b, size_t cap) {
     if (m.count == 0 || m.count > kMaxShotsPerMsg) return 0;
@@ -510,8 +623,7 @@ inline size_t encode(const ShotsMsg& m, uint8_t* b, size_t cap) {
         const Shot& s = m.shots[i];
         if (!valid_shot(s)) return 0;
         w.u16(s.shooter); w.u8(s.gen);
-        w.i24(q_xy(s.origin.x)); w.i24(q_xy(s.origin.y)); w.i16(q_z(s.origin.z));
-        put_vel(w, s.dir); w.u16(s.reach_dm);
+        put_shot_body(w, s.kind, s.pid, s.aux, s.weapon, s.origin, s.dir); w.u16(s.reach_dm);
     }
     return w.size();
 }
@@ -521,23 +633,26 @@ inline bool decode(ShotsMsg& m, Reader& r) {
     for (int i = 0; i < m.count; ++i) {
         Shot& s = m.shots[i];
         s.shooter = r.u16(); s.gen = r.u8();
-        s.origin.x = static_cast<float>(r.i24()) / 100.0f; s.origin.y = static_cast<float>(r.i24()) / 100.0f; s.origin.z = r.i16() / 50.0f;
-        s.dir = get_vel(r); s.reach_dm = r.u16();
+        if (!get_shot_body(r, s.kind, s.pid, s.aux, s.weapon, s.origin, s.dir)) return false;
+        s.reach_dm = r.u16();
         if (!valid_shot(s)) return false;
     }
     return r.ok();
 }
 
+inline bool valid_projectile(const ProjectileMsg& m) {
+    return m.seq && m.pid && m.kind != ShotKind::Bullet && world_pos(m.pos) && m.vel.finite() && m.vel.length2() <= 300.0f * 300.0f &&
+           (m.kind == ShotKind::Flying || m.vel.length2() == 0) && (m.kind == ShotKind::Exploded || !m.aux);
+}
 inline size_t encode(const ProjectileMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
-    if (!m.seq || !world_pos(m.pos)) return 0;
+    if (!valid_projectile(m)) return 0;
     Writer w(b, cap); begin_client(w, Msg::Projectile, slot); w.u32(m.token); w.u32(m.seq);
-    w.i24(q_xy(m.pos.x)); w.i24(q_xy(m.pos.y)); w.i16(q_z(m.pos.z));
+    put_shot_body(w, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel);
     return w.size();
 }
 inline bool decode(ProjectileMsg& m, Reader& r) {
     m.token = r.u32(); m.seq = r.u32();
-    m.pos.x = static_cast<float>(r.i24()) / 100.0f; m.pos.y = static_cast<float>(r.i24()) / 100.0f; m.pos.z = r.i16() / 50.0f;
-    return r.ok() && !r.left() && m.seq && world_pos(m.pos);
+    return get_shot_body(r, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel) && !r.left() && valid_projectile(m);
 }
 
 // A world variable's name: like a player's name. Its value: any printable text up to kMaxText.
@@ -580,7 +695,21 @@ inline size_t encode(const SetVarMsg& m, uint16_t slot, uint8_t* b, size_t cap) 
 inline bool decode(SetVarMsg& m, Reader& r) { m.token = r.u32(); m.key = r.str(kMaxName); m.value = r.str(kMaxText); return r.ok() && valid_name(m.key) && valid_value(m.value); }
 
 inline size_t encode(const HarmMsg& m, uint16_t slot, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, Msg::Harm, slot); w.u32(m.token); w.u16(m.id); w.u8(m.gen); w.u16(m.total); return w.size(); }
-inline bool decode(HarmMsg& m, Reader& r) { m.token = r.u32(); m.id = r.u16(); m.gen = r.u8(); m.total = r.u16(); return r.ok() && is_entity(m.id) && m.gen <= 7 && m.total != 0; }
+inline bool decode(HarmMsg& m, Reader& r) { m.token = r.u32(); m.id = r.u16(); m.gen = r.u8(); m.total = r.u16(); return r.ok() && !r.left() && is_entity(m.id) && m.gen <= 7 && m.total != 0; }
+
+inline bool valid_mission(const MissionMsg& m) {
+    return m.seq && (m.state & 7) <= static_cast<uint8_t>(MissionSt::Over) && !(m.state & ~(7 | kMissionCut)) &&
+           m.name.size() <= kMaxName && valid_value(m.name) && valid_value(m.goal);
+}
+inline size_t encode(const MissionMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
+    if (!valid_mission(m)) return 0;
+    Writer w(b, cap); begin_client(w, Msg::Mission, slot); w.u32(m.token); w.u32(m.seq); w.u8(m.state); w.u8(m.stage); w.str(m.name); w.str(m.goal);
+    return w.size();
+}
+inline bool decode(MissionMsg& m, Reader& r) {
+    m.token = r.u32(); m.seq = r.u32(); m.state = r.u8(); m.stage = r.u8(); m.name = r.str(kMaxName); m.goal = r.str(kMaxText);
+    return r.ok() && !r.left() && valid_mission(m);
+}
 
 inline size_t encode_token(Msg t, uint32_t token, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, t); w.u32(token); return w.size(); }
 // S->C Disconnect: the token and why.

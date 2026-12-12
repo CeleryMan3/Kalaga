@@ -8,6 +8,7 @@
 // ViceHook (MIT, (c) 2026 Ethan Aldrich); this is an independent, smaller
 // implementation with no fibers, no overlay and no plugin loader.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <cstring>
@@ -196,6 +197,44 @@ inline bool IS_PAINT_ITEM(uint32_t item) {
 }
 inline uint32_t PAINT_IN_SLOT(Entity v, uint32_t slot) { return invoke<uint32_t>(0x5F92584040AFFA8Bull, v, slot); }
 inline void FIT_PAINT(Entity v, uint32_t paint) { invoke<void>(0xF8D9720AB9633C40ull, v, paint, 0); }
+// Protocol 9. Ids and argument layouts are ViceHook's table for this build (and, where
+// named, what another mod calls); none has been seen working from this plugin yet, so each
+// is used only when the game has it (native_exists) and behind a switch in vicemp.ini.
+constexpr uint64_t kCutscenePlaying = 0x5729033625EDA6F2ull, kSetPlayerControl = 0xD9EE36D7A7D55161ull, kPlayerIndex = 0x26A8372BB81C7A4Full,
+                   kBoneCoords = 0xBF1794B1E83F8039ull, kModelDimensions = 0x2FAB58182347222Aull, kGetRotation = 0x3CD34B701F635079ull,
+                   kSetRotation = 0x0121BBE16337CEB2ull, kShootBullet = 0x389F90D37989AB34ull, kAddExplosion = 0x6256DACF8290A709ull,
+                   kExplosionInSphere = 0x27D3446F29D227B9ull, kTyreBurst = 0x0522993D57192214ull, kSetTyreBurst = 0x7EBEF0D1E7E88C8Dull,
+                   kWindowIntact = 0xC1FA4ED3F186EF59ull, kRemoveWindow = 0xEA0D220E8BA0EA5Dull, kPedJumping = 0xFF5F4068312543A6ull,
+                   kPedClimbing = 0xB74019DCAC1734B0ull, kPedFalling = 0x0E3B205C046D5EFDull, kPedSwimming = 0xED6A4B3D621CD89Cull,
+                   kPedReloading = 0x739BA6AEDB4EFF39ull, kParachuteState = 0x833686498630267Dull, kIntoCover = 0xC81A652A609A243Aull,
+                   kAimFromCover = 0x95CCFF1AC6674ED8ull, kTaskJump = 0xFB1F984EF51BF79Eull, kTaskClimb = 0xBCAEED0E7626033Dull;
+inline bool IS_CUTSCENE_PLAYING() { return flag(kCutscenePlaying); } // Modmee and Kerosene Multi read it in game
+// Takes the controls from the player, or gives them back (vise-menu: player index, on, flags 0).
+inline void SET_PLAYER_CONTROL(bool on) { invoke<void>(kSetPlayerControl, invoke<int>(kPlayerIndex), int(on), 0); }
+inline Vector3 GET_PED_BONE_COORDS(Entity ped, int bone) { return invoke<Vector3>(kBoneCoords, ped, bone, Vector3{}); }
+constexpr int kHeadBone = 31086; // SKEL_Head (vise-menu)
+// How far a model reaches above its origin. Two vectors come back, into buffers either layout fits (as Kerosene reads them).
+inline bool MODEL_TOP(uint64_t model, float& top) {
+    alignas(16) float lo[8] = {}, hi[8] = {};
+    invoke<void>(kModelDimensions, model, reinterpret_cast<uint64_t>(lo), reinterpret_cast<uint64_t>(hi));
+    top = hi[2];
+    return std::isfinite(top) && top > 0.2f && top < 3.0f && lo[2] < 0.0f && lo[2] > -3.0f;
+}
+inline Vector3 GET_ENTITY_ROTATION(Entity e) { return invoke<Vector3>(kGetRotation, e, 2); } // x nose up, y lean, z heading
+inline void SET_ENTITY_ROTATION(Entity e, Vector3 rot) { invoke<void>(kSetRotation, e, rot, 2, 1); }
+// A bullet of `weapon` that does no damage, fired for `owner`: seen and heard, nothing more.
+inline void SHOOT_BULLET(Vector3 from, Vector3 to, uint32_t weapon, Entity owner) { invoke<void>(kShootBullet, from, to, 0, 1, weapon, owner, 1, -1.0f, 1); }
+// ViceHook's menu calls it with type 2; `damage` 0 keeps it to sight and sound.
+inline void ADD_EXPLOSION(Vector3 at, int type, float damage) { invoke<void>(kAddExplosion, at, type, damage, 1, 0, 0.5f); }
+inline bool IS_EXPLOSION_IN_SPHERE(int type, Vector3 at, float radius) { return flag(kExplosionInSphere, type, at, radius); }
+inline bool TYRE_BURST(Entity v, int wheel) { return flag(kTyreBurst, v, wheel, 0); }
+inline void BURST_TYRE(Entity v, int wheel) { invoke<void>(kSetTyreBurst, v, wheel, 1, 1000.0f); }
+inline bool WINDOW_INTACT(Entity v, int window) { return flag(kWindowIntact, v, window); }
+inline void REMOVE_WINDOW(Entity v, int window) { invoke<void>(kRemoveWindow, v, window); }
+inline bool PED_STATE(uint64_t id, Entity ped) { return flag(id, ped); }
+inline int GET_PED_PARACHUTE_STATE(Entity ped) { return invoke<int>(kParachuteState, ped); }
+inline void TASK_JUMP(Entity ped) { invoke<void>(kTaskJump, ped, 0); }
+inline void TASK_CLIMB(Entity ped) { invoke<void>(kTaskClimb, ped, 0); }
 // The street. The density multipliers last one frame: stop calling them and the city comes back.
 inline void NO_STREET_POPULATION_THIS_FRAME() {
     for (uint64_t id : {0x20E10293D13ADD21ull, 0x5E3FC76785AA9EBCull, 0x03D84ECC9F9C8B14ull, 0x6F1E15F3E06E2BBBull}) invoke<void>(id, 0.0f);

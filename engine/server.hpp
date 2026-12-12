@@ -30,6 +30,7 @@ struct ServerConfig {
     int max_street = 40;            // street things taken from one player (0..40); fewer on big servers: each is replicated to everyone near
     bool mission_entities = true;   // what a mission of a player's game made is taken from any player (indices 40..62), not only the street's authority
     float entity_reach = 400.0f;    // metres: how far from its owner a shared entity may be (its parked car: anywhere)
+    int orphan_car_s = 600;         // seconds a car stays where it stands after its owner has left the server (0: it goes with its owner)
     // Health is the server's: a player starts with 100, a hit takes hit_damage (0: hits are
     // only reported), at 0 the player is dead for everyone until respawn_ms have passed and
     // its own game shows it alive again. Unhurt for regen_after_ms, it gains regen_per_s.

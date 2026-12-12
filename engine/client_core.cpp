@@ -83,6 +83,15 @@ void ClientCore::update(uint64_t now) {
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
             it = ++h.tries == 5 ? pending_harm_.erase(it) : std::next(it);
         }
+        if (mission_out_.used && (mission_out_.tries > 0 || (static_cast<MissionSt>(mission_out_.m.state & 7) == MissionSt::Running && now - mission_out_.sent_us >= 5'000'000)) &&
+            (!mission_out_.sent_us || now - mission_out_.sent_us >= 250'000)) {
+            if (mission_out_.tries > 0) --mission_out_.tries;
+            mission_out_.sent_us = now;
+            if (++mission_out_.m.seq == 0) ++mission_out_.m.seq; // every copy is newer: the last one said wins
+            mission_out_.m.token = token_;
+            uint8_t b[256];
+            send_sealed(b, encode(mission_out_.m, id_, b, sizeof b), kClientPrefix);
+        }
         for (auto it = asks_.begin(); it != asks_.end();) {
             Ask& a = it->second;
             if (now - a.sent_us < 250'000 && a.sent_us) { ++it; continue; }
@@ -134,11 +143,27 @@ void ClientCore::disconnect() {
 void ClientCore::send_state(uint64_t now, Vec3 pos, Vec3 vel, float heading, uint8_t flags, const Meta& meta, const Detail& detail) {
     if (state_ != St::Active) return;
     StateMsg m;
-    m.token = token_; m.seq = ++seq_; m.client_time = now; m.sample_time = server_time(now); m.rel_ack = rel_ack_;
+    m.token = token_; m.seq = ++seq_; m.client_time = now; m.sample_time = server_time(now);
+    for (int lane = 0; lane < kLanes; ++lane) m.rel_ack[lane] = rel_ack_[lane];
     m.pos = pos; m.vel = vel; m.heading = heading; m.flags = flags; m.meta = meta; m.detail = detail;
     m.has_detail = player_detail_.due(now, meta.model, meta.model2, static_cast<uint8_t>(flags & (kFlagDead | kFlagVehicle)), detail, meta.look);
-    uint8_t b[128];
+    uint8_t b[160];
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
+}
+
+void ClientCore::report_mission(MissionSt state, uint8_t stage, bool cutscene, const std::string& name, const std::string& goal) {
+    if (state_ != St::Active) return;
+    MissionMsg want;
+    want.state = static_cast<uint8_t>(static_cast<uint8_t>(state) | (cutscene && state == MissionSt::Running ? kMissionCut : 0));
+    want.stage = stage; want.name = !name.empty() && name.size() <= kMaxName && valid_value(name) ? name : std::string("mission");
+    want.goal = goal.substr(0, kMaxText);
+    if (!valid_value(want.goal)) want.goal.clear();
+    MissionMsg& have = mission_out_.m;
+    if (mission_out_.used && have.state == want.state && have.stage == want.stage && have.name == want.name && have.goal == want.goal) return;
+    if (!mission_out_.used && state != MissionSt::Running) return; // nothing of ours to end
+    want.seq = have.seq;
+    have = want;
+    mission_out_.used = true; mission_out_.tries = 3; mission_out_.sent_us = 0;
 }
 
 void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count) {
@@ -170,20 +195,22 @@ void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count)
     } while (at < count);
 }
 
-void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m) {
+void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, uint32_t weapon) {
     if (state_ != St::Active) return;
     FireMsg m;
-    m.token = token_; m.view_time = server_time(now); m.origin = origin; m.dir = dir;
+    m.token = token_; m.view_time = server_time(now); m.origin = origin; m.dir = dir; m.weapon = weapon;
     if (reach_m > 0 && std::isfinite(reach_m)) m.reach_dm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 10.0f), 1l, 4000l));
     uint8_t b[64];
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
 }
 
-void ClientCore::send_projectile(Vec3 pos) {
+void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32_t weapon, Vec3 pos, Vec3 vel) {
     if (!connected() || !world_pos(pos)) return;
     if (++projectile_seq_ == 0) ++projectile_seq_;
-    uint8_t b[32];
-    send_sealed(b, encode(ProjectileMsg{token_, projectile_seq_, pos}, id_, b, sizeof b), kClientPrefix);
+    ProjectileMsg m{token_, projectile_seq_, pid, kind, static_cast<uint8_t>(kind == ShotKind::Exploded ? aux : 0), weapon, pos, kind == ShotKind::Flying ? vel : Vec3{}};
+    if (m.vel.length2() > 290.0f * 290.0f || !m.vel.finite()) m.vel = {};
+    uint8_t b[64];
+    send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
 }
 
 Vec3 ClientCore::render_pos(const Replica& r, uint64_t now) const {
@@ -259,9 +286,9 @@ void ClientCore::on_packet(const uint8_t* data, size_t len, uint64_t now) {
             const Shot& s = m.shots[i];
             const Replica& who = replicas_[s.shooter];
             if (s.shooter == id_ || !who.joined || who.intro_ctr >= ctr || who.gen != s.gen) continue;
-            if (!s.reach_dm) {
-                if (who.projectile_ctr >= ctr) continue;
-                replicas_.make(s.shooter).projectile_ctr = ctr;
+            if (s.kind != ShotKind::Bullet) { // a projectile's steps in order: nothing older than what was shown, nothing after its end
+                if (s.kind == ShotKind::Flying && who.projectile_ctr >= ctr) continue;
+                if (ctr > who.projectile_ctr) replicas_.make(s.shooter).projectile_ctr = ctr;
             }
             on_shot_(s, now);
         }
@@ -286,13 +313,21 @@ void ClientCore::on_packet(const uint8_t* data, size_t len, uint64_t now) {
     }
 }
 
+void ClientCore::forget_key(uint16_t id, const Meta& m) {
+    if (m.kind == Kind::Player || m.owner == kNoLink) return;
+    auto it = owned_key_.find(static_cast<uint32_t>(m.owner) * kMaxOwned + m.k);
+    if (it != owned_key_.end() && it->second == id) owned_key_.erase(it);
+}
+
 // Empties a replica. `forget` also frees an owned entity's entry: only where the caller
 // holds no reference to it any more.
 void ClientCore::clear_replica(uint16_t id, bool forget) {
-    if (replicas_[id].valid) {
+    const Replica& old = replicas_[id];
+    if (old.valid) {
         auto it = std::find(live_.begin(), live_.end(), id);
         if (it != live_.end()) { *it = live_.back(); live_.pop_back(); }
     }
+    if (is_entity(id) && old.has_meta) forget_key(id, old.meta);
     if (forget && is_entity(id)) replicas_.owned_.erase(id);
     else replicas_.make(id) = Replica{};
 }
@@ -300,19 +335,20 @@ void ClientCore::clear_replica(uint16_t id, bool forget) {
 void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
     ReliableMsg m;
     if (!decode(m, r)) return;
-    // Applied in order. One that comes early (the server sends several at once, and a network
-    // may shuffle them) is kept until the ones before it are here, not asked for again.
-    const int ahead = static_cast<int16_t>(m.id - static_cast<uint16_t>(rel_ack_ + 1));
+    // Applied in order within its lane. One that comes early (the server sends several at
+    // once, and a network may shuffle them) is kept until the ones before it are here.
+    const int lane = lane_of(m.kind);
+    const int ahead = static_cast<int16_t>(m.id - static_cast<uint16_t>(rel_ack_[lane] + 1));
     if (ahead < 0 || ahead >= static_cast<int>(kRelHeld)) return;
     if (ahead > 0) {
-        Held& h = held_[m.id % kRelHeld];
+        Held& h = held_[lane][m.id % kRelHeld];
         if (!h.used || h.m.id != m.id) { h.used = true; h.ctr = ctr; h.m = std::move(m); }
         return;
     }
     apply_reliable(m, ctr);
     for (;;) {
-        Held& h = held_[static_cast<uint16_t>(rel_ack_ + 1) % kRelHeld];
-        if (!h.used || h.m.id != static_cast<uint16_t>(rel_ack_ + 1)) break;
+        Held& h = held_[lane][static_cast<uint16_t>(rel_ack_[lane] + 1) % kRelHeld];
+        if (!h.used || h.m.id != static_cast<uint16_t>(rel_ack_[lane] + 1)) break;
         h.used = false;
         const ReliableMsg next = std::move(h.m);
         apply_reliable(next, h.ctr);
@@ -320,7 +356,7 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
 }
 
 void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
-    rel_ack_ = m.id;
+    rel_ack_[lane_of(m.kind)] = m.id;
     if (m.kind == RelKind::Hit) {
         if (m.player == id_ && m.damage && on_damage_) {
             if (have_health_ && m.life == life_) on_damage_(life_, m.damage);
@@ -342,7 +378,17 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         return;
     }
     if (m.kind == RelKind::Harm) {
-        if (on_harm_ && m.player < kParkedK && m.value) on_harm_(m.player, static_cast<uint8_t>(m.other >> 12), m.other & 0x0FFF, m.value);
+        if (on_harm_ && m.player < kParkedK && m.value) on_harm_(m.player, static_cast<uint8_t>(m.other >> 12), m.other & 0x0FFF, m.value, m.life ? m.hp : -1);
+        return;
+    }
+    if (m.kind == RelKind::Mission) {
+        mission_.state = static_cast<MissionSt>(m.value & 7);
+        mission_.cutscene = (m.value & kMissionCut) != 0;
+        mission_.stage = m.damage; mission_.serial = m.other; mission_.owner = m.player;
+        mission_.name = m.name; mission_.goal = valid_value(m.text) ? m.text : std::string{};
+        // The server has another's mission, or ended ours: what we were saying is over.
+        if (mission_.owner != id_ || mission_.state != MissionSt::Running) { if (mission_out_.used && mission_out_.tries == 0) mission_out_.used = false; }
+        if (on_mission_) on_mission_(mission_);
         return;
     }
     if (m.kind == RelKind::Var) {
@@ -355,18 +401,21 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         return;
     }
     if (m.player >= kEntityBase) return;
-    // A leave also ends ownership of mission actors and parked cars, even if the
-    // snapshot with their tombstones was lost or the viewer is now out of range.
+    // A leave also ends what that player's game showed us (its street, its mission's actors),
+    // even if the snapshot with their tombstones was lost or we are out of range by now. The
+    // car it left stays: the server keeps it, and says so in its next description.
     if (m.kind == RelKind::PlayerLeft || replicas_[m.player].joined) {
-        for (int k = 0; k < kMaxOwned; ++k) {
-            const uint16_t id = entity_id(m.player, k);
-            replicas_.owned_.erase(id);
+        std::vector<uint16_t> theirs;
+        for (auto& [id, rep] : replicas_.owned_) {
+            if (!rep.has_meta || rep.meta.owner != m.player) continue;
+            if (is_parked(rep.meta) && m.kind == RelKind::PlayerLeft) { forget_key(id, rep.meta); rep.meta.owner = kNoLink; }
+            else theirs.push_back(id);
+        }
+        for (uint16_t id : theirs) {
+            clear_replica(id, true);
             harmed_.erase(id);
             pending_harm_.erase(id);
         }
-        live_.erase(std::remove_if(live_.begin(), live_.end(), [&](uint16_t id) {
-            return is_entity(id) && owner_of(id) == m.player;
-        }), live_.end());
     }
     clear_replica(m.player); // whoever had this slot before is not this player
     Replica& rep = replicas_.make(m.player);
@@ -388,6 +437,11 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     host_ = (h.you & kYouHost) != 0;
     if (have_health_ && life_ != h.life) player_detail_ = {};
     health_ = std::min<int>(h.health, 100); have_health_ = true; life_ = h.life;
+    my_car_ = is_entity(h.car) ? h.car : kNoLink;
+    // A car that stood and is now driven goes on under its id as its driver's car: nobody
+    // is told it has gone, so what stood here under that id is dropped.
+    auto driven = [this](uint16_t car) { if (is_entity(car) && replicas_[car].valid) clear_replica(car, true); };
+    driven(my_car_);
     if (pending_hit_damage_ && static_cast<int8_t>(life_ - pending_hit_life_) >= 0) {
         const int damage = pending_hit_damage_;
         pending_hit_damage_ = 0;
@@ -409,10 +463,9 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
 
     for (int i = 0; i < h.count; ++i) {
         const EntityRecord& e = records[i];
-        if (e.id == id_) continue;
-        const Replica& owner = replicas_[is_entity(e.id) ? static_cast<uint16_t>(owner_of(e.id)) : e.id];
-        if (!owner.joined || owner.intro_ctr >= ctr) continue; // not introduced yet, or this is from before the introduction
-        if (is_entity(e.id) && (e.flags & kFlagGone)) {
+        if (e.id == id_ || e.id == kNoLink) continue;
+        const bool ent = is_entity(e.id);
+        if (ent && (e.flags & kFlagGone)) {
             const Replica& old = replicas_[e.id];
             if (old.valid && old.gen == e.gen) clear_replica(e.id, true);
             auto harmed = harmed_.find(e.id);
@@ -422,23 +475,44 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
             }
             continue;
         }
+        if (ent) {
+            // An id says nothing of what it is: that comes with its description. Until one has
+            // arrived (the server says it twice, then every 2 s) the record waits.
+            const Replica& had = replicas_[e.id];
+            const bool same = had.gen == e.gen && (had.valid || had.joined);
+            if (e.has_meta ? e.meta.kind == Kind::Player : !(same && had.has_meta)) continue;
+            const uint16_t whose = e.has_meta ? e.meta.owner : had.meta.owner;
+            if (whose == id_) continue;
+            if (whose != kNoLink) {
+                const Replica& owner = replicas_[whose];
+                if (!owner.joined || owner.intro_ctr >= ctr) continue; // its owner is not introduced yet, or this is from before the introduction
+            }
+        } else {
+            const Replica& who = replicas_[e.id];
+            if (!who.joined || who.intro_ctr >= ctr || who.gen != e.gen) continue; // not introduced yet, or a late record of whoever had the slot before
+            if (e.has_meta && e.meta.kind != Kind::Player) continue;
+        }
         Replica& rep = replicas_.make(e.id);
-        if (is_entity(e.id)) {
-            if (rep.gen != e.gen || (!rep.valid && !rep.joined)) {
-                auto harmed = harmed_.find(e.id);
-                if (harmed != harmed_.end() && harmed->second.gen != e.gen) {
-                    harmed_.erase(harmed);
-                    pending_harm_.erase(e.id);
-                }
-                clear_replica(e.id); rep.gen = e.gen; rep.joined = true;
-            } // the id holds something new
-        } else if (!rep.joined || rep.gen != e.gen) {
-            continue; // not introduced yet, or a late record of whoever had the slot before
+        if (ent && (rep.gen != e.gen || (!rep.valid && !rep.joined))) { // the id holds something new
+            auto harmed = harmed_.find(e.id);
+            if (harmed != harmed_.end() && harmed->second.gen != e.gen) {
+                harmed_.erase(harmed);
+                pending_harm_.erase(e.id);
+            }
+            clear_replica(e.id); rep.gen = e.gen; rep.joined = true;
+        }
+        if (ent && e.has_meta && (!rep.has_meta || rep.meta.owner != e.meta.owner || rep.meta.k != e.meta.k)) {
+            if (rep.has_meta) forget_key(e.id, rep.meta); // it changed hands
+            if (e.meta.owner != kNoLink) owned_key_[static_cast<uint32_t>(e.meta.owner) * kMaxOwned + e.meta.k] = e.id;
         }
         if (e.has_meta) { rep.meta = e.meta; rep.has_meta = true; }
+        if (!ent && e.has_meta && e.meta.seat == 0) driven(e.meta.car);
         if (e.has_detail) rep.detail = e.detail;
         if (e.flags & kFlagDead) rep.detail = {};
-        if (!(e.flags & kFlagVehicle)) { rep.detail.known = rep.detail.on = rep.detail.open = 0; rep.meta.look = {}; }
+        if (!(e.flags & kFlagVehicle)) {
+            rep.detail.known = rep.detail.on = rep.detail.open = 0; rep.detail.tilt_pitch = rep.detail.tilt_roll = 0;
+            if (rep.meta.kind != Kind::Ped) rep.meta.look = {}; // (a ped's look is its health)
+        }
         MotionSample s;
         s.pos = e.pos; s.vel = e.vel; s.heading = e.heading; s.flags = e.flags;
         s.t_us = h.server_time - static_cast<uint64_t>(e.age_ms) * 1000;
