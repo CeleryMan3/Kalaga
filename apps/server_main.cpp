@@ -4,8 +4,12 @@
 //                  [--open-port] [--check-router] [--close-port]
 //                  [--world FILE] [--ban-file FILE] [--script FILE.lua]... [--hit-damage N] [--respawn-ms N] [--max-street N]
 //                  [--blast-damage N] [--blast-radius METRES] [--car-minutes N]
+//                  [--host-grace S] [--script-ms N]
 // --max-street: how many street pedestrians and vehicles one player's game may share (40; about 24 for a full 100-player server).
 // --car-minutes: how long a car stays where it stands after its owner has left the server (10; 0: it goes with its owner).
+// --kbps: the most one player is sent (the default suits a full server; 67 is the least that works at 60 Hz).
+// --host-grace: how many seconds a host may be away (a loading screen) before another takes over (20).
+// --script-ms: how long scripts may run in one tick (4); what is left over waits for the next.
 // --open-port asks the home router to forward the port (NAT-PMP or UPnP) for as long as the
 // server runs, and prints the address friends connect to. --check-router only looks.
 // --close-port removes a forwarding that a run which died (a power cut) left on the router.
@@ -21,6 +25,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <utility>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -70,6 +79,56 @@ static bool decimal(const char* name, const char* text, double lo, double hi, fl
     return true;
 }
 
+// The server's log lines are written by a thread of their own: a terminal that stands still
+// (Ctrl+S, a pipe nobody reads) must not stop the game for everyone. Until start() and after
+// stop() a line is written at once. The writer keeps what it needs alive itself: stuck in a
+// write, it is left behind at the end.
+class LogWriter {
+public:
+    void say(const std::string& line) {
+        {
+            std::lock_guard lock(s_->m);
+            if (s_->on) {
+                if (s_->lines.size() < 5000) s_->lines.push_back(line);
+                else ++s_->lost;
+                s_->cv.notify_one();
+                return;
+            }
+        }
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
+    }
+    void start() {
+        s_->on = true;
+        std::thread([s = s_] {
+            std::unique_lock lock(s->m);
+            while (s->on || !s->lines.empty()) {
+                if (s->lines.empty()) { s->cv.wait(lock); continue; }
+                std::deque<std::string> now;
+                now.swap(s->lines);
+                const unsigned long long lost = std::exchange(s->lost, 0);
+                lock.unlock();
+                for (const std::string& l : now) std::printf("%s\n", l.c_str());
+                if (lost) std::printf("(%llu lines were lost: this terminal stood still)\n", lost);
+                std::fflush(stdout);
+                lock.lock();
+            }
+            s->done = true;
+            s->cv.notify_all();
+        }).detach();
+    }
+    bool stop() { // what is left is written, for two seconds at most; false: the terminal still stands still
+        std::unique_lock lock(s_->m);
+        s_->on = false;
+        s_->cv.notify_all();
+        return s_->cv.wait_for(lock, std::chrono::seconds(2), [&] { return s_->done; });
+    }
+
+private:
+    struct State { std::mutex m; std::condition_variable cv; std::deque<std::string> lines; unsigned long long lost = 0; bool on = false, done = false; };
+    std::shared_ptr<State> s_ = std::make_shared<State>();
+};
+
 int main(int argc, char** argv) {
     mp::ServerConfig cfg;
     bool open_port = false, check_router = false, close_port = false;
@@ -99,6 +158,8 @@ int main(int argc, char** argv) {
         else if (arg("--blast-damage")) good = whole(0, 100, cfg.blast_damage);
         else if (arg("--blast-radius")) good = real(0, 100, cfg.blast_radius);
         else if (arg("--respawn-ms")) good = whole(0, 600'000, cfg.respawn_ms);
+        else if (arg("--host-grace")) good = whole(0, 3600, cfg.host_grace_s);
+        else if (arg("--script-ms")) good = whole(1, 100, cfg.script_budget_ms);
         else if (arg("--max-street")) good = whole(0, 1000, cfg.max_street);
         else if (arg("--car-minutes")) { long m = 0; good = whole(0, 24 * 60, m); cfg.orphan_car_s = static_cast<int>(m) * 60; }
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
@@ -120,7 +181,8 @@ int main(int argc, char** argv) {
         std::printf(told ? "asked the router to stop forwarding UDP port %u\n" : "no forwarding of UDP port %u is on record from an earlier run\n", cfg.port);
         return 0;
     }
-    cfg.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); std::fflush(stdout); };
+    LogWriter out;
+    cfg.log = [&out](const std::string& line) { out.say(line); };
     mp::Server server(cfg);
     const char* where = cfg.bind.empty() ? "every address (IPv4 and IPv6)" : cfg.bind.c_str();
     if (!server.start()) { std::fprintf(stderr, "not started: %s\n", server.error().c_str()); return 1; }
@@ -190,10 +252,13 @@ int main(int argc, char** argv) {
             if (pending.size() > 4096) pending.clear();
         }
     });
+    out.start();
     server.run(g_stop);
+    const bool heard = out.stop();
     console.join();
     if (renew.joinable()) renew.join();
     pm.close(); // the forwarding goes when the server does
+    if (!heard) ::_exit(0); // (the world is saved, run() saw to that; another line would wait for the terminal for ever)
     const mp::ServerStats& s = server.stats();
     auto t = s.tick_us;
     std::sort(t.begin(), t.end());

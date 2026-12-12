@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 
 // Counted in the vendored lstrlib.c: a pattern match cannot run on for ever inside one library call.
 long mp_match_steps = 0;
@@ -28,9 +29,12 @@ struct Script::Impl {
     static constexpr size_t kMaxMemory = 128u << 20;
     static constexpr int kHookEvery = 100'000, kBudget = 300; // 30 million instructions a call
     // Time too, for work done inside one library call (string.rep, upper, gsub on a huge string)
-    // that the instruction count cannot see: a tick is 16 ms, so a handler gets 50 (a script's
-    // first run, which sets everything up, 500).
-    static constexpr int64_t kHandlerUs = 50'000, kLoadUs = 500'000;
+    // that the instruction count cannot see: a tick is 16 ms, so a handler gets 20 at most
+    // (ServerConfig::script_handler_ms; a script's first run, `start` and `stop`, 500).
+    int64_t handler_us = 20'000;
+    static constexpr int64_t kLoadUs = 500'000;
+    std::map<std::string, ScriptCost, std::less<>> costs; // by event
+    std::string why; // the text a handler gave with its `false`
 
     static int64_t mono_us() {
         return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -195,6 +199,7 @@ struct Script::Impl {
         lua_pushboolean(L, self(L)->api.script_mark_set(id, kind, at, radius, label, lua_isnoneornil(L, 8) ? 0 : num(L, 8), lua_isnoneornil(L, 9) ? -1 : num(L, 9)));
         return 1;
     }
+    static int l_world_keep(lua_State* L) { lua_pushboolean(L, self(L)->api.script_world_keep(num(L, 1), lua_isnoneornil(L, 2) || lua_toboolean(L, 2))); return 1; }
     static int l_mark_clear(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mark_clear(num(L, 1))); return 1; }
     // A model is the game's own 64-bit name for it: an integer, or its hex digits as text ("0x...").
     static bool model(lua_State* L, int i, uint64_t& out) {
@@ -253,7 +258,7 @@ struct Script::Impl {
                                        {"ban", l_ban}, {"set_health", l_set_health}, {"kill", l_kill}, {"say", l_say}, {"tell", l_tell},
                                        {"set_var", l_set_var}, {"get_var", l_get_var}, {"save", l_save}, {"saved", l_saved}, {"now", l_now},
                                        {"mission_start", l_mission_start}, {"mission_stage", l_mission_stage}, {"mission_end", l_mission_end}, {"mission", l_mission},
-                                       {"set_world", l_set_world}, {"mark_set", l_mark_set}, {"mark_clear", l_mark_clear},
+                                       {"set_world", l_set_world}, {"world_keep", l_world_keep}, {"mark_set", l_mark_set}, {"mark_clear", l_mark_clear},
                                        {"thing_create", l_thing_create}, {"thing_remove", l_thing_remove}, {"things", l_things}};
         for (const luaL_Reg& f : fns) { lua_pushcfunction(L, f.func); lua_setglobal(L, f.name); }
         lua_sethook(L, hook, LUA_MASKCOUNT, kHookEvery);
@@ -261,7 +266,7 @@ struct Script::Impl {
     }
 
     // Calls the function on the stack top with `nargs` arguments under it... (function, args) -> nresults.
-    bool call(int nargs, int nresults, std::string& error, int64_t limit_us = kHandlerUs) {
+    bool call(int nargs, int nresults, std::string& error, int64_t limit_us) {
         const bool outer = !guarded;
         if (outer) { // one budget for a handler and all it sets off: a nested event (a handler that
                      // starts a mission, sets a health) leaves the count and the clock as they are
@@ -309,29 +314,51 @@ bool Script::load_file(const std::string& path, std::string& error) {
     return load_text(code, path, error);
 }
 
-int Script::emit(const char* event, std::initializer_list<ScriptArg> args) {
+int Script::emit(const char* event, const ScriptArg* args, size_t count) {
     lua_State* L = d_->L;
     if (!L) return 0;
     int top = lua_gettop(L), result = 0;
+    bool ran = false;
+    const int64_t t0 = Impl::mono_us();
+    const std::string_view name(event);
+    const bool slow = name == "start" || name == "stop";
+    if (!d_->guarded) d_->why.clear();
     lua_getfield(L, LUA_REGISTRYINDEX, "mp.handlers");
     if (lua_getfield(L, -1, event) == LUA_TTABLE) {
         int list = lua_gettop(L);
         lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, list));
         for (lua_Integer i = 1; i <= n; ++i) {
             lua_rawgeti(L, list, i);
-            for (const ScriptArg& a : args) {
+            for (size_t k = 0; k < count; ++k) {
+                const ScriptArg& a = args[k];
                 if (a.t == ScriptArg::T::Int) lua_pushinteger(L, a.i);
                 else if (a.t == ScriptArg::T::Str) lua_pushlstring(L, a.s.data(), a.s.size());
                 else lua_pushnil(L);
             }
             std::string error;
-            if (!d_->call(static_cast<int>(args.size()), 1, error)) { d_->api.script_log(std::string("script error in '") + event + "': " + error); continue; }
-            if (lua_isboolean(L, -1)) { if (!lua_toboolean(L, -1)) result = -1; else if (result == 0) result = 1; }
-            lua_pop(L, 1);
+            ran = true;
+            if (!d_->call(static_cast<int>(count), 2, error, slow ? Impl::kLoadUs : d_->handler_us)) { d_->api.script_log(std::string("script error in '") + event + "': " + error); continue; }
+            if (lua_isboolean(L, -2)) {
+                if (lua_toboolean(L, -2)) { if (result == 0) result = 1; }
+                else {
+                    result = -1;
+                    if (size_t len = 0; lua_type(L, -1) == LUA_TSTRING && d_->why.empty()) { const char* s = lua_tolstring(L, -1, &len); d_->why.assign(s, std::min<size_t>(len, 1024)); }
+                }
+            }
+            lua_pop(L, 2);
         }
     }
     lua_settop(L, top);
+    if (ran) {
+        auto it = d_->costs.find(name);
+        if (it == d_->costs.end()) it = d_->costs.emplace(std::string(name), ScriptCost{}).first;
+        const auto us = static_cast<uint64_t>(std::max<int64_t>(Impl::mono_us() - t0, 0));
+        it->second.calls++; it->second.total_us += us; it->second.max_us = std::max(it->second.max_us, us);
+    }
     return result;
 }
+const std::string& Script::why() const { return d_->why; }
+void Script::set_handler_limit(int ms) { d_->handler_us = static_cast<int64_t>(std::clamp(ms, 1, 1000)) * 1000; }
+std::vector<std::pair<std::string, ScriptCost>> Script::costs() const { return {d_->costs.begin(), d_->costs.end()}; }
 
 } // namespace mp

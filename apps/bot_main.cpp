@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
         if (!core.connected()) text_hooked = false;
         else if (!text_hooked) { text_hooked = true; core_p->set_text_hook([](const std::string& t) { std::printf("server: %s\n", t.c_str()); std::fflush(stdout); }); }
         if (core.connected() != was) { was = core.connected(); std::printf(was ? "connected as player %u\n" : "disconnected\n", core.id()); std::fflush(stdout); }
-        if (core.rejected()) { std::printf("rejected by the server: it is full, the name is taken, or the name is kept for another identity key\n"); return 1; }
+        if (core.rejected()) { std::printf("turned away: %s\n", core.refusal_line().c_str()); return 1; }
         if (core.server_protocol() && !warned) {
             warned = true;
             std::printf("the server speaks protocol %d, this bot %d: update the older one\n", core.server_protocol(), kProtocol);

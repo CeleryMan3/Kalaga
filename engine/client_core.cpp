@@ -94,11 +94,23 @@ void ClientCore::set_var(const std::string& key, const std::string& value) {
     if (a.value != value) a = Ask{value, 0, 0};
 }
 
-void ClientCore::send_use(int mark) {
-    if (state_ != St::Active || mark < 0 || mark >= kMaxMarks) return;
-    UseMsg m{token_, ++use_seq_, static_cast<uint16_t>(mark)};
-    uint8_t b[64];
-    for (int i = 0; i < 2; ++i) send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix); // twice: one press, one lost packet
+bool ClientCore::send_use(int mark) {
+    if (state_ != St::Active || using_.tries) return false;
+    const auto k = marks_.find(mark);
+    if (k == marks_.end() || k->second.kind != MarkKind::Use) return false;
+    if (++use_seq_ == 0) ++use_seq_;
+    using_ = {UseMsg{0, use_seq_, static_cast<uint16_t>(mark), k->second.gen}, kAskTries, 0};
+    return true;
+}
+
+void ClientCore::on_answer(Reader& r) {
+    AnswerMsg a;
+    if (!decode(a, r)) return;
+    if (a.what == Answered::Projectile) { std::erase_if(endings_, [&](const Ending& e) { return e.m.seq == a.seq; }); return; }
+    if (!using_.tries || using_.m.seq != a.seq) return; // answered already
+    const int mark = using_.m.mark;
+    using_.tries = 0;
+    if (on_use_) on_use_(mark, static_cast<UseEnd>(a.result));
 }
 
 void ClientCore::harm(uint16_t id, int amount, bool killed, Cause cause) {
@@ -118,8 +130,23 @@ void ClientCore::update(uint64_t now) {
     if (state_ == St::Active) {
         if (fire_again_us_ && now >= fire_again_us_) {
             uint8_t b[64];
-            if (fire_again_.token == token_) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix);
+            if (fire_again_.token == tok()) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix);
             fire_again_us_ = 0;
+        }
+        if (using_.tries && (!using_.sent_us || since(now, using_.sent_us) >= 100'000)) {
+            uint8_t b[64];
+            using_.m.token = tok(); using_.sent_us = now;
+            send_sealed(b, encode(using_.m, id_, b, sizeof b), kClientPrefix);
+            if (--using_.tries == 0 && on_use_) on_use_(using_.m.mark, UseEnd::NoAnswer);
+        }
+        for (size_t i = 0; i < endings_.size();) {
+            Ending& e = endings_[i];
+            if (e.sent_us && since(now, e.sent_us) < 100'000) { ++i; continue; }
+            if (e.tries-- <= 0) { endings_.erase(endings_.begin() + static_cast<long>(i)); continue; }
+            uint8_t b[64];
+            e.m.token = tok(); e.sent_us = now;
+            send_sealed(b, encode(e.m, id_, b, sizeof b), kClientPrefix);
+            ++i;
         }
         // Street life can stop being heard when we walk away. Use the local clock so a
         // lost snapshot, or a run of them, cannot put off the sweep.
@@ -132,16 +159,16 @@ void ClientCore::update(uint64_t now) {
         }
         if (chat_tries_ && (!chat_sent_us_ || since(now, chat_sent_us_) >= 100'000)) {
             uint8_t b[128];
-            send_sealed(b, encode(ChatMsg{token_, chat_seq_, chat_text_}, id_, b, sizeof b), kClientPrefix);
+            send_sealed(b, encode(ChatMsg{tok(), chat_seq_, chat_text_}, id_, b, sizeof b), kClientPrefix);
             chat_sent_us_ = now;
-            if (--chat_tries_ == 0 && on_chat_end_) on_chat_end_(ChatEnd::NoAnswer);
+            if (--chat_tries_ == 0 && on_chat_end_) on_chat_end_(ChatEnd::NoAnswer, 0);
         }
         for (auto it = pending_harm_.begin(); it != pending_harm_.end();) {
             const uint16_t id = *it;
             Harmed& h = harmed_.at(id);
             if (h.sent_us && since(now, h.sent_us) < 100'000) { ++it; continue; }
             h.sent_us = now;
-            HarmMsg m{token_, id, h.gen, h.total, h.cause};
+            HarmMsg m{tok(), id, h.gen, h.total, h.cause};
             uint8_t b[64];
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
             it = ++h.tries == 5 ? pending_harm_.erase(it) : std::next(it);
@@ -149,7 +176,7 @@ void ClientCore::update(uint64_t now) {
         if (ready_.r.kind != ClientKind::Unknown && (!ready_sent_us_ || since(now, ready_sent_us_) >= (ready_tries_ > 0 ? 500'000u : 15'000'000u))) {
             if (ready_tries_ > 0) --ready_tries_;
             ready_sent_us_ = now;
-            ready_.token = token_; ++ready_.seq;
+            ready_.token = tok(); ++ready_.seq;
             uint8_t b[96];
             send_sealed(b, encode(ready_, id_, b, sizeof b), kClientPrefix);
         }
@@ -163,7 +190,7 @@ void ClientCore::update(uint64_t now) {
             if (mission_out_.tries > 0) --mission_out_.tries;
             mission_out_.sent_us = now;
             if (++mission_out_.m.seq == 0) ++mission_out_.m.seq; // every copy is newer: the last one said wins
-            mission_out_.m.token = token_;
+            mission_out_.m.token = tok();
             uint8_t b[256];
             send_sealed(b, encode(mission_out_.m, id_, b, sizeof b), kClientPrefix);
         }
@@ -172,7 +199,7 @@ void ClientCore::update(uint64_t now) {
             if (since(now, a.sent_us) < 250'000 && a.sent_us) { ++it; continue; }
             if (a.tries >= 8) { it = asks_.erase(it); continue; } // refused, or lost eight times over
             a.tries++; a.sent_us = now;
-            SetVarMsg m{token_, it->first, a.value};
+            SetVarMsg m{tok(), it->first, a.value};
             uint8_t b[256];
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
             ++it;
@@ -218,9 +245,14 @@ void ClientCore::disconnect() {
 void ClientCore::send_state(uint64_t now, Vec3 pos, Vec3 vel, float heading, uint8_t flags, const Meta& meta, const Detail& detail) {
     if (state_ != St::Active) return;
     StateMsg m;
-    m.token = token_; m.seq = ++seq_; m.client_time = now; m.sample_time = server_time(now);
+    m.token = tok(); m.seq = ++seq_; m.client_time = now; m.sample_time = server_time(now);
     for (int lane = 0; lane < kLanes; ++lane) m.rel_ack[lane] = rel_ack_[lane];
     m.pos = pos; m.vel = vel; m.heading = heading; m.flags = flags; m.meta = meta; m.detail = detail;
+    // A passenger's seat is the server's to give (SnapshotHeader::seat): which one we say, and since when.
+    const bool rides = (flags & kFlagVehicle) && meta.seat && is_entity(meta.car);
+    if (const uint16_t car = rides ? meta.car : kNoLink; car != claim_car_ || (rides && meta.seat != claim_seat_)) {
+        claim_car_ = car; claim_seat_ = rides ? meta.seat : 0; claim_seq_ = seq_; told_seat_ = 0xFF;
+    }
     m.has_detail = player_detail_.due(now, meta.model, meta.model2, static_cast<uint8_t>(flags & (kFlagDead | kFlagVehicle)), detail, meta.look);
     uint8_t b[160];
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
@@ -254,7 +286,7 @@ void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count)
     bool pending = false;
     do { // an empty list is still said once
         EntitiesMsg m;
-        m.token = token_; m.sample_time = server_time(now);
+        m.token = tok(); m.sample_time = server_time(now);
         size_t used = kClientPrefix + 13 + kSealOverhead;
         while (at < count && m.count < kMaxEntitiesPerMsg) {
             if (!pending) {
@@ -278,10 +310,10 @@ void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count)
 void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, uint32_t weapon) {
     if (state_ != St::Active) return;
     FireMsg m;
-    m.token = token_; m.view_time = server_time(now); m.origin = origin; m.dir = dir; m.weapon = weapon;
+    m.token = tok(); m.view_time = server_time(now); m.origin = origin; m.dir = dir; m.weapon = weapon;
     if (reach_m > 0 && std::isfinite(reach_m)) m.reach_dm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 10.0f), 1l, 4000l));
     uint8_t b[64];
-    if (fire_again_us_ && fire_again_.token == token_) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix); // the shot before this one, its second time
+    if (fire_again_us_ && fire_again_.token == tok()) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix); // the shot before this one, its second time
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
     fire_again_ = m; fire_again_us_ = now + 20'000;
 }
@@ -289,8 +321,14 @@ void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, u
 void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32_t weapon, Vec3 pos, Vec3 vel) {
     if (!connected() || !world_pos(pos)) return;
     if (++projectile_seq_ == 0) ++projectile_seq_;
-    ProjectileMsg m{token_, projectile_seq_, pid, kind, static_cast<uint8_t>(kind == ShotKind::Exploded ? aux : 0), weapon, pos, kind == ShotKind::Flying ? vel : Vec3{}};
+    ProjectileMsg m{tok(), projectile_seq_, pid, kind, static_cast<uint8_t>(kind == ShotKind::Exploded ? aux : 0), weapon, pos, kind == ShotKind::Flying ? vel : Vec3{}};
     if (m.vel.length2() > 290.0f * 290.0f || !m.vel.finite()) m.vel = {};
+    if (!valid_projectile(m)) return;
+    if (is_end(kind)) { // goes out with the next update, and again until it is answered
+        if (endings_.size() >= 32) endings_.erase(endings_.begin());
+        endings_.push_back({m, kAskTries, 0});
+        return;
+    }
     uint8_t b[64];
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
 }
@@ -360,21 +398,32 @@ void ClientCore::on_packet(const uint8_t* data, size_t len, uint64_t now) {
         state_ = St::Active;
         break;
     }
-    case Msg::Reject: if (state_ == St::Connect) state_ = St::Rejected; break;
+    case Msg::Reject: {
+        if (state_ != St::Connect) break;
+        const uint8_t why = r.u8();
+        const std::string words = r.str(kMaxText);
+        if (r.ok() && why <= static_cast<uint8_t>(Refusal::Script)) { refusal_ = static_cast<Refusal>(why); if (printable(words, kMaxText)) refusal_words_ = words; }
+        state_ = St::Rejected;
+        break;
+    }
+    case Msg::Answer: if (state_ == St::Active) on_answer(r); break;
     case Msg::Snapshot: if (state_ == St::Active) on_snapshot(r, now, ctr); break;
     case Msg::Shots: {
         ShotsMsg m;
-        if (state_ != St::Active || !on_shot_ || !decode(m, r)) break;
+        std::vector<uint16_t> flew;
+        if (state_ != St::Active || !on_shot_ || ctr < epoch_ctr_ || !decode(m, r)) break; // (from before our last move between worlds: of the one we left)
         for (int i = 0; i < m.count; ++i) {
             const Shot& s = m.shots[i];
             const Replica& who = replicas_[s.shooter];
             if (s.shooter == id_ || !who.joined || who.intro_ctr >= ctr || who.gen != s.gen) continue;
-            if (s.kind != ShotKind::Bullet) { // a projectile's steps in order: nothing older than what was shown, nothing after its end
-                if (s.kind == ShotKind::Flying && who.projectile_ctr >= ctr) continue;
-                if (ctr > who.projectile_ctr) replicas_.make(s.shooter).projectile_ctr = ctr;
+            if (is_end(s.kind)) continue; // (those come as reliable events)
+            if (s.kind == ShotKind::Flying) { // a projectile's steps in order: nothing older than what was shown, nothing from before an end
+                if (who.projectile_ctr >= ctr) continue;
+                flew.push_back(s.shooter);
             }
             on_shot_(s, now);
         }
+        for (uint16_t who : flew) replicas_.make(who).projectile_ctr = ctr; // (after the packet: it may carry several of one player's)
         break;
     }
     case Msg::Reliable: if (state_ == St::Active) on_reliable(r, ctr); break;
@@ -449,24 +498,36 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
     }
 }
 
+bool ClientCore::over_a_second_old(const std::string& stamp) const {
+    uint32_t when = 0;
+    const auto [end, err] = std::from_chars(stamp.data(), stamp.data() + stamp.size(), when, 16);
+    return clock_ready_ && stamp.size() == 8 && err == std::errc{} && end == stamp.data() + 8 &&
+           static_cast<int32_t>(static_cast<uint32_t>(server_time(last_recv_us_) / 1000) - when) > 1000;
+}
+
 void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     rel_ack_[lane_of(m.kind)] = m.id;
     if (m.kind == RelKind::Hit) {
         // Only a marker: what we lost is in the snapshots (SnapshotHeader::hurt). It is of a
         // moment (`name`: when, server ms in hex): more than a second late it says nothing.
-        uint32_t when = 0;
-        const auto [end, err] = std::from_chars(m.name.data(), m.name.data() + m.name.size(), when, 16);
-        const bool stamped = clock_ready_ && m.name.size() == 8 && err == std::errc{} && end == m.name.data() + 8;
-        const bool late = stamped && static_cast<int32_t>(static_cast<uint32_t>(server_time(last_recv_us_) / 1000) - when) > 1000;
-        if (late) late_hits_++;
+        if (over_a_second_old(m.name)) late_hits_++;
         else if (on_hit_) on_hit_(m.other, m.player);
+        return;
+    }
+    if (m.kind == RelKind::ShotEnd) {
+        Shot s;
+        const Replica& who = replicas_[m.player];
+        if (m.player == id_ || m.value != epoch_ || !who.joined || who.gen != m.other || !get_shot_end(m, s)) return; // (value: our epoch when it was said: one of a world we have left is nothing to us)
+        if (ctr > who.projectile_ctr) replicas_.make(m.player).projectile_ctr = ctr; // no step sent before this is drawn any more
+        if (over_a_second_old(m.name) && s.kind == ShotKind::Exploded) { s.kind = ShotKind::Lost; s.aux = 0; } // too late to show: its marker only goes
+        if (on_shot_) on_shot_(s, last_recv_us_);
         return;
     }
     if (m.kind == RelKind::Text) { if (on_text_ && !m.text.empty() && printable(m.text, kMaxText)) on_text_(m.text); return; }
     if (m.kind == RelKind::ChatResult) {
         if (chat_tries_ && m.other == static_cast<uint16_t>(chat_seq_) && m.value <= static_cast<uint8_t>(ChatEnd::Refused)) {
             chat_tries_ = 0;
-            if (on_chat_end_) on_chat_end_(static_cast<ChatEnd>(m.value));
+            if (on_chat_end_) on_chat_end_(static_cast<ChatEnd>(m.value), m.player);
         }
         return;
     }
@@ -489,7 +550,7 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     if (m.kind == RelKind::Mark) {
         MarkView k;
         float x = 0, y = 0, z = 0, radius = 0;
-        k.kind = static_cast<MarkKind>(m.value); k.world = static_cast<uint8_t>(m.other); k.label = printable(m.name, kMaxText) ? m.name : std::string{};
+        k.kind = static_cast<MarkKind>(m.value); k.gen = m.hp; k.world = static_cast<uint8_t>(m.other); k.label = printable(m.name, kMaxText) ? m.name : std::string{};
         const char* p = m.text.c_str();
         const bool parsed = read_float(p, x) && read_float(p, y) && read_float(p, z) && read_float(p, radius);
         if (k.kind == MarkKind::None || !parsed || !world_pos({x, y, z}) || !std::isfinite(radius) || radius < 0) marks_.erase(m.player);
@@ -552,11 +613,21 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     health_ = std::min<int>(h.health, 100); have_health_ = true; life_ = h.life;
     const uint16_t mine = is_entity(h.car) ? h.car : kNoLink;
     if (mine != my_car_) { my_car_ = mine; if (on_car_) on_car_(mine); }
-    if (h.world != world_) { // another world: nothing that was shown is there
-        world_ = h.world;
+    if (h.epoch != epoch_ || h.world != world_) { // another world: nothing that was shown is there
+        world_ = h.world; epoch_ = h.epoch; epoch_ctr_ = ctr;
+        endings_.clear(); // what we threw is of the world we left
+        fire_again_us_ = 0;
+        claim_car_ = kNoLink;
+        if (using_.tries) { const int mark = using_.m.mark; using_.tries = 0; if (on_use_) on_use_(mark, UseEnd::NotNow); }
         const std::vector<uint16_t> shown = live_;
         for (uint16_t id : shown) { if (is_entity(id)) clear_replica(id, true); else hide_replica(id); }
         harmed_.clear(); pending_harm_.clear();
+    }
+    ride_ = is_entity(h.ride) ? h.ride : kNoLink; seat_ = ride_ == kNoLink ? 0 : h.seat;
+    // Only the answer to the seat we say now: the states in flight said another.
+    if (claim_car_ != kNoLink && ride_ == claim_car_ && static_cast<int32_t>(h.ack_seq - claim_seq_) >= 0 && seat_ != claim_seat_ && seat_ != told_seat_) {
+        told_seat_ = seat_;
+        if (on_seat_) on_seat_(ride_, seat_);
     }
     // A car that stood and is now driven goes on under its id as its driver's car: nobody
     // is told it has gone, so what stood here under that id is dropped.

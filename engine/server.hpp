@@ -18,7 +18,7 @@ struct ServerConfig {
     float cell_size = 128.0f;       // metres: the spatial grid
     float interest_radius = 400.0f; // players further than this are not replicated
     float interest_lookahead_s = 1.5f; // ...unless they close in this fast: shown early by how far they close in this time (up to a quarter of the radius)
-    int max_client_kbps = 800;      // outbound budget per client
+    int max_client_kbps = 800;      // outbound budget per client (at least min_client_kbps of the tick rate: 67 at 60 Hz)
     float max_speed = 120.0f;       // m/s: faster movement is refused
     int timeout_ms = 5000;
     std::string password;           // clients must know it to join (empty: open server)
@@ -40,6 +40,9 @@ struct ServerConfig {
     int max_street = 40;            // street things taken from one player (0..40); fewer on big servers: each is replicated to everyone near
     bool mission_entities = true;   // what a mission of a player's game made is taken from any player (indices 40..62), not only the street's authority
     float entity_reach = 400.0f;    // metres: how far from its owner a shared entity may be (its parked car: anywhere)
+    int host_grace_s = 20;          // seconds the session's host may be on a loading screen before another player's game takes over the clock and the weather
+    int script_budget_ms = 4;       // what scripts and admin commands may take of a tick; the rest waits for the next one
+    int script_handler_ms = 20;     // a script's handler that runs longer is stopped
     int away_hold_s = 120;          // seconds a player whose game is not running (a loading screen) keeps its mission's things and its parked car listed
     bool away_safe = true;          // ...and is not hit, unless it was being shot at when it stopped
     int autosave_s = 60;            // seconds between saves of the world while anyone is here
@@ -84,6 +87,11 @@ struct ServerStats {
     uint64_t save_tick_us = 0;  // what handing the last save to the saver cost the tick
     uint64_t seats_contested = 0; // states of a passenger in a seat another one has
     uint64_t harm_merged = 0, car_handovers = 0, vars_refused = 0; // harm reports folded into one per ped per tick; street cars taken over; host variables refused
+    uint64_t stale_epoch = 0;  // messages of a world their sender had been moved out of
+    uint64_t chat_missed = 0;  // lines of chat a player with too many waiting was not sent
+    uint64_t reached = 0;      // entries into an Area mark
+    uint64_t recv_cut = 0, flood_drops = 0; // reads stopped so the tick could come round; packets over a sender's limit, not opened
+    uint64_t script_us = 0, script_max_us = 0, script_behind = 0, shed_script = 0; // scripts and admin commands: time in all, the most in one tick, ticks that left some for the next, events let go
     int peak_players = 0, peak_entities = 0;
     // Where a tick's time goes, in microseconds summed over all ticks: packets in, the grid,
     // replication (interest and encoding), shots and the reliable lane, the socket flush.

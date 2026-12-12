@@ -39,6 +39,7 @@ struct MissionView {
 // A place a server script shows (messages.hpp: RelKind::Mark).
 struct MarkView {
     MarkKind kind = MarkKind::None;
+    uint16_t gen = 0; // which setting of that number this is
     uint8_t world = 0;
     Vec3 pos;
     float radius = 0;
@@ -102,7 +103,12 @@ public:
     using DamageFn = std::function<void(uint8_t life, int damage)>;
     using ShotFn = std::function<void(const Shot&, uint64_t)>;
     using TextFn = std::function<void(const std::string& text)>;
-    using ChatEndFn = std::function<void(ChatEnd how)>; // what became of the line given to send_chat
+    // What became of the line given to send_chat. Sent: the server took it; `missed` players were not sent it (their queues are full).
+    using ChatEndFn = std::function<void(ChatEnd how, int missed)>;
+    using UseEndFn = std::function<void(int mark, UseEnd how)>; // what became of a send_use
+    // The server put us in another seat of the car than the one we said (someone was heard in
+    // it first). Seat 0: it is full, and the others see us in no car. Told once for each seat we say.
+    using SeatFn = std::function<void(uint16_t car, uint8_t seat)>;
     using VarFn = std::function<void(const std::string& key, const std::string& value)>;
     // A ped this game owns (its index, its generation as we listed it) was hurt in `attacker`'s game: `amount` health,
     // kHarmKill: killed. `hp`: its health as the server now keeps it (-1: the server was never told its health).
@@ -135,7 +141,9 @@ public:
     void lose_next(int n) { lose_ = n; } // for tests: the next n packets sent are lost on the way
     // One step in the life of a thrown or launched thing: `pid` is this game's number for it
     // (1..255, not used again while the last eight are remembered), Flying with its velocity
-    // while it lasts, then once Ended or Exploded (`aux`: the explosion's type).
+    // while it lasts, then once Exploded (`aux`: the explosion's type; only if the game saw it
+    // blow up), Ended (it went without an explosion) or Lost (the game cannot tell). The end is
+    // said again until the server has answered, two seconds at most.
     void send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32_t weapon, Vec3 pos, Vec3 vel);
     // What this game says of the mission it runs (nothing while another's is running: the
     // server hears only whoever started the one it has). Said again until the server agrees.
@@ -154,10 +162,14 @@ public:
     // now and then; the server's `ready` command shows it.
     void report_ready(const Ready& r);
     // The player pressed the use key inside mark `mark` (a MarkKind::Use in this world).
-    void send_use(int mark);
+    // Said again until the server answers (two seconds at most); the answer comes through the
+    // use hook. False: not sent (no such mark, or the press before it has no answer yet).
+    bool send_use(int mark);
 
     bool connected() const { return state_ == St::Active; }
     bool rejected() const { return state_ == St::Rejected; }
+    Refusal refusal() const { return refusal_; }            // once rejected(): why,
+    std::string refusal_line() const { return refusal_words_.empty() ? refusal_text(refusal_) : refusal_words_; } // in words (a script's own, if it gave any)
     bool closed() const { return state_ == St::Closed; }
     bool wrong_server_key() const { return pin_failed_; }
     bool authority() const { return authority_; }           // this game populates its street; otherwise it shows another's
@@ -182,6 +194,9 @@ public:
     const MissionView& mission() const { return mission_; }
     const std::map<int, MarkView>& marks() const { return marks_; }  // all of them: show those of world()
     uint8_t world() const { return world_; }                // which of the server's worlds we are in
+    uint8_t epoch() const { return epoch_; }                // changes with every move between worlds
+    uint16_t ride() const { return ride_; }                 // the car the others see us in as a passenger (kNoLink: none),
+    uint8_t seat() const { return seat_; }                  // and the seat (0: that car was full)
     // The id of what `owner` lists at its index `k`, if it is shown here (kNoLink: it is not).
     uint16_t find_owned(uint16_t owner, int k) const {
         auto it = owned_key_.find(static_cast<uint32_t>(owner) * kMaxOwned + static_cast<uint32_t>(k));
@@ -202,6 +217,8 @@ public:
     void set_shot_hook(ShotFn fn) { on_shot_ = std::move(fn); }
     void set_text_hook(TextFn fn) { on_text_ = std::move(fn); }
     void set_chat_end_hook(ChatEndFn fn) { on_chat_end_ = std::move(fn); }
+    void set_use_hook(UseEndFn fn) { on_use_ = std::move(fn); }
+    void set_seat_hook(SeatFn fn) { on_seat_ = std::move(fn); }
     void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
     void set_mission_hook(MissionFn fn) { on_mission_ = std::move(fn); }
@@ -213,6 +230,9 @@ private:
     enum class St { Hello, Connect, Active, Rejected, Closed };
     void on_snapshot(Reader& r, uint64_t now, uint64_t ctr);
     void on_reliable(Reader& r, uint64_t ctr);
+    void on_answer(Reader& r);
+    uint32_t tok() const { return wire_token(token_, epoch_); } // what our messages carry
+    bool over_a_second_old(const std::string& stamp) const;     // a combat event's `name`: when it happened
     void send_sealed(const uint8_t* plain, size_t n, size_t prefix);
     int lose_ = 0;
     // How far past its sample time a replica is carried forward. A state is already a
@@ -236,6 +256,8 @@ private:
     ShotFn on_shot_;
     TextFn on_text_;
     ChatEndFn on_chat_end_;
+    UseEndFn on_use_;
+    SeatFn on_seat_;
     VarFn on_var_;
     HarmFn on_harm_;
     MissionFn on_mission_;
@@ -243,8 +265,18 @@ private:
     GivenFn on_given_;
     CarFn on_car_;
     std::map<int, MarkView> marks_;
-    uint8_t world_ = 0;
+    uint8_t world_ = 0, epoch_ = 0;
+    uint64_t epoch_ctr_ = 0; // the sealed packet that told us of this epoch
+    uint16_t ride_ = kNoLink, claim_car_ = kNoLink; // claim_: the passenger's seat we say we are in, since state claim_seq_
+    uint8_t seat_ = 0, claim_seat_ = 0, told_seat_ = 0xFF;
+    uint32_t claim_seq_ = 0;
+    Refusal refusal_ = Refusal::Unknown;
+    std::string refusal_words_;
     uint32_t use_seq_ = 0;
+    static constexpr int kAskTries = 20; // every 100 ms
+    struct Using { UseMsg m; int tries = 0; uint64_t sent_us = 0; } using_; // tries: left to go (0: nothing is asked)
+    struct Ending { ProjectileMsg m; int tries = 0; uint64_t sent_us = 0; };
+    std::vector<Ending> endings_; // projectiles that ended, the server not having answered yet
     ReadyMsg ready_;
     int ready_tries_ = 0;
     uint64_t ready_sent_us_ = 0;

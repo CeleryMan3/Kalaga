@@ -49,6 +49,12 @@
 // below its player has switched on, which the game has the natives for, which were lost to a
 // fault, and which have been seen to work. Being connected says none of that.
 //
+// Protocol 13: what must not be lost is answered. A use key press and a projectile's end are
+// said until the server's Answer, and the end reaches the others on the reliable combat lane.
+// A move to another world is a step both sides take: the snapshot says its number (epoch), a
+// client's messages carry the one they are of, and only those of the present one are heard.
+// A passenger is told the seat it was given. A refused Connect says why.
+//
 // Sealed client messages carry the player's slot in clear after the header, so the
 // server finds the session by slot, not by address: a client whose address changes
 // (a NAT rebinding, Wi-Fi to mobile) just carries on.
@@ -65,33 +71,37 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 12;
+constexpr uint8_t kProtocol = 13;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
 constexpr size_t kMaxText = 120; // a line of text from the server, or a world variable's value
 constexpr size_t kHelloSize = 64; // padded so the Challenge reply is never larger than the request
 
-enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission, Use, Ready };
-constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Ready);
+enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission, Use, Ready, Answer };
+constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Answer);
 // Hit: `other` shot `player`, whose health is now `value`. Text: a line for the player to read.
 // Var: the world variable `name` is now `text` (the time of day, the weather, whatever a script keeps).
 // Harm (to the owner only): the ped at the owner's index `player` was hurt in another player's game
 // (`value` health, kHarmKill: killed there) and its health, which is the server's, is now `hp`;
 // `other` is harm_who(attacker, the owner's gen).
-// ChatResult (to the sender only): what became of its Chat number `other` (the low 16 bits): `value` is a ChatEnd.
+// ChatResult (to the sender only): what became of its Chat number `other` (the low 16 bits): `value` is a ChatEnd,
+// `player` how many players were not sent it (their lines were too full). Sent says the server took it, not that it was read.
+// ShotEnd: a projectile of `player` (its generation `other`) has ended: `text` is the shot's
+// body (put_shot_body), `name` when, as a Hit's. It is on a reliable lane: what is in the air
+// is shown from unreliable packets, but that it blew up must not be lost with one.
 // Mission: the session's mission as the server has it: `player` whose game runs it (kNoLink: a
 // script's), `other` its number, `value` a MissionSt with kMissionCut, `damage` its part,
 // `name` its name, `text` what is to be done now.
 // Mark: a place a server script shows the players (a label, an area to reach or to use):
 // `player` its number, `value` a MarkKind (None: it is gone), `other` its world, `name` its
-// label, `text` "x y z radius".
+// label, `text` "x y z radius", `hp` which setting of that number this is (a use names it).
 // Given (to the owner only): another player took the street car this game lists at index
 // `player` (generation `value`): it goes on as that player's car, id `other`, held by slot
 // `hp`. The server no longer hears that entry: the game is to let its own copy go (or make it
 // the stand-in for id `other`), or there would be two cars.
-enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7, Mission = 8, Mark = 9, Given = 10 };
-constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::Given);
+enum class RelKind : uint8_t { PlayerJoined = 1, PlayerLeft = 2, Hit = 3, Text = 4, Var = 5, Harm = 6, ChatResult = 7, Mission = 8, Mark = 9, Given = 10, ShotEnd = 11 };
+constexpr uint8_t kLastRel = static_cast<uint8_t>(RelKind::ShotEnd);
 // Point: only shown. Area: a script hears who walks into it. Use: a script hears who presses the use key in it.
 enum class MarkKind : uint8_t { None = 0, Point = 1, Area = 2, Use = 3 };
 constexpr int kMaxMarks = 64;
@@ -104,12 +114,28 @@ enum class Cause : uint8_t { Unknown = 0, Bullet = 1, Blast = 2, Vehicle = 3, Me
 // in one (chat) never holds up another (a hit, a join).
 enum : int { kLaneSession = 0, kLaneCombat = 1, kLaneChat = 2, kLanes = 3 };
 inline int lane_of(RelKind k) {
-    return k == RelKind::Hit || k == RelKind::Harm ? kLaneCombat : k == RelKind::Text || k == RelKind::ChatResult ? kLaneChat : kLaneSession;
+    return k == RelKind::Hit || k == RelKind::Harm || k == RelKind::ShotEnd ? kLaneCombat : k == RelKind::Text || k == RelKind::ChatResult ? kLaneChat : kLaneSession;
 }
 // Over: it ended and the game did not say how.
 enum class MissionSt : uint8_t { None = 0, Running = 1, Passed = 2, Failed = 3, Over = 4 };
 constexpr uint8_t kMissionCut = 8; // with the state: the mission's game is showing a cutscene
 enum class ChatEnd : uint8_t { Sent = 0, TooFast = 1, Refused = 2, NoAnswer = 3 }; // NoAnswer: never sent, the client's own verdict
+// What the server answered to a use key (UseMsg). Gone: that mark is not there any more, or is
+// another by now. NotNow: the player is dead, loading or between worlds. Refused: a script said no.
+enum class UseEnd : uint8_t { Done = 0, Gone = 1, TooFar = 2, TooSoon = 3, NotNow = 4, Refused = 5, NoAnswer = 6 }; // NoAnswer: the client's own verdict
+// Why a Connect was refused. NameKept: its saved record is another key's. Script: a script turned it away (with a text).
+enum class Refusal : uint8_t { Unknown = 0, Full = 1, NameInUse = 2, NameKept = 3, TooMany = 4, Script = 5 };
+inline const char* refusal_text(Refusal r) {
+    switch (r) {
+    case Refusal::Full: return "the server is full";
+    case Refusal::NameInUse: return "someone with that name is playing";
+    case Refusal::NameKept: return "that name belongs to another player's key";
+    case Refusal::TooMany: return "too many players from this address";
+    case Refusal::Script: return "the server's script said no";
+    case Refusal::Unknown: break;
+    }
+    return "the server did not say why";
+}
 constexpr uint8_t kHarmKill = 255;
 constexpr uint16_t kHarmKilled = 0xFFFF; // in a Harm message's total
 inline uint16_t harm_who(int attacker, uint8_t owner_gen) { return static_cast<uint16_t>((attacker & 0x0FFF) | ((owner_gen & 15) << 12)); }
@@ -246,10 +272,18 @@ struct SnapshotHeader {
     uint8_t health = 0;            // this client's health as the server keeps it, 0..100 (0: dead)
     uint8_t you = 0;               // kYouAuthority: this client's game is the one that populates its street
     uint8_t life = 0;              // changes on respawn
+    uint8_t epoch = 0;             // how many times (mod 256) the server has moved this client to another world: see wire_token
+    uint16_t ride = kNoLink;       // the car this client sits in as a passenger, as everyone is shown it,
+    uint8_t seat = 0;              // and the seat it was given there (with a car: 0 means it was full, and it is in none)
     uint16_t hurt = 0;             // health this client lost to others in this life, in all (it wraps): the client takes what is new of it
     uint8_t count = 0;
 };
-// kYouHost: this client is the session's host (the lowest slot): its game's time and weather are everyone's.
+// Everything a client says carries its token, and in the token's top byte the epoch it knew
+// then: the server moved it to another world (a new epoch), and what it did before it heard
+// of that (a shot, a state, a list of its street) is of the world it was in, and is not heard in
+// the new one. Until a state of the new epoch comes it is shown nowhere and nothing hits it.
+inline uint32_t wire_token(uint32_t token, uint8_t epoch) { return token ^ (static_cast<uint32_t>(epoch) << 24); }
+// kYouHost: this client is the session's host: its game's time and weather are everyone's.
 enum : uint8_t { kYouAuthority = 1, kYouHost = 2 };
 struct EntityRecord {
     uint16_t id = 0;
@@ -289,8 +323,13 @@ struct SetVarMsg { uint32_t token = 0; std::string key, value; };
 // What this client's game has done, in all, to the ped `id` (generation `gen` as its records
 // say): health taken, or kHarmKilled. A running total, so a repeat or a lost copy does no harm.
 struct HarmMsg { uint32_t token = 0; uint16_t id = 0; uint8_t gen = 0; uint16_t total = 0; Cause cause = Cause::Unknown; };
-// C->S Use: the player pressed the use key inside mark `mark` (a MarkKind::Use).
-struct UseMsg { uint32_t token = 0, seq = 0; uint16_t mark = 0; };
+// C->S Use: the player pressed the use key inside mark `mark` (a MarkKind::Use), as it was set
+// the `gen`th time. Said again until the server's Answer; the same `seq` gets the same answer.
+struct UseMsg { uint32_t token = 0, seq = 0; uint16_t mark = 0, gen = 0; };
+// S->C Answer: what became of a Use (`result`: a UseEnd) or of a projectile's end (0: heard,
+// 1: not taken) that this client said as number `seq`.
+enum class Answered : uint8_t { Use = 1, Projectile = 2 };
+struct AnswerMsg { Answered what = Answered::Use; uint32_t seq = 0; uint8_t result = 0; };
 // What a client's game can do (Ready). A bit each, named by kAbleNames.
 enum : uint32_t {
     kAblePeds = 1u << 0, kAbleCars = 1u << 1, kAbleSeats = 1u << 2, kAbleEnterExit = 1u << 3, kAbleWalk = 1u << 4, kAblePostures = 1u << 5,
@@ -337,7 +376,10 @@ struct ChatMsg { uint32_t token = 0, seq = 0; std::string_view text; };
 // A bullet (a ray: `dir` is its direction, `reach_dm` how far it went) or one step in the life
 // of a projectile (a thrown or launched thing, `pid` its shooter's number for it): where it
 // is and how fast (`dir` is its velocity, m/s), or where it ended, and with what explosion.
-enum class ShotKind : uint8_t { Bullet = 0, Flying = 1, Ended = 2, Exploded = 3 };
+// Ended: it was picked up, sank, was taken away: no explosion. Lost: its game stopped seeing it
+// and cannot say whether it blew up: it is only taken off the others' screens, and hurts nobody.
+enum class ShotKind : uint8_t { Bullet = 0, Flying = 1, Ended = 2, Exploded = 3, Lost = 4 };
+inline bool is_end(ShotKind k) { return k >= ShotKind::Ended; }
 struct Shot {
     uint16_t shooter = 0;
     uint8_t gen = 0;
@@ -353,7 +395,7 @@ static_assert(kPrefix + 1 + kMaxShotsPerMsg * kShotSize + kSealOverhead <= kMaxD
 struct ShotsMsg { uint8_t count = 0; Shot shots[kMaxShotsPerMsg]; };
 struct ProjectileMsg { uint32_t token = 0, seq = 0; uint8_t pid = 0; ShotKind kind = ShotKind::Flying; uint8_t aux = 0; uint32_t weapon = 0; Vec3 pos, vel; };
 
-constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 2 + 1 + 1 + 1 + 1 + 2 + 1;
+constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 2 + 1 + 1 + 2 + 1 + 1 + 1 + 1 + 2 + 1;
 constexpr size_t kRecordSize = 20;
 constexpr size_t kMaxRecords = (kMaxDatagram - kSealOverhead - kSnapshotHeaderSize) / kRecordSize;
 
@@ -581,13 +623,18 @@ inline bool decode(EntitiesMsg& m, Reader& r) {
     return r.ok() && r.left() == 0;
 }
 
+// The least a server may be told to spend on a client per tick: a snapshot's header and one
+// record with everything that can follow it. With less, that record would never go out.
+constexpr size_t kMaxDetailSize = 1 + 2 + 4 + 2 + 1 + 1 + 1 + 2 + 1, kMaxLookSize = 1 + 8 + 2 + 1 + 1 + 1;
+constexpr size_t kMinTickBytes = kSealOverhead + kSnapshotHeaderSize + kRecordSize + kMetaSize + kMaxLookSize + kMaxDetailSize;
+constexpr int min_client_kbps(int tick_rate) { return static_cast<int>((kMinTickBytes * static_cast<size_t>(tick_rate) + 124) / 125); }
 inline void encode(const SnapshotHeader& h, Writer& w) {
     begin(w, Msg::Snapshot);
-    w.u32(h.seq); w.u64(h.server_time); w.u64(h.echo_client_time); w.u32(h.hold_us); w.u32(h.ack_seq); w.u16(h.car); w.u8(h.world); w.u8(h.health); w.u8(h.you); w.u8(h.life); w.u16(h.hurt); w.u8(h.count);
+    w.u32(h.seq); w.u64(h.server_time); w.u64(h.echo_client_time); w.u32(h.hold_us); w.u32(h.ack_seq); w.u16(h.car); w.u8(h.world); w.u8(h.epoch); w.u16(h.ride); w.u8(h.seat); w.u8(h.health); w.u8(h.you); w.u8(h.life); w.u16(h.hurt); w.u8(h.count);
 }
 constexpr size_t kSnapshotCountOffset = kSnapshotHeaderSize - 1;
 inline bool decode(SnapshotHeader& h, Reader& r) {
-    h.seq = r.u32(); h.server_time = r.u64(); h.echo_client_time = r.u64(); h.hold_us = r.u32(); h.ack_seq = r.u32(); h.car = r.u16(); h.world = r.u8(); h.health = r.u8(); h.you = r.u8(); h.life = r.u8(); h.hurt = r.u16(); h.count = r.u8();
+    h.seq = r.u32(); h.server_time = r.u64(); h.echo_client_time = r.u64(); h.hold_us = r.u32(); h.ack_seq = r.u32(); h.car = r.u16(); h.world = r.u8(); h.epoch = r.u8(); h.ride = r.u16(); h.seat = r.u8(); h.health = r.u8(); h.you = r.u8(); h.life = r.u8(); h.hurt = r.u16(); h.count = r.u8();
     return r.ok() && r.left() >= static_cast<size_t>(h.count) * kRecordSize; // every record has at least its movement
 }
 inline void encode(const EntityRecord& e, Writer& w) {
@@ -618,7 +665,7 @@ inline size_t encode_reliable(uint16_t id, RelKind kind, uint16_t player, std::s
     if (kind == RelKind::Hit) { w.u8(damage); w.u8(life); }
     else if (kind == RelKind::Harm) { w.u16(hp); w.u8(life); } // life: 1 when `hp` is the server's count, 0 when the ped's health was never said
     else if (kind == RelKind::Mission) w.u8(damage);
-    else if (kind == RelKind::Given) w.u16(hp); // the slot now holding it
+    else if (kind == RelKind::Given || kind == RelKind::Mark) w.u16(hp); // the slot now holding it; which setting of the mark
     return w.size();
 }
 inline size_t encode(const ReliableMsg& m, uint8_t* b, size_t cap) {
@@ -639,10 +686,13 @@ inline bool decode(ReliableMsg& m, Reader& r) {
         m.damage = r.u8();
         if ((m.value & 7) > static_cast<uint8_t>(MissionSt::Over) || (m.value & ~(7 | kMissionCut))) return false;
     } else if (m.kind == RelKind::Mark) {
+        m.hp = r.u16();
         if (m.player >= kMaxMarks || m.value > static_cast<uint8_t>(MarkKind::Use) || m.other > 255) return false;
     } else if (m.kind == RelKind::Given) {
         m.hp = r.u16();
         if (m.player >= kMissionK0 || !is_entity(m.other) || m.hp >= kEntityBase) return false;
+    } else if (m.kind == RelKind::ShotEnd) {
+        if (m.player >= kEntityBase || m.other > 7) return false;
     }
     return r.ok() && !r.left();
 }
@@ -667,7 +717,7 @@ inline bool valid_shot(const Shot& s) {
     switch (s.kind) {
     case ShotKind::Bullet: return s.reach_dm >= 1 && s.reach_dm <= 4000 && len2 >= 0.96f && len2 <= 1.04f && !s.pid && !s.aux;
     case ShotKind::Flying: return !s.reach_dm && !s.aux && len2 <= 300.0f * 300.0f;
-    case ShotKind::Ended: return !s.reach_dm && !s.aux && len2 == 0;
+    case ShotKind::Ended: case ShotKind::Lost: return !s.reach_dm && !s.aux && len2 == 0;
     case ShotKind::Exploded: return !s.reach_dm && len2 == 0;
     }
     return false;
@@ -681,12 +731,19 @@ inline void put_shot_body(Writer& w, ShotKind kind, uint8_t pid, uint8_t aux, ui
 }
 inline bool get_shot_body(Reader& r, ShotKind& kind, uint8_t& pid, uint8_t& aux, uint32_t& weapon, Vec3& at, Vec3& dir) {
     const uint8_t k = r.u8(); pid = r.u8(); aux = r.u8(); weapon = r.u32();
-    if (k > static_cast<uint8_t>(ShotKind::Exploded)) return false;
+    if (k > static_cast<uint8_t>(ShotKind::Lost)) return false;
     kind = static_cast<ShotKind>(k);
     at.x = static_cast<float>(r.i24()) / 100.0f; at.y = static_cast<float>(r.i24()) / 100.0f; at.z = r.i16() / 50.0f;
     if (kind == ShotKind::Bullet) { float x = r.i16() / 10000.0f, y = r.i16() / 10000.0f, z = r.i16() / 10000.0f; dir = {x, y, z}; }
     else dir = get_vel(r);
     return r.ok();
+}
+constexpr size_t kShotBody = 1 + 1 + 1 + 4 + 3 + 3 + 2 + 6;
+// The end of a projectile out of a ShotEnd's text.
+inline bool get_shot_end(const ReliableMsg& m, Shot& s) {
+    Reader r(reinterpret_cast<const uint8_t*>(m.text.data()), m.text.size());
+    s = {}; s.shooter = m.player; s.gen = static_cast<uint8_t>(m.other);
+    return get_shot_body(r, s.kind, s.pid, s.aux, s.weapon, s.origin, s.dir) && !r.left() && is_end(s.kind) && s.pid && valid_shot(s);
 }
 inline size_t encode(const ShotsMsg& m, uint8_t* b, size_t cap) {
     if (m.count == 0 || m.count > kMaxShotsPerMsg) return 0;
@@ -770,8 +827,13 @@ inline bool decode(SetVarMsg& m, Reader& r) { m.token = r.u32(); m.key = r.str(k
 
 inline size_t encode(const HarmMsg& m, uint16_t slot, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, Msg::Harm, slot); w.u32(m.token); w.u16(m.id); w.u8(m.gen); w.u16(m.total); w.u8(static_cast<uint8_t>(m.cause)); return w.size(); }
 inline bool decode(HarmMsg& m, Reader& r) { m.token = r.u32(); m.id = r.u16(); m.gen = r.u8(); m.total = r.u16(); const uint8_t why = r.u8(); m.cause = static_cast<Cause>(why); return r.ok() && !r.left() && is_entity(m.id) && m.gen <= 7 && m.total != 0 && why <= static_cast<uint8_t>(Cause::Melee); }
-inline size_t encode(const UseMsg& m, uint16_t slot, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, Msg::Use, slot); w.u32(m.token); w.u32(m.seq); w.u16(m.mark); return w.size(); }
-inline bool decode(UseMsg& m, Reader& r) { m.token = r.u32(); m.seq = r.u32(); m.mark = r.u16(); return r.ok() && !r.left() && m.seq && m.mark < kMaxMarks; }
+inline size_t encode(const UseMsg& m, uint16_t slot, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, Msg::Use, slot); w.u32(m.token); w.u32(m.seq); w.u16(m.mark); w.u16(m.gen); return w.size(); }
+inline bool decode(UseMsg& m, Reader& r) { m.token = r.u32(); m.seq = r.u32(); m.mark = r.u16(); m.gen = r.u16(); return r.ok() && !r.left() && m.seq && m.mark < kMaxMarks; }
+inline size_t encode(const AnswerMsg& m, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, Msg::Answer); w.u8(static_cast<uint8_t>(m.what)); w.u32(m.seq); w.u8(m.result); return w.size(); }
+inline bool decode(AnswerMsg& m, Reader& r) {
+    const uint8_t what = r.u8(); m.what = static_cast<Answered>(what); m.seq = r.u32(); m.result = r.u8();
+    return r.ok() && !r.left() && m.seq && (what == 1 ? m.result <= static_cast<uint8_t>(UseEnd::Refused) : what == 2 && m.result <= 1);
+}
 
 inline bool valid_mission(const MissionMsg& m) {
     return m.seq && (m.state & 7) <= static_cast<uint8_t>(MissionSt::Over) && !(m.state & ~(7 | kMissionCut)) &&
@@ -788,6 +850,8 @@ inline bool decode(MissionMsg& m, Reader& r) {
 }
 
 inline size_t encode_token(Msg t, uint32_t token, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, t); w.u32(token); return w.size(); }
+// S->C Reject (in place of Welcome): why, and in a script's own words if it gave any.
+inline size_t encode_reject(Refusal why, std::string_view text, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, Msg::Reject); w.u8(static_cast<uint8_t>(why)); w.str(text.substr(0, kMaxText)); return w.size(); }
 // S->C Disconnect: the token and why.
 inline size_t encode_bye(uint32_t token, Bye why, uint8_t* b, size_t cap) { Writer w(b, cap); begin(w, Msg::Disconnect); w.u32(token); w.u8(static_cast<uint8_t>(why)); return w.size(); }
 // A session only moves to a new address once that address has answered a PathCheck:

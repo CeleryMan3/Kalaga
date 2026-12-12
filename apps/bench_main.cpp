@@ -7,6 +7,12 @@
 //            --rtt-ms 20 --jitter-ms 2 --loss 0.1 --seed 42 --predict auto|accel|vel|none
 //            [--server IP:PORT]   (default: a server started inside this process)
 //            [--send-rate 60] [--tick-rate 60] [--out report.json]
+//            [--up-ms N] [--down-ms N]   each way's delay on its own, instead of half of --rtt-ms each:
+//                             a client works out the server's clock as if both ways took the same time
+//            [--mirror]       with those: every second player has them the other way round (the same
+//                             error on both ends cancels out; this is the case where it does not)
+//            [--script FILE]  the server runs this game mode: what it costs a tick
+//            [--flood 0]      this many packets a second of noise from a stranger
 //            [--burst-ms 0]   loss comes in bursts this long on average (0: each packet on its own)
 //            [--churn 0]      this many percent of the players leave and join again every minute
 //            [--shooters 0]   this many percent of the players fire twice a second at the nearest player
@@ -104,6 +110,7 @@ struct SimClient {
     int64_t clock_skew_us = 0; // this client's own clock is off by this much
     uint64_t next_send_us = 0;
     uint64_t connect_at_us = 0;
+    double up_us = 0, down_us = 0; // this player's link, each way
     uint64_t local(uint64_t true_now) const { return static_cast<uint64_t>(static_cast<int64_t>(true_now) + clock_skew_us); }
 };
 
@@ -114,7 +121,10 @@ struct Args {
     std::string scenario = "city", predict = "auto", server, out, send = "change";
     double burst_ms = 0, churn_pct = 0, shooters_pct = 0;
     bool busy = false, fixed_horizon = false, carjack = false;
-    int npcs = 0;
+    int npcs = 0, flood = 0;
+    double up_ms = -1, down_ms = -1; // <0: half of the rtt
+    bool mirror = false;
+    std::vector<std::string> scripts;
 };
 
 } // namespace
@@ -130,6 +140,11 @@ int main(int argc, char** argv) {
         else if (arg("--tick-rate")) a.tick_rate = std::atoi(argv[++i]);
         else if (arg("--rtt-ms")) a.rtt_ms = std::atof(argv[++i]);
         else if (arg("--jitter-ms")) a.jitter_ms = std::atof(argv[++i]);
+        else if (arg("--up-ms")) a.up_ms = std::max(0.0, std::atof(argv[++i]));
+        else if (arg("--down-ms")) a.down_ms = std::max(0.0, std::atof(argv[++i]));
+        else if (std::string(argv[i]) == "--mirror") a.mirror = true;
+        else if (arg("--script")) a.scripts.push_back(argv[++i]);
+        else if (arg("--flood")) a.flood = std::clamp(std::atoi(argv[++i]), 0, 1'000'000);
         else if (arg("--loss")) a.loss_pct = std::atof(argv[++i]);
         else if (arg("--seed")) a.seed = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--scenario")) a.scenario = argv[++i];
@@ -146,6 +161,10 @@ int main(int argc, char** argv) {
         else if (arg("--npcs")) a.npcs = std::clamp(std::atoi(argv[++i]), 0, kMissionK0);
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
+    if (a.up_ms < 0) a.up_ms = a.rtt_ms / 2;
+    if (a.down_ms < 0) a.down_ms = a.rtt_ms / 2;
+    a.rtt_ms = a.up_ms + a.down_ms;
+    if (!a.server.empty() && (!a.scripts.empty() || a.flood)) { std::fprintf(stderr, "--script and --flood are for the server in this process, not --server\n"); return 2; }
     Model model = a.predict == "none" ? Model::None : a.predict == "vel" ? Model::Velocity : a.predict == "accel" ? Model::Accel : Model::Auto;
     const bool crowd = a.scenario == "crowd";
     const float area = crowd ? 120.0f : 2000.0f; // side of the square everyone stays in
@@ -159,9 +178,10 @@ int main(int argc, char** argv) {
         ServerConfig sc;
         sc.bind = "127.0.0.1"; sc.port = 0; sc.tick_rate = a.tick_rate; sc.max_players = std::max(a.clients, 1);
         sc.send_on_change = a.send != "always";
+        sc.scripts = a.scripts;
         sc.hit_damage = 0; // shots are measured, nobody dies of them
         server = std::make_unique<Server>(sc);
-        if (!server->start()) { std::fprintf(stderr, "cannot start the server\n"); return 1; }
+        if (!server->start()) { std::fprintf(stderr, "cannot start the server: %s\n", server->error().c_str()); return 1; }
         parse_addr("127.0.0.1", server->port(), server_addr);
         server_thread = std::thread([&] { server->run(stop); });
     } else {
@@ -191,6 +211,8 @@ int main(int argc, char** argv) {
         if (!c->sock.open("127.0.0.1", 0)) { std::fprintf(stderr, "cannot open client socket %d\n", i); return 1; }
         c->clock_skew_us = static_cast<int64_t>((uni(rng) - 0.5f) * 20e6f); // up to +/-10 s wrong
         c->connect_at_us = start + static_cast<uint64_t>(i) * 5000;         // a connection storm, not all in one instant
+        c->up_us = (a.mirror && (i & 1) ? a.down_ms : a.up_ms) * 1000.0;
+        c->down_us = (a.mirror && (i & 1) ? a.up_ms : a.down_ms) * 1000.0;
         c->shooter = uni(rng) * 100.0f < static_cast<float>(a.shooters_pct);
         c->npcs.resize(static_cast<size_t>(a.npcs));
         c->npc_gen.assign(static_cast<size_t>(a.npcs), 0);
@@ -200,7 +222,7 @@ int main(int argc, char** argv) {
         }
         clients.push_back(std::move(c));
     }
-    const double half_rtt = a.rtt_ms * 500.0, jit = a.jitter_ms * 1000.0, loss = a.loss_pct / 100.0, burst_us = a.burst_ms * 1000.0;
+    const double jit = a.jitter_ms * 1000.0, loss = a.loss_pct / 100.0, burst_us = a.burst_ms * 1000.0;
     // A new session for client i: at the start, and again each time it leaves and comes back.
     auto make_core = [&](int i) {
         SimClient* raw = clients[static_cast<size_t>(i)].get();
@@ -208,10 +230,10 @@ int main(int argc, char** argv) {
         cc.name = "bot" + std::to_string(i);
         cc.model = model;
         cc.adaptive_horizon = !a.fixed_horizon;
-        raw->core = std::make_unique<ClientCore>(cc, rng(), [raw, &rng, &gauss, half_rtt, jit, loss, burst_us](const uint8_t* d, size_t n) {
+        raw->core = std::make_unique<ClientCore>(cc, rng(), [raw, &rng, &gauss, jit, loss, burst_us](const uint8_t* d, size_t n) {
             uint64_t t = now_us();
             if (raw->up.drop(t, loss, burst_us, rng)) return;
-            raw->out.push({t + static_cast<uint64_t>(half_rtt + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(d, d + n)});
+            raw->out.push({t + static_cast<uint64_t>(raw->up_us + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(d, d + n)});
         });
         raw->core->set_hit_hook([raw](uint16_t shooter, uint16_t) { if (shooter == raw->core->id()) raw->hits++; });
         raw->was_connected = false;
@@ -227,6 +249,7 @@ int main(int argc, char** argv) {
     Hist rejoin(0.001, 10000);                          // seconds from asking to join again to being in
     Hist clock_err(0.00001, 10000);                     // seconds: a client's idea of server time against the truth
     Hist handover(0.001, 5000);                         // seconds from getting into a street car to the server giving it
+    double clock_sum = 0;                               // and which way it is off, seconds
     uint64_t corrections = 0, handover_failed = 0;      // players drawn over half a metre from where their next sample put them
     uint64_t moving_looks = 0, underruns = 0;           // looks at a moving player; those past its newest sample's horizon (it stands still)
     uint64_t churns = 0, rejoin_failed = 0, shots_sent = 0, shot_hits = 0;
@@ -258,6 +281,27 @@ int main(int argc, char** argv) {
     for (int i = 0; i < a.clients; ++i) hook_records(i);
 
     // --- main loop: 1000 steps a second (truth and network), clients send at --send-rate ---
+    std::atomic<uint64_t> flooded{0};
+    std::thread flood;
+    if (a.flood) flood = std::thread([&] { // noise of the sizes our own packets have, from one stranger
+        UdpSocket sock;
+        if (!sock.open("127.0.0.1", 0)) return;
+        std::mt19937_64 noise(a.seed + 1);
+        uint8_t junk[256];
+        const uint64_t from = now_us();
+        for (uint64_t sent = 0; !stop;) {
+            const uint64_t due = (now_us() - from) * static_cast<uint64_t>(a.flood) / 1'000'000;
+            for (; sent < due; ++sent) {
+                for (size_t i = 0; i < sizeof junk; i += 8) { const uint64_t v = noise(); std::memcpy(junk + i, &v, 8); }
+                // As a sealed message of some player's would begin: the server has to look closer to know it is none.
+                junk[0] = kMagic & 0xFF; junk[1] = kMagic >> 8; junk[2] = kProtocol; junk[3] = static_cast<uint8_t>(Msg::State);
+                junk[4] = static_cast<uint8_t>(noise() % static_cast<uint64_t>(std::max(a.clients, 1))); junk[5] = 0;
+                sock.send(junk, 32 + noise() % 200, server_addr);
+            }
+            flooded = sent;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
     const uint64_t step_us = 1000;
     const float dt = static_cast<float>(step_us) * 1e-6f;
     const uint64_t end = measuring_from + static_cast<uint64_t>(a.duration) * 1'000'000;
@@ -322,7 +366,7 @@ int main(int argc, char** argv) {
             Addr from;
             for (int n; (n = c.sock.recv(buf, sizeof buf, from)) >= 0;) {
                 if (c.down.drop(now, loss, burst_us, rng)) continue;
-                c.in.push({now + static_cast<uint64_t>(half_rtt + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(buf, buf + n)});
+                c.in.push({now + static_cast<uint64_t>(c.down_us + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(buf, buf + n)});
             }
             while (!c.in.empty() && c.in.top().at <= now) {
                 c.core->on_packet(c.in.top().data.data(), c.in.top().data.size(), local);
@@ -451,7 +495,9 @@ int main(int argc, char** argv) {
                 uint64_t local = c.local(now);
                 const auto& reps = c.core->replicas();
                 std::fill(shown.begin(), shown.end(), 0);
-                clock_err.add(std::fabs(static_cast<double>(static_cast<int64_t>(c.core->server_time(local)) - static_cast<int64_t>(now))) * 1e-6);
+                const double off = static_cast<double>(static_cast<int64_t>(c.core->server_time(local)) - static_cast<int64_t>(now)) * 1e-6;
+                clock_err.add(std::fabs(off));
+                clock_sum += a.mirror && (i & 1) ? -off : off;
                 for (uint16_t id : c.core->live()) {
                     const Replica& r = reps[id];
                     const bool stale = local - r.updated_local_us > 1'000'000;
@@ -510,6 +556,7 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         stop = true;
         server_thread.join();
+        if (flood.joinable()) flood.join();
         ss = server->stats();
     }
     // Only the measured part of the run counts for tick times.
@@ -542,6 +589,13 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(ss.suppressed),
                     ss.records + ss.suppressed ? 100.0 * static_cast<double>(ss.suppressed) / static_cast<double>(ss.records + ss.suppressed) : 0.0);
     }
+    if (!a.scripts.empty())
+        std::printf("scripts             %.3f ms a tick on average, longest turn %.2f ms; %llu ticks left events for later, %llu events dropped\n",
+                    static_cast<double>(ss.script_us) / static_cast<double>(std::max<uint64_t>(ss.ticks, 1)) / 1000.0, static_cast<double>(ss.script_max_us) / 1000.0,
+                    static_cast<unsigned long long>(ss.script_behind), static_cast<unsigned long long>(ss.shed_script));
+    if (a.flood)
+        std::printf("noise               %llu packets from a stranger, %llu thrown away unopened\n", static_cast<unsigned long long>(flooded.load()), static_cast<unsigned long long>(ss.flood_drops));
+    std::printf("delay               %.1f ms up, %.1f ms down%s\n", a.up_ms, a.down_ms, a.mirror ? ", the other way round for every second player" : "");
     std::printf("measured rtt        %.1f ms mean over clients\n", connected ? rtt_sum / connected : 0.0);
     std::printf("state age at arrival ms  p50 %.1f  p95 %.1f  p99 %.1f\n", age.pct(0.5) * 1e3, age.pct(0.95) * 1e3, age.pct(0.99) * 1e3);
     std::printf("near-player update gap ms  p50 %.1f  p95 %.1f  p99 %.1f\n", near_gap.pct(0.5) * 1e3, near_gap.pct(0.95) * 1e3, near_gap.pct(0.99) * 1e3);
@@ -569,7 +623,9 @@ int main(int argc, char** argv) {
     const double per_min = pair_min > 0 ? static_cast<double>(corrections) / pair_min : 0.0, under_pct = moving_looks ? 100.0 * static_cast<double>(underruns) / static_cast<double>(moving_looks) : 0.0;
     std::printf("corrections         %.2f over 0.5 m per player watched per minute (%llu)\n", per_min, static_cast<unsigned long long>(corrections));
     std::printf("underruns           %.2f%% of %llu looks at a moving player were past what its newest sample foresees\n", under_pct, static_cast<unsigned long long>(moving_looks));
-    std::printf("clock error ms      p50 %.2f  p95 %.2f  p99 %.2f\n", clock_err.pct(0.5) * 1e3, clock_err.pct(0.95) * 1e3, clock_err.pct(0.99) * 1e3);
+    const double clock_mean = clock_err.n ? clock_sum / static_cast<double>(clock_err.n) * 1e3 : 0.0;
+    std::printf("clock error ms      p50 %.2f  p95 %.2f  p99 %.2f  (%+.2f on average; the two ways' difference explains %+.2f)\n", clock_err.pct(0.5) * 1e3, clock_err.pct(0.95) * 1e3, clock_err.pct(0.99) * 1e3,
+                clock_mean, (a.down_ms - a.up_ms) / -2.0);
     if (a.carjack)
         std::printf("car hand-over ms    p50 %.0f  p95 %.0f  p99 %.0f  (%llu given, %llu not within 2 s)\n", handover.pct(0.5) * 1e3, handover.pct(0.95) * 1e3, handover.pct(0.99) * 1e3,
                     static_cast<unsigned long long>(handover.n), static_cast<unsigned long long>(handover_failed));
@@ -597,12 +653,13 @@ int main(int argc, char** argv) {
                          "\"duration_s\":%d,\"tick_ms\":{\"p50\":%.3f,\"p99\":%.3f,\"max\":%.3f},\"late_ticks\":%llu,\"kbps_per_client\":%.1f,"
                          "\"state_age_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"near_gap_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
                          "\"err_walk_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"err_drive_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
-                         "\"late_steps_pct\":%.2f,\"coverage_pct\":%.2f,\"stale_pairs\":%llu,\"missing_pairs\":%llu,\"corrections_per_min\":%.3f,\"underrun_pct\":%.3f,\"clock_err_ms_p95\":%.3f,\"handover_ms_p95\":%.1f,\"valid\":%s}\n",
+                         "\"late_steps_pct\":%.2f,\"coverage_pct\":%.2f,\"stale_pairs\":%llu,\"missing_pairs\":%llu,\"corrections_per_min\":%.3f,\"underrun_pct\":%.3f,\"clock_err_ms_p95\":%.3f,\"clock_err_ms_mean\":%.3f,\"up_ms\":%.1f,\"down_ms\":%.1f,\"mirror\":%s,\"hit_pct\":%.1f,\"handover_ms_p95\":%.1f,\"valid\":%s}\n",
                          a.scenario.c_str(), a.clients, connected, a.rtt_ms, a.jitter_ms, a.loss_pct, a.predict.c_str(), static_cast<unsigned long long>(a.seed),
                          a.duration, tp(0.5), tp(0.99), tp(1.0), static_cast<unsigned long long>(ss.late_ticks), kbps, age.pct(0.5) * 1e3, age.pct(0.95) * 1e3,
                          age.pct(0.99) * 1e3, near_gap.pct(0.5) * 1e3, near_gap.pct(0.95) * 1e3, near_gap.pct(0.99) * 1e3, err_walk.pct(0.5) * 100,
                          err_walk.pct(0.95) * 100, err_walk.pct(0.99) * 100, err_drive.pct(0.5) * 100, err_drive.pct(0.95) * 100, err_drive.pct(0.99) * 100,
-                         late_pct, coverage, static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs), per_min, under_pct, clock_err.pct(0.95) * 1e3, handover.pct(0.95) * 1e3, gen_ok ? "true" : "false");
+                         late_pct, coverage, static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs), per_min, under_pct, clock_err.pct(0.95) * 1e3, clock_mean, a.up_ms, a.down_ms, a.mirror ? "true" : "false",
+                         shots_sent ? 100.0 * static_cast<double>(shot_hits) / static_cast<double>(shots_sent) : 0.0, handover.pct(0.95) * 1e3, gen_ok ? "true" : "false");
             std::fclose(f);
         }
     }

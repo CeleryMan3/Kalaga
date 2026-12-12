@@ -5,6 +5,7 @@
 #include "server.hpp"
 #include "udp.hpp"
 #include "world.hpp"
+#include "../native/logic.hpp"
 #include "../native/model_key.hpp"
 
 #include <algorithm>
@@ -653,7 +654,7 @@ static void test_away_worlds_marks() {
     // --- worlds ---
     r.server->command("world r1 5"); r.server->command("world r1 999"); r.server->command("world nobody 1");
     run(500);
-    CHECK(r.logged("r1 (player 1) is in world 5") == 1 && r.logged("world WHO 0-255") == 2 && b.world() == 5 && a.world() == 0);
+    CHECK(r.logged("r1 (player 1) goes to world 5") == 1 && r.logged("world WHO 0-255") == 2 && b.world() == 5 && a.world() == 0);
     // Gone for those it left, and they for it, but still in the session; the car it left stays where it stands.
     CHECK(!a.replicas()[1].valid && a.replicas()[1].joined && a.replicas()[1].name == "r1" && !b.replicas()[0].valid && b.replicas()[0].joined);
     CHECK(!r.seen(0, actor) && b.live().empty());
@@ -693,20 +694,20 @@ static void test_away_worlds_marks() {
     {
         std::ifstream in(wf);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 490.000") != std::string::npos && text.find("var time 13:00\n") != std::string::npos && text.find("ev.") == std::string::npos);
+        CHECK(text.find("mpworld 3\n") == 0 && text.find("player r0 490.000") != std::string::npos && text.find("var time 13:00\n") != std::string::npos && text.find("ev.") == std::string::npos);
         CHECK(text.size() > 6 && text.rfind("\nend 4\n") == text.size() - 7);
     }
     // A script turns a player away at the door; a late joiner is not told an old signal.
     r.rejoin(1, "bad");
     run(400);
-    CHECK(!r.c[1].core->connected() && r.c[1].core->closed() && r.c[1].core->bye() == Bye::Kicked);
+    CHECK(!r.c[1].core->connected() && r.c[1].core->rejected() && r.c[1].core->refusal() == Refusal::Script);
     r.rejoin(1, "late");
     std::vector<std::string> keys;
     r.c[1].core->set_var_hook([&](const std::string& k, const std::string&) { keys.push_back(k); });
     run(500);
     CHECK(r.c[1].core->connected() && keys == std::vector<std::string>{"time"} && r.c[1].core->marks().size() == 2 && r.c[1].core->world() == 0);
     const ServerStats& st = r.finish();
-    CHECK(st.saves >= 2 && st.harms == 3 && st.harm_refused >= 4 && st.uses == 1 && st.kicks == 1);
+    CHECK(st.saves >= 2 && st.harms == 3 && st.harm_refused >= 4 && st.uses == 1 && st.kicks == 0 && st.rejected == 1);
 
     // --- a world file that was cut short, one that is not ours, one that cannot be read ---
     {
@@ -718,8 +719,6 @@ static void test_away_worlds_marks() {
         { std::ofstream out(wf, std::ios::trunc); out << text.substr(0, text.size() - 9); } // its last line and a little more are missing
         World cut;
         CHECK(cut.load(wf) == World::Load::Cut && cut.players.count("r0"));
-        std::ifstream kept(wf + ".cut");
-        CHECK(kept.good());
         { std::ofstream out(wf, std::ios::trunc); out << "mpworld 1\nvar a b\n"; } // the older kind had no last line
         World old;
         CHECK(old.load(wf) == World::Load::Ok && old.vars.count("a"));
@@ -729,7 +728,7 @@ static void test_away_worlds_marks() {
         sc.bind = "127.0.0.1"; sc.port = 0; sc.world_file = "/proc/1/mem"; // there, and not to be read
         Server s(sc);
         CHECK(!s.start() && s.error().find("not") != std::string::npos);
-        std::remove(wf.c_str()); std::remove((wf + ".cut").c_str());
+        std::remove(wf.c_str());
     }
 }
 
@@ -1108,7 +1107,7 @@ static void test_blast() {
 
 // A full snapshot must not retire a removal that did not fit in it.
 static void test_mission_removals_under_budget() {
-    Rig r(5000, [](ServerConfig& c) { c.max_client_kbps = 64; });
+    Rig r(5000, [](ServerConfig& c) { c.max_client_kbps = min_client_kbps(c.tick_rate); });
     constexpr int n = 20;
     OwnedEntity list[n];
     for (int i = 0; i < n; ++i) {
@@ -1168,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 12);
+    CHECK(kProtocol == 13);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -1418,7 +1417,7 @@ static void test_sync2() {
     run(150);
     CHECK(traces[1] == 2);
     std::vector<ChatEnd> ends; // the sender is told what became of every line
-    r.c[0].core->set_chat_end_hook([&](ChatEnd how) { ends.push_back(how); });
+    r.c[0].core->set_chat_end_hook([&](ChatEnd how, int) { ends.push_back(how); });
     CHECK(r.c[0].core->send_chat("stop"));
     run(320);
     CHECK(lines[0].empty() && lines[1].empty());
@@ -2016,6 +2015,12 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
+    static_assert(kProtocol == 13);
+    pkt[2] = 12; // the build before this one: its Use and its projectile ends mean something else, so it is told to update, not let in
+    raw.send(pkt, sizeof pkt, r.sa);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    n = raw.recv(in, sizeof in, from);
+    CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     ClientCore core(ClientConfig{}, 5, [](const uint8_t*, size_t) {});
     CHECK(core.server_protocol() == 0);
     in[2] = static_cast<uint8_t>(kProtocol + 1);
@@ -2035,7 +2040,7 @@ static void test_version_and_noise() {
     r.hold({1, 0, 0}, {10, 0, 0}, {}, 300);
     CHECK(r.c[0].core->connected() && r.c[1].core->connected() && r.seen0() && std::fabs(r.seen0()->sample.pos.x - 1.0f) < 0.02f);
     const ServerStats& st = r.finish();
-    CHECK(st.wrong_version == 2 && st.bad_packets > 1000 && st.peak_players == 2 && st.migrations == 0);
+    CHECK(st.wrong_version == 3 && st.bad_packets > 1000 && st.peak_players == 2 && st.migrations == 0);
 }
 
 // One server on every address: an IPv6 client and an IPv4 client meet on it.
@@ -2407,7 +2412,7 @@ static void test_world() {
         for (int t = 0; t < 50 && r.logged("saved to") < 1; ++t) r.hold({12, 34, 5}, {50, 0, 0}, {}, 100); // a busy disk takes its time
         CHECK(r.logged("saved to") == 1);
         std::string text = slurp(file);
-        CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 12.000 34.000 5.000 ") != std::string::npos && text.find("var weather abc\n") != std::string::npos);
+        CHECK(text.find("mpworld 3\n") == 0 && text.find("player r0 12.000 34.000 5.000 ") != std::string::npos && text.find("var weather abc\n") != std::string::npos);
         r.hold({-7, 8, 9}, {50, 0, 0}, {}, 200); // it moves on: the place saved when the server stops is the last one
         CHECK(r.finish().saves >= 2);
     }
@@ -2430,8 +2435,13 @@ static void test_world() {
     World w, back;
     w.store["a key"] = "line1\nline2 \\ \x01 end"; // a newline, a backslash, a control byte
     w.vars["k"] = "v v";
-    w.players["p"] = SavedPlayer{{1, 2, 3}, 0.5f, 80, 12.5, 99, std::string(64, 'c')};
-    w.players["q"] = SavedPlayer{{4, 5, 6}, 0, 100, 1, 7, {}};
+    auto kept = [](Vec3 pos, float heading, int health, double seconds, uint64_t seen, const std::string& owner) {
+        SavedPlayer p;
+        p.pos = pos; p.heading = heading; p.health = health; p.seconds = seconds; p.last_seen = seen; p.owner = owner;
+        return p;
+    };
+    w.players["p"] = kept({1, 2, 3}, 0.5f, 80, 12.5, 99, std::string(64, 'c'));
+    w.players["q"] = kept({4, 5, 6}, 0, 100, 1, 7, {});
     const std::string wf = temp_dir() + "/w2";
     CHECK(w.save(wf) && back.load(wf) == World::Load::Ok && back.store == w.store && back.vars == w.vars && back.players.count("p") && back.players["p"].health == 80 && back.players["p"].last_seen == 99);
     CHECK(back.players["p"].owner == std::string(64, 'c') && back.players.count("q") && back.players["q"].owner.empty());
@@ -3206,7 +3216,7 @@ static void test_one_to_a_seat() {
 
 // A late hit marker may expire. A hit that actually changed health still reaches the victim.
 static void test_damage_survives_combat_backlog() {
-    Rig r(5000, [](ServerConfig& cfg) { cfg.max_client_kbps = 42; cfg.hit_damage = 1; cfg.regen_per_s = 0; });
+    Rig r(5000, [](ServerConfig& cfg) { cfg.max_client_kbps = min_client_kbps(cfg.tick_rate); cfg.hit_damage = 1; cfg.regen_per_s = 0; });
     int damage = 0;
     r.c[1].core->set_damage_hook([&](uint8_t, int amount) { damage += amount; });
     r.hold({}, {10, 0, 0}, {}, 550);
@@ -3532,6 +3542,756 @@ static void test_ready() {
     CHECK(r.logged("no player 'nobody'") == 1 && r.logged("SWITCHED ITSELF OFF; 4 native faults") == 1);
 }
 
+// Several clients of one server, each a player that goes on saying what it was set to say.
+// A client can be held: what the server sends it waits, as on a line that stalls.
+struct Party {
+    struct Player {
+        UdpSocket sock;
+        std::unique_ptr<ClientCore> core;
+        Vec3 pos;
+        uint8_t flags = 0;
+        Meta meta;
+        Detail detail;
+        std::vector<OwnedEntity> list;
+        bool said = true, held = false;
+        std::vector<std::vector<uint8_t>> waiting;
+        std::vector<Shot> shots;
+    };
+    ServerConfig sc;
+    std::unique_ptr<Server> server;
+    std::atomic<bool> stop{false};
+    std::thread th;
+    Addr sa;
+    std::vector<std::unique_ptr<Player>> p;
+    std::mutex log_mu;
+    std::vector<std::string> logs;
+    uint64_t next_list = 0;
+    explicit Party(int n, const std::function<void(ServerConfig&)>& tweak = {}) {
+        sc.bind = "127.0.0.1"; sc.port = 0; sc.max_players = 8; sc.interest_radius = 1000; sc.remember_after_s = 0;
+        sc.log = [this](const std::string& line) { std::lock_guard<std::mutex> lock(log_mu); logs.push_back(line); };
+        if (tweak) tweak(sc);
+        server = std::make_unique<Server>(sc);
+        CHECK(server->start());
+        th = std::thread([this] { server->run(stop); });
+        parse_addr("127.0.0.1", server->port(), sa);
+        for (int i = 0; i < n; ++i) { add("p" + std::to_string(i), {static_cast<float>(i) * 3, 0, 0}); run(120); }
+    }
+    Player& add(const std::string& name, Vec3 pos) {
+        p.push_back(std::make_unique<Player>());
+        Player& x = *p.back();
+        CHECK(x.sock.open("127.0.0.1", 0));
+        x.pos = pos;
+        ClientConfig cc;
+        cc.name = name;
+        x.core = std::make_unique<ClientCore>(cc, now_us() ^ (p.size() << 40), [&x, a = sa](const uint8_t* d, size_t k) { x.sock.send(d, k, a); });
+        x.core->set_shot_hook([&x](const Shot& s, uint64_t) { x.shots.push_back(s); });
+        return x;
+    }
+    ClientCore& c(int i) { return *p[static_cast<size_t>(i)]->core; }
+    Player& operator[](int i) { return *p[static_cast<size_t>(i)]; }
+    void run(int ms, const std::function<bool()>& until = {}) {
+        uint8_t buf[2048];
+        Addr from;
+        const uint64_t end = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < end && !(until && until())) {
+            const uint64_t now = now_us();
+            const bool lists = now >= next_list;
+            if (lists) next_list = now + 50'000;
+            for (auto& x : p) {
+                for (int k; (k = x->sock.recv(buf, sizeof buf, from)) >= 0;) x->waiting.emplace_back(buf, buf + k);
+                if (!x->held) { for (const auto& b : x->waiting) x->core->on_packet(b.data(), b.size(), now); x->waiting.clear(); }
+                x->core->update(now);
+                if (!x->said) continue;
+                x->core->send_state(now, x->pos, {}, 0, x->flags, x->meta, x->detail);
+                if (lists && !(x->flags & kFlagAway)) x->core->send_entities(now, x->list.data(), static_cast<int>(x->list.size()));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    int logged(const std::string& part) {
+        std::lock_guard<std::mutex> lock(log_mu);
+        return static_cast<int>(std::count_if(logs.begin(), logs.end(), [&](const std::string& l) { return l.find(part) != std::string::npos; }));
+    }
+    // The player `who` as `viewer` is shown it (null: not shown).
+    const Replica* seen(int viewer, int who) { return shown(c(viewer), c(who).id()); }
+    int ends(int i, ShotKind k) { const auto& s = p[static_cast<size_t>(i)]->shots; return static_cast<int>(std::count_if(s.begin(), s.end(), [&](const Shot& x) { return x.kind == k; })); }
+    const ServerStats& finish() { if (th.joinable()) { stop = true; th.join(); } return server->stats(); }
+    ~Party() { finish(); }
+};
+static bool near_to(Vec3 a, Vec3 b, float m = 0.1f) { return (a - b).length() < m; }
+
+// The world's file: a newer version's is not touched, an older one is kept as it was before
+// it is written anew, and a damaged one is never written over without a whole copy of it.
+static void test_world_format() {
+    const std::string dir = temp_dir() + "/fmt";
+    std::filesystem::create_directory(dir);
+    const std::string f = dir + "/world";
+    auto put = [&](const std::string& text) { std::ofstream(f, std::ios::trunc | std::ios::binary) << text; };
+    auto start = [&](std::string* why = nullptr) {
+        ServerConfig sc;
+        sc.bind = "127.0.0.1"; sc.port = 0; sc.world_file = f;
+        Server s(sc);
+        const bool ok = s.start();
+        if (why) *why = s.error();
+        if (ok) { std::atomic<bool> stop{true}; s.run(stop); } // and it saves as it stops
+        return ok;
+    };
+    std::string why;
+    const std::string newer = "mpworld 4\nplayer a 1 2 3 0 100 5 9 - 0 something=new\nend 2\n";
+    put(newer);
+    CHECK(World{}.load(f) == World::Load::Newer && !start(&why) && why.find("newer version") != std::string::npos && slurp(f) == newer);
+    // Format 2: read, kept as PATH.v2, and written in the new one.
+    const std::string key(64, 'b');
+    const std::string v2 = "mpworld 2\nplayer a 1 2 3 0.5000 80 12.5 99 " + key + "\nplayer b 4 5 6 0 100 1.0 7\nvar time 12:00\nstore k v\nend 5\n";
+    put(v2);
+    World w;
+    CHECK(w.load(f) == World::Load::Ok && w.file_version == 2 && w.players["a"].owner == key && w.players["b"].owner.empty() && w.players["a"].has_home && near_to(w.players["a"].home, {1, 2, 3}));
+    CHECK(start() && slurp(f + ".v2") == v2 && slurp(f).find("mpworld 3\n") == 0);
+    World again;
+    CHECK(again.load(f) == World::Load::Ok && again.file_version == 3 && again.players.size() == 2 && again.players["a"].owner == key && again.players["a"].health == 80 && again.vars["time"] == "12:00" && again.store["k"] == "v");
+    CHECK(start() && !std::filesystem::exists(f + ".v3") && !std::filesystem::exists(f + ".v2.2")); // nothing to keep the second time
+    // Another world's: the world it is in, and its last place in world 0.
+    again.players["a"].world = 7; again.players["a"].home = {-5, -6, -7};
+    again.players["b"].world = 8; again.players["b"].has_home = false;
+    CHECK(again.save(f));
+    World third;
+    CHECK(third.load(f) == World::Load::Ok && third.players["a"].world == 7 && third.players["a"].has_home && near_to(third.players["a"].home, {-5, -6, -7}) && near_to(third.players["a"].pos, {1, 2, 3}));
+    CHECK(third.players["b"].world == 8 && !third.players["b"].has_home);
+    // Cut short: the copy is whole, an earlier copy is not written over, and without a copy there is no start.
+    const std::string whole = slurp(f), cut1 = whole.substr(0, whole.size() - 8), cut2 = whole.substr(0, whole.size() - 20);
+    put(cut1);
+    CHECK(start() && slurp(f + ".cut") == cut1);
+    put(cut2);
+    CHECK(start() && slurp(f + ".cut") == cut1 && slurp(f + ".cut.2") == cut2);
+    put(cut2);
+    CHECK(start() && !std::filesystem::exists(f + ".cut.3")); // the same one again is kept already
+    if (::geteuid() != 0) {
+        put(cut1 + "x");
+        std::filesystem::permissions(dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+        const bool ok = start(&why);
+        std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+        CHECK(!ok && why.find("no copy of it could be made") != std::string::npos && slurp(f) == cut1 + "x");
+    }
+}
+
+// The table of players holds so many: the autosave, a player leaving and the next start agree
+// on who is in it, and nobody who is here is the one to give way.
+static void test_player_cap() {
+    const std::string f = temp_dir() + "/cap-world";
+    {
+        World w;
+        SavedPlayer sp;
+        for (size_t i = 0; i < World::kMaxPlayers; ++i) { sp.last_seen = 1000 + i; w.players["x" + std::to_string(i)] = sp; }
+        CHECK(w.save(f));
+    }
+    {
+        Party g(1, [&](ServerConfig& c) { c.world_file = f; });
+        g.run(200);
+        g.server->command("save");
+        g.run(3000, [&] { return g.logged("saved to") == 1; });
+        World w; // what a crash now would leave
+        CHECK(w.load(f) == World::Load::Ok && w.players.size() == World::kMaxPlayers && w.players.count("p0") && !w.players.count("x0") && w.players.count("x1"));
+        g.add("x1", {30, 0, 0}); // the one seen longest ago comes back,
+        g.run(300);
+        g.add("new", {40, 0, 0}); // and another new one: it is not x1 that goes
+        g.run(300);
+    }
+    World w;
+    CHECK(w.load(f) == World::Load::Ok && w.players.size() == World::kMaxPlayers && w.players.count("p0") && w.players.count("new") && w.players.count("x1") && !w.players.count("x2") && w.players.count("x3"));
+    // A file with more than that keeps those seen last.
+    {
+        FILE* out = std::fopen(f.c_str(), "w");
+        std::fputs("mpworld 3\n", out);
+        const size_t n = 2 * World::kMaxPlayers + 500;
+        for (size_t i = 0; i < n; ++i) std::fprintf(out, "player y%zu 1 2 3 0 100 1 %zu - 0\n", i, 10 + (i * 7919) % n);
+        std::fprintf(out, "end %zu\n", n + 1);
+        std::fclose(out);
+    }
+    World big;
+    CHECK(big.load(f) == World::Load::Ok && big.players.size() == World::kMaxPlayers);
+    uint64_t oldest = UINT64_MAX;
+    for (const auto& [name, p] : big.players) oldest = std::min(oldest, p.last_seen);
+    CHECK(oldest == 10 + World::kMaxPlayers + 500);
+    std::remove(f.c_str());
+}
+
+// Back to the world it left only if a script keeps that one open; otherwise to its last place in world 0.
+static void test_worlds_saved() {
+    const std::string f = temp_dir() + "/worlds-world";
+    std::remove(f.c_str());
+    const char* code = R"lua(
+        on("start", function() log("kept", world_keep(5), world_keep(900)) end)
+        on("command", function(name, rest) if name == "close" then world_keep(5, false) return true end end)
+    )lua";
+    auto tweak = [&](ServerConfig& c) { c.world_file = f; c.script_text = code; };
+    {
+        Party g(2, tweak);
+        g[0].pos = {10, 20, 30}; g[1].pos = {-10, 0, 1};
+        g.run(400);
+        g.server->command("world p0 5"); g.server->command("world p1 6");
+        g.run(400);
+        g[0].pos = {500, 500, 5}; g[1].pos = {600, 600, 6};
+        g.run(400);
+        CHECK(g.c(0).world() == 5 && g.c(1).world() == 6 && g.logged("kept true false") == 1);
+    }
+    {
+        Party g(2, tweak);
+        CHECK(g.c(0).world() == 5 && g.c(0).has_spawn() && near_to(g.c(0).spawn_pos(), {500, 500, 5}));
+        CHECK(g.c(1).world() == 0 && g.c(1).has_spawn() && near_to(g.c(1).spawn_pos(), {-10, 0, 1}));
+        g[0].pos = {510, 500, 5}; g[1].pos = {-11, 0, 1};
+        g.run(400);
+        g.c(0).disconnect();
+        g.run(100);
+        g.server->command("close");
+        g.run(100);
+        g.p.erase(g.p.begin());
+        g.add("p0", {});
+        g.run(300);
+        CHECK(g.c(1).world() == 0 && near_to(g.c(1).spawn_pos(), {10, 20, 30}));
+    }
+    std::remove(f.c_str());
+}
+
+// A projectile's end is said until it is answered, and reaches the others whatever is lost.
+static void test_projectile_end() {
+    { // the wire
+        uint8_t b[256];
+        ProjectileMsg m{5, 9, 3, ShotKind::Lost, 0, 0x77, {1, 2, 3}, {}}, back;
+        const size_t n = encode(m, 1, b, sizeof b);
+        Reader r(b + kClientPrefix, n - kClientPrefix);
+        CHECK(n && decode(back, r) && back.kind == ShotKind::Lost && back.pid == 3);
+        m.aux = 1;
+        CHECK(!encode(m, 1, b, sizeof b)); // only an explosion has a type
+        AnswerMsg a{Answered::Projectile, 9, 1}, ab;
+        size_t k = encode(a, b, sizeof b);
+        Reader ra(b + kPrefix, k - kPrefix);
+        CHECK(decode(ab, ra) && ab.what == Answered::Projectile && ab.seq == 9 && ab.result == 1);
+        a.result = 2; k = encode(a, b, sizeof b);
+        Reader rb(b + kPrefix, k - kPrefix);
+        CHECK(!decode(ab, rb));
+    }
+    Party g(2, [](ServerConfig& c) { c.regen_per_s = 0; });
+    g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0};
+    g.run(400);
+    // Three copies of the end are lost on the way to the server: the fourth does it, once.
+    g.c(0).send_projectile(1, ShotKind::Flying, 0, 0x77, {1, 0, 0}, {10, 0, 0});
+    g.run(60);
+    g.c(0).send_projectile(1, ShotKind::Exploded, 3, 0x77, {9, 0, 0}, {});
+    g[0].said = false; // (nothing else is sent meanwhile: what is lost is the end)
+    g.c(0).lose_next(3);
+    g.run(250);
+    CHECK(g.ends(1, ShotKind::Exploded) == 0);
+    g.run(300);
+    CHECK(g.ends(1, ShotKind::Exploded) == 1 && g[1].shots.back().aux == 3 && g[1].shots.back().pid == 1 && g.c(1).health() == 50);
+    g[0].said = true;
+    // Said twice by its game, and a step of its flight that comes after: neither shows it again.
+    g.c(0).send_projectile(1, ShotKind::Exploded, 3, 0x77, {9, 0, 0}, {});
+    g.run(300);
+    CHECK(g.ends(1, ShotKind::Exploded) == 1 && g.c(1).health() == 50);
+    // Its game cannot say what became of it: the others let it go, and nobody is hurt.
+    g.c(0).send_projectile(2, ShotKind::Flying, 0, 0x77, {1, 0, 0}, {10, 0, 0});
+    g.run(60);
+    g.c(0).send_projectile(2, ShotKind::Lost, 0, 0x77, {10, 0, 0}, {});
+    g.run(200);
+    CHECK(g.ends(1, ShotKind::Lost) == 1 && g.c(1).health() == 50);
+    // The viewer's line stalls just then: it hears of the end afterwards all the same.
+    g.c(0).send_projectile(3, ShotKind::Flying, 0, 0x77, {1, 0, 0}, {10, 0, 0});
+    g.run(60);
+    g[1].held = true;
+    g.c(0).send_projectile(3, ShotKind::Ended, 0, 0x77, {5, 0, 0}, {});
+    g.run(300);
+    CHECK(g.ends(1, ShotKind::Ended) == 0);
+    g[1].held = false;
+    g.run(200);
+    CHECK(g.ends(1, ShotKind::Ended) == 1);
+    // It flew, and its thrower died before it blew up: it still does.
+    g.c(0).send_projectile(4, ShotKind::Flying, 0, 0x77, {1, 0, 0}, {10, 0, 0});
+    g.run(60);
+    g.server->command("health p0 0");
+    g.run(100);
+    g.c(0).send_projectile(4, ShotKind::Exploded, 0, 0x77, {9, 0, 0}, {});
+    g.run(200);
+    CHECK(g.ends(1, ShotKind::Exploded) == 2 && g.c(1).health() == 0);
+    // Two in the air at once are both shown (they travel in one packet).
+    g.run(6000, [&] { return g.c(0).health() == 100 && g.c(1).health() == 100; });
+    g[1].shots.clear();
+    for (int i = 0; i < 10; ++i) { g.c(0).send_projectile(static_cast<uint8_t>(10 + i % 2), ShotKind::Flying, 0, 0x77, {1, 0, 0}, {1, 0, 0}); g.run(32); }
+    std::set<int> pids;
+    for (const Shot& s : g[1].shots) if (s.kind == ShotKind::Flying) pids.insert(s.pid);
+    CHECK(pids.size() == 2);
+    CHECK(g.finish().blasts == 2);
+}
+
+// Between two worlds a player is nowhere: what it says before its game has heard of the move
+// is of the world it left, and nothing there or in the new one touches it until it arrives.
+static void test_world_step() {
+    const char* code = R"lua(on("arrive", function(id, w) log("arrived", player(id).name, w) end))lua";
+    Party g(3, [&](ServerConfig& c) { c.script_text = code; c.regen_per_s = 0; });
+    g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0}; g[2].pos = {20, 5, 0};
+    g.run(500);
+    g.server->command("world p2 4");
+    g.run(400);
+    CHECK(g.c(2).world() == 4 && g.c(2).epoch() == 1 && g.logged("arrived p2 4") == 1 && !g.seen(0, 2));
+    // Player 1 is sent after it, and does not hear so: its line has stalled.
+    g[1].held = true;
+    g.server->command("world p1 4");
+    g.run(300);
+    CHECK(!g.seen(0, 1) && !g.seen(2, 1) && g.logged("arrived p1") == 0); // in neither
+    CHECK(g.c(0).health() == 100);
+    g.c(1).send_fire(now_us(), {10, 0, 0}, {-1, 0, 0}); // it still sees player 0 in front of it
+    g.c(0).send_fire(now_us(), {0, 0, 0}, {1, 0, 0});
+    g.c(1).send_projectile(1, ShotKind::Flying, 0, 0x77, {10, 0, 0}, {1, 0, 0});
+    OwnedEntity car;
+    car.k = kParkedK; car.gen = 1; car.kind = Kind::Vehicle; car.model = 0x99; car.pos = {12, 0, 0};
+    g[1].list = {car}; // and lists the car it stands beside there
+    g.run(400);
+    CHECK(g.c(0).health() == 100 && g[2].shots.empty() && g.c(2).live().empty());
+    g[1].list.clear();
+    // It hears, and its game loads the place: not there yet.
+    g[1].flags = kFlagAway;
+    g[1].held = false;
+    g.run(300);
+    CHECK(g.c(1).world() == 4 && g.c(1).health() == 100 && !g.seen(2, 1) && g.logged("arrived p1") == 0 && g.c(1).live().empty());
+    g[1].flags = 0; g[1].pos = {3000, 5, 0}; // set down somewhere else altogether
+    g[2].pos = {3010, 5, 0};
+    g.run(400);
+    CHECK(g.logged("arrived p1 4") == 1 && g.seen(2, 1) && near_to(g.seen(2, 1)->sample.pos, {3000, 5, 0}) && g.seen(1, 2) && !g.seen(0, 1));
+    // There and back again at once: those it left see it go and come.
+    g.server->command("world p1 0"); g.server->command("world p1 4");
+    g.run(500);
+    CHECK(g.c(1).epoch() == 3 && g.c(1).world() == 4 && g.seen(2, 1) && g.logged("arrived p1 0") == 0);
+    CHECK(g.finish().stale_epoch > 0);
+}
+
+// The host stays the host: through a short loading screen, and whoever else comes.
+static void test_host_stays() {
+    Party g(2, [](ServerConfig& c) { c.host_grace_s = 1; });
+    g.run(300);
+    CHECK(g.c(0).host() && !g.c(1).host());
+    g.c(0).disconnect();
+    g.run(300);
+    CHECK(g.c(1).host()); // at once
+    g.p.erase(g.p.begin());
+    g.add("early", {20, 0, 0}); // takes the first place, not the clock
+    g.run(500);
+    CHECK(g.c(1).id() < g.c(0).id() && g.c(0).host() && !g.c(1).host());
+    g[0].flags = kFlagAway;
+    g.run(500);
+    CHECK(g.c(0).host());
+    g[0].flags = 0;
+    g.run(400);
+    CHECK(g.c(0).host());
+    g[0].flags = kFlagAway;
+    g.run(1600);
+    CHECK(!g.c(0).host() && g.c(1).host()); // too long
+    g[0].flags = 0;
+    g.run(600);
+    CHECK(!g.c(0).host() && g.c(1).host()); // and it does not come back by itself
+    // A client without a game gives way to one with: it has no clock.
+    Ready bot;
+    bot.kind = ClientKind::Headless;
+    g.c(1).report_ready(bot);
+    g.run(600);
+    CHECK(g.c(0).host() && !g.c(1).host());
+}
+
+// Turned away at the door: nobody hears of it, nothing is kept, and it is told why.
+static void test_turned_away() {
+    const std::string f = temp_dir() + "/door-world";
+    std::remove(f.c_str());
+    const char* code = R"lua(
+        local n = 0
+        on("join", function(id)
+            if player(id).name ~= "bad" then return end
+            n = n + 1
+            log("at the door", n)
+            mark_set(1, "point", 1, 2, 3, 1, "x", 0, id)
+            return false, "not tonight"
+        end)
+        on("leave", function(id, name) log("left", name) end)
+    )lua";
+    {
+        Party g(1, [&](ServerConfig& c) { c.script_text = code; c.world_file = f; c.max_players = 2; });
+        auto& bad = g.add("bad", {5, 0, 0});
+        g.run(500);
+        CHECK(bad.core->rejected() && bad.core->refusal() == Refusal::Script && bad.core->refusal_line() == "not tonight" && g.logged("at the door 1") == 1);
+        CHECK(g.c(0).connected() && !g.c(0).replicas()[1].joined && g.logged("left bad") == 0 && g.logged("bad joined") == 0);
+        g.server->command("marks");
+        auto& good = g.add("good", {5, 0, 0});
+        g.run(300);
+        CHECK(g.logged("0 marks") == 1 && good.core->connected() && g.c(0).replicas()[good.core->id()].name == "good");
+        auto& late = g.add("late", {6, 0, 0});
+        g.run(300);
+        CHECK(late.core->rejected() && late.core->refusal() == Refusal::Full && late.core->refusal_line().find("full") != std::string::npos);
+        CHECK(g.finish().peak_players == 2);
+    }
+    World w;
+    CHECK(w.load(f) == World::Load::Ok && w.players.count("good") && !w.players.count("bad"));
+    std::remove(f.c_str());
+}
+
+// One client stops, is hurt, loses what it owned to others and has its seat asked for, and goes
+// on: the server, its own game and a third player all end with the same picture.
+static void test_paused_client() {
+    Party g(4, [](ServerConfig& c) { c.regen_per_s = 0; c.away_safe = false; c.authority_radius = 2000; });
+    g.run(400);
+    // 0 drives, 1 rides in the front seat; the car 1 left stands by; 1's game then stops.
+    Meta drive;
+    drive.model = 1; drive.model2 = 0x5432;
+    g[0].flags = kFlagVehicle; g[0].meta = drive;
+    g.run(300);
+    const uint16_t car = g.c(0).my_car();
+    OwnedEntity left;
+    left.k = kParkedK; left.gen = 1; left.kind = Kind::Vehicle; left.model = 0x9000; left.pos = {8, 4, 0};
+    g[1].list = {left};
+    Meta ride;
+    ride.model = 2; ride.model2 = 0x5432; ride.car = car; ride.seat = 1;
+    g[1].flags = kFlagVehicle; g[1].meta = ride;
+    g[3].pos = {1, 30, 0};
+    g.run(400);
+    const uint16_t stood = sid_of(g.c(3), {g.c(1).id(), kParkedK});
+    CHECK(is_entity(car) && is_entity(stood) && g.seen(3, 1) && g.seen(3, 1)->meta.car == car && g.seen(3, 1)->meta.seat == 1 && g.c(1).ride() == car && g.c(1).seat() == 1);
+    int damage = 0, others = 0;
+    g.c(1).set_damage_hook([&](uint8_t, int d) { damage += d; });
+    g[1].held = true;                         // it hears nothing,
+    g[1].flags = kFlagAway;                   // and what its stopped game repeats is of no car at all
+    g[1].meta = {}; g[1].meta.model = 2;
+    g.run(300);
+    CHECK(g.seen(3, 1) && g.seen(3, 1)->meta.car == car && g.seen(3, 1)->meta.seat == 1 && (g.seen(3, 1)->sample.flags & kFlagVehicle));
+    for (int i = 0; i < 3; ++i) { g.c(3).send_fire(now_us(), {3, 30, 0}, {0, -1, 0}); g.run(80); }
+    Meta take;
+    take.model = 3; take.model2 = 0x9000; take.car = stood;
+    g[2].flags = kFlagVehicle; g[2].pos = {8, 4, 0}; g[2].meta = take; // another drives off in the car it left
+    g.run(400);
+    CHECK(g.c(2).my_car() == stood);
+    uint8_t given = 99;
+    g.c(3).set_seat_hook([&](uint16_t, uint8_t s) { given = s; ++others; });
+    g[3].pos = {1, 1, 0}; g[3].flags = kFlagVehicle; g[3].meta = ride; g[3].meta.model = 4; // and another wants its seat
+    g.run(400);
+    CHECK(others == 1 && given == 2 && g.seen(0, 3) && g.seen(0, 3)->meta.seat == 2 && g.seen(0, 1) && g.seen(0, 1)->meta.seat == 1 && damage == 0);
+    // It goes on.
+    g[1].held = false; g[1].flags = kFlagVehicle; g[1].meta = ride;
+    g.run(500);
+    CHECK(damage == 60 && g.c(1).health() == 40);
+    for (int v : {0, 2, 3}) CHECK(g.seen(v, 1) && g.seen(v, 1)->meta.car == car && g.seen(v, 1)->meta.seat == 1 && !(g.seen(v, 1)->detail.ped2 & kPedAway));
+    CHECK(g.seen(1, 2) && g.seen(1, 2)->meta.car == stood);
+    CHECK(!shown(g.c(3), Key{g.c(1).id(), kParkedK}) && !shown(g.c(1), stood) && g.seen(3, 2)->meta.car == stood);
+    CHECK(g.c(3).ride() == car && g.c(3).seat() == 2 && g.finish().seats_contested > 0);
+}
+
+// Out of the car and gone from the server before its game has listed the car: it stays.
+static void test_car_outlives_exit() {
+    for (int how = 0; how < 2; ++how) {
+        Party g(2);
+        Detail d;
+        d.known = kCarEngine | kCarLights; d.on = kCarEngine | kCarLights;
+        g[0].meta.model = 1; g[0].meta.model2 = 0x4321; g[0].flags = kFlagVehicle; g[0].detail = d;
+        g[0].meta.look.known = kLookPaint; g[0].meta.look.primary = 0xFF112233;
+        g[0].pos = {5, 5, 0};
+        g.run(600);
+        const uint16_t car = g.c(0).my_car();
+        g[0].flags = 0; g[0].meta = {}; g[0].meta.model = 1; g[0].detail = {}; g[0].pos = {7, 5, 0};
+        g.run(60);
+        if (how == 0) { g.c(0).disconnect(); g[0].said = false; }
+        else g.server->command("world p0 3"); // the same when it goes to another world
+        g.run(500);
+        const Replica* left = shown(g.c(1), car);
+        CHECK(is_entity(car) && left && is_parked(left->meta) && left->meta.owner == kNoLink && left->meta.model == 0x4321 && left->meta.look.primary == 0xFF112233 && near_to(left->sample.pos, {5, 5, 0}));
+        g[1].flags = kFlagVehicle; g[1].meta.model2 = 0x4321; g[1].meta.car = car; // and can be driven off
+        g.run(300);
+        CHECK(g.c(1).my_car() == car);
+    }
+}
+
+// More want to ride than there are seats: the one too many is told it is in no car.
+static void test_seat_told() {
+    Party g(1, [](ServerConfig& c) { c.max_players = 20; });
+    g[0].flags = kFlagVehicle; g[0].meta.model = 1; g[0].meta.model2 = 0x777;
+    g.run(300);
+    const uint16_t car = g.c(0).my_car();
+    std::vector<int> told(17, -1);
+    for (int i = 1; i <= 16; ++i) {
+        auto& x = g.add("r" + std::to_string(i), {1, 0, 0});
+        x.flags = kFlagVehicle; x.meta.model = 2; x.meta.model2 = 0x777; x.meta.car = car; x.meta.seat = 1;
+        x.core->set_seat_hook([&told, i](uint16_t, uint8_t s) { told[static_cast<size_t>(i)] = s; });
+        g.run(90);
+    }
+    g.run(400);
+    CHECK(told[1] == -1 && told[2] == 2 && told[15] == 15 && told[16] == 0 && g.c(16).ride() == car && g.c(16).seat() == 0);
+    std::set<int> seats;
+    for (int i = 1; i <= 15; ++i) if (const Replica* r = g.seen(0, i)) seats.insert(r->meta.seat);
+    CHECK(seats.size() == 15);
+    // It moves to the seat it was given, as a game does: nothing more to tell.
+    g[2].meta.seat = 2; told[2] = -1;
+    g.run(300);
+    CHECK(told[2] == -1 && g.c(2).seat() == 2);
+}
+
+// Area marks see the whole of each step, and a press of the use key is always answered.
+static void test_marks_and_uses() {
+    const char* code = R"lua(
+        on("start", function() mark_set(1, "area", 100, 0, 0, 2, "thin"); mark_set(2, "use", 0, 20, 0, 3, "door") end)
+        on("reach", function(id, m) log("reach", player(id).name, m) end)
+        local n = 0
+        on("use", function(id, m) n = n + 1; log("use", n); if n == 2 then return false end end)
+        on("command", function(name) if name == "redo" then mark_set(2, "use", 0, 20, 0, 3, "other door") return true end end)
+    )lua";
+    Party g(2, [&](ServerConfig& c) { c.script_text = code; });
+    g.run(300);
+    // Past it at 100 m/s: in on one side, out on the other, between two states 5 m apart.
+    for (float x = 82.5f; x < 120; x += 5) { // (a step of 5 m over a mark 4 m wide)
+        if (x == 82.5f) { g[0].pos = {x, 0, 0}; g.run(2200); }
+        g[0].pos = {x, 0, 0};
+        g.run(50);
+    }
+    g.run(200);
+    CHECK(g.logged("reach p0 1") == 1);
+    g[0].pos = {80, 0, 0}; // a jump back over it is not a walk through it
+    g.run(2300);
+    g[0].pos = {79, 0, 0};
+    g.run(200);
+    CHECK(g.logged("reach p0 1") == 1);
+    g[0].pos = {98.1f, 0, 0}; // standing on its edge, swaying
+    g.run(300);
+    for (int i = 0; i < 10; ++i) { g[0].pos.x = i % 2 ? 98.1f : 97.9f; g.run(50); }
+    CHECK(g.logged("reach p0 1") == 2);
+
+    std::vector<std::pair<int, UseEnd>> ends;
+    g.c(0).set_use_hook([&](int m, UseEnd how) { ends.push_back({m, how}); });
+    CHECK(!g.c(0).send_use(1) && !g.c(0).send_use(40)); // not a mark to use
+    CHECK(g.c(0).send_use(2) && !g.c(0).send_use(2));   // one press at a time
+    g.run(250);
+    CHECK(ends.size() == 1 && ends[0] == std::make_pair(2, UseEnd::TooFar));
+    g[0].pos = {0, 18, 0};
+    g.run(2300);
+    g.c(0).send_use(2);
+    g[0].said = false;
+    g.c(0).lose_next(4); // lost four times over: pressed once all the same
+    g.run(700);
+    g[0].said = true;
+    CHECK(ends.size() == 2 && ends[1].second == UseEnd::Done && g.logged("use 1") == 1 && g.logged("use 2") == 0);
+    g[0].held = true;  // the answers are lost: asked again, answered the same, done once
+    g.c(0).send_use(2);
+    g.run(400);
+    g[0].held = false;
+    g.run(200);
+    CHECK(ends.size() == 3 && ends[2].second == UseEnd::Refused && g.logged("use 2") == 1 && g.logged("use 3") == 0);
+    g.c(0).send_use(2);
+    g.run(120);
+    g.c(0).send_use(2);
+    g.run(250);
+    CHECK(ends.size() == 5 && ends[3].second == UseEnd::Done && ends[4].second == UseEnd::TooSoon);
+    // The mark is another one by the time the press comes in.
+    g[0].held = true;
+    g.server->command("redo");
+    g.run(200);
+    g.c(0).send_use(2);
+    g.run(200);
+    g[0].held = false;
+    g.run(200);
+    CHECK(ends.size() == 6 && ends[5].second == UseEnd::Gone && g.c(0).marks().at(2).label == "other door" && g.logged("use 4") == 0);
+    g[0].flags = kFlagDead;
+    g.run(200);
+    g.c(0).send_use(2);
+    g.run(200);
+    CHECK(ends.size() == 7 && ends[6].second == UseEnd::NotNow);
+    g[0].held = true; // no answer ever comes
+    g.c(0).send_use(2);
+    g.run(2300);
+    CHECK(ends.size() == 8 && ends[7].second == UseEnd::NoAnswer);
+}
+
+// What a tick spends on scripts and on reading packets has a limit; the players come first.
+static void test_tick_budgets() {
+    { // a budget too small for one whole update is refused, with the least that will do
+        ServerConfig sc;
+        sc.bind = "127.0.0.1"; sc.port = 0; sc.max_client_kbps = min_client_kbps(60) - 1;
+        Server s(sc);
+        CHECK(!s.start() && s.error().find(std::to_string(min_client_kbps(60))) != std::string::npos);
+        sc.max_client_kbps++;
+        Server t(sc);
+        CHECK(t.start() && min_client_kbps(30) < min_client_kbps(60) && kMinTickBytes <= static_cast<size_t>(min_client_kbps(60)) * 125 / 60);
+    }
+    { // scripts: 40 events of 8 ms each are told over many ticks, in order, and no tick is long
+        const char* code = R"lua(
+            local n, order = 0, true
+            on("hit", function() local t = now(); while now() - t < 0.008 do end; n = n + 1 end)
+            on("leave", function(id, name) log("told", n, name) end)
+            on("second", function() end)
+        )lua";
+        Party g(3, [&](ServerConfig& c) { c.script_text = code; c.hit_damage = 0; c.regen_per_s = 0; });
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0}; g[2].pos = {5, 50, 0};
+        g.run(400);
+        for (int i = 0; i < 20; ++i) { g.c(0).send_fire(now_us(), {0, 0, 0}, {1, 0, 0}); g.c(1).send_fire(now_us(), {10, 0, 0}, {-1, 0, 0}); g.run(55); }
+        g.c(2).disconnect();
+        g.run(1500, [&] { return g.logged("told") == 1; });
+        g.server->command("scripts");
+        g.run(200);
+        CHECK(g.logged("told 40 p2") == 1 && g.logged("hit: 40 times") == 1 && g.c(0).connected());
+        const ServerStats& st = g.finish();
+        CHECK(st.hits == 40 && st.script_max_us < 40'000 && st.script_us >= 40 * 7'500);
+    }
+    { // a flood from one place: the others' updates keep coming
+        Party g(2);
+        g.run(300);
+        int updates = 0;
+        uint64_t last = now_us(), worst = 0;
+        g.c(1).set_record_hook([&](uint16_t, const Replica&, uint64_t) { const uint64_t t = now_us(); worst = std::max(worst, t - last); last = t; ++updates; });
+        std::atomic<bool> done{false};
+        std::thread flood([&] {
+            UdpSocket raw;
+            raw.open("127.0.0.1", 0);
+            uint8_t junk[200] = {kMagic & 0xFF, kMagic >> 8, kProtocol, static_cast<uint8_t>(Msg::State), 0, 0};
+            while (!done) { for (int i = 0; i < 64; ++i) raw.queue(junk, sizeof junk, g.sa); raw.flush(); }
+        });
+        last = now_us();
+        const uint64_t until = now_us() + 1'500'000;
+        float x = 0;
+        while (now_us() < until) { g[0].pos.x = (x += 0.05f); g.run(8); }
+        done = true;
+        flood.join();
+        CHECK(g.c(0).connected() && g.c(1).connected() && updates > 20 && worst < 400'000 && g.seen(1, 0));
+        const ServerStats& st = g.finish();
+        CHECK(st.flood_drops > 1000);
+        std::printf("note: flood of %llu packets, %llu not opened, %d updates meanwhile, the longest gap %.0f ms\n", static_cast<unsigned long long>(st.pkts_in), static_cast<unsigned long long>(st.flood_drops), updates, static_cast<double>(worst) / 1000.0);
+    }
+}
+
+// "Sent" is the server's word that it took the line. Who was not sent it is counted and said.
+static void test_chat_missed() {
+    Party g(2);
+    g.run(300);
+    std::vector<std::pair<ChatEnd, int>> ends;
+    g.c(0).set_chat_end_hook([&](ChatEnd how, int missed) { ends.push_back({how, missed}); });
+    CHECK(g.c(0).send_chat("hello"));
+    g.run(300);
+    CHECK(ends.size() == 1 && ends[0] == std::make_pair(ChatEnd::Sent, 0));
+    g[1].held = true;
+    for (int i = 0; i < 40; ++i) g.server->command("tell p1 line " + std::to_string(i));
+    g.run(1000);
+    CHECK(g.c(0).send_chat("anyone?"));
+    g.run(300);
+    CHECK(ends.size() == 2 && ends[1] == std::make_pair(ChatEnd::Sent, 1) && g.logged("p1 is not sent chat") == 1);
+    g.server->command("players");
+    g.run(100);
+    CHECK(g.logged("1 chat lines not sent to it") == 1 && g.finish().chat_missed == 1);
+}
+
+// What the plugin keeps for its next frame, however long that takes (native/logic.hpp).
+static void test_plugin_boxes() {
+    vmp::HarmBox harm;
+    for (int round = 0; round < 50; ++round) // a loading screen's worth: far more than the 256 it used to keep
+        for (int k = 0; k < kParkedK; ++k) harm.add(k, 1, 7, 1, 200 - round - 1);
+    harm.add(3, 1, 8, kHarmKill, 0);
+    harm.add(3, 1, 9, 1, -1); // what comes after a kill does not undo it
+    harm.add(5, 2, 9, 4, 96); // another ped has that index now: what was done to the old one is not done to it
+    harm.add(-1, 0, 0, 5, 5); harm.add(kMaxOwned, 0, 0, 5, 5);
+    int seen = 0;
+    harm.take([&](int k, const vmp::HarmIn& h) {
+        ++seen;
+        if (k == 3) CHECK(h.kill && h.attacker == 9 && h.hp == 0);
+        else if (k == 5) CHECK(!h.kill && h.gen == 2 && h.amount == 4 && h.hp == 96);
+        else CHECK(!h.kill && h.amount == 50 && h.hp == 150 && h.gen == 1);
+    });
+    CHECK(seen == kParkedK);
+    harm.take([&](int, const vmp::HarmIn&) { ++seen; });
+    CHECK(seen == kParkedK); // once
+    for (int i = 0; i < 100; ++i) harm.add(1, 1, 2, 3, -1); // a server that was never told its health: the sum, and a sum is no kill
+    harm.take([&](int, const vmp::HarmIn& h) { CHECK(h.amount == 300 && !h.kill && h.hp == -1); });
+
+    vmp::GivenBox given;
+    for (int k = 0; k < kParkedK; ++k) given.add(k, 1, static_cast<uint16_t>(kEntityBase + k), 4);
+    given.add(2, 2, kEntityBase + 500, 6);
+    seen = 0;
+    given.take([&](int k, const vmp::GivenIn& g) {
+        ++seen;
+        if (k == 2) CHECK(g.gen == 2 && g.id == kEntityBase + 500 && g.holder == 6);
+        else CHECK(g.gen == 1 && g.id == kEntityBase + k && g.holder == 4);
+    });
+    CHECK(seen == kParkedK);
+}
+
+// A pretend car: what the game's natives would make of the work, to compare with what its own game says.
+static void test_car_work() {
+    struct Car { uint8_t on = 0, open = 0, broken = 0, tyres = 0, windows = 0; int health = 1000; uint32_t paint = 0; int repairs = 0; };
+    const vmp::CarCan all{true, true, true};
+    const auto work = [&](Car& c, vmp::CarShown& shown, const Detail& d, const VehicleLook& l) {
+        const vmp::CarWork w = vmp::car_work(shown, d, l, all);
+        if (w.repair) { c.repairs++; c.broken = c.tyres = c.windows = c.open = 0; c.health = 1000; c.on = kCarEngine; } // (a repair may start it, shut its doors ...)
+        if (w.wreck) { c.on = kCarWrecked; c.health = 0; }
+        if (w.burn) c.on |= kCarBurning;
+        c.on = static_cast<uint8_t>((c.on & ~w.switches) | (w.then.on & w.switches));
+        c.tyres |= w.burst; c.windows |= w.smash; c.broken |= w.tear;
+        c.open = static_cast<uint8_t>((c.open | w.open) & ~w.shut & ~w.tear);
+        if (w.health) c.health = w.then.look.health;
+        if (w.primary) c.paint = w.then.look.primary;
+        shown = w.then;
+        CHECK(!vmp::car_work(shown, d, l, all).any()); // done is done
+    };
+    const uint8_t kAll = kCarEngine | kCarLights | kCarSiren | kCarHorn | kCarDoors | kCarWrecked | kCarBurning;
+    std::mt19937 rng(7);
+    Car car;
+    vmp::CarShown shown;
+    Detail d;
+    VehicleLook l;
+    d.known = kAll;
+    l.known = kLookPaint | kLookHealth | kLookBroken | kLookTyres | kLookWindows;
+    l.health = 1000; l.primary = 5;
+    int wrong = 0;
+    for (int i = 0; i < 20000; ++i) { // any state after any other: the car ends up as it is over there
+        switch (rng() % 9) {
+        case 0: l.broken = static_cast<uint8_t>(rng() & 0x3F); break;
+        case 1: l.tyres = static_cast<uint8_t>(rng()); break;
+        case 2: l.windows = static_cast<uint8_t>(rng()); break;
+        case 3: l.health = static_cast<uint16_t>(rng() % 101 * 10); break;
+        case 4: d.open = static_cast<uint8_t>(rng() & 0x3F); break;
+        case 5: d.on = static_cast<uint8_t>(rng() & (kCarEngine | kCarLights | kCarSiren)); break;
+        case 6: d.on = kCarWrecked; break;
+        case 7: l = VehicleLook{}; l.known = kLookPaint | kLookHealth | kLookBroken | kLookTyres | kLookWindows; l.health = 1000; l.primary = static_cast<uint32_t>(1 + rng() % 9); d.on = kCarEngine; d.open = 0; break; // from the workshop
+        default: break;
+        }
+        work(car, shown, d, l);
+        const bool wreck = d.on & kCarWrecked;
+        if (car.broken != l.broken || car.tyres != l.tyres || car.windows != l.windows || car.open != static_cast<uint8_t>(d.open & ~l.broken) || car.paint != l.primary ||
+            car.on != d.on || (!wreck && std::abs(car.health - l.health) >= vmp::kHealthRise)) ++wrong;
+    }
+    CHECK(wrong == 0);
+
+    // Only a thing that is whole again needs the repair; getting worse does not, nor does not being told.
+    const auto repairs = [&](const VehicleLook& a, const VehicleLook& b) {
+        vmp::CarShown s;
+        s = vmp::car_work(s, {}, a, all).then;
+        return vmp::car_work(s, {}, b, all).repair;
+    };
+    VehicleLook a, b;
+    a.known = b.known = kLookTyres; a.tyres = 1; b.tyres = 3;
+    CHECK(!repairs(a, b) && repairs(b, a));
+    a.known = b.known = kLookWindows; a.windows = 1; b.windows = 0;
+    CHECK(repairs(a, b) && !repairs(b, a));
+    a.known = b.known = kLookHealth; a.health = 500; b.health = 510;
+    CHECK(!repairs(a, b)); // the reading, not a repair
+    b.health = 900;
+    CHECK(repairs(a, b) && !repairs(b, a));
+    a = {}; a.known = kLookBroken; a.broken = 2; b = {};
+    CHECK(!repairs(a, b)); // it was not said this time
+    vmp::CarShown s = vmp::car_work({}, {}, a, all).then;
+    s = vmp::car_work(s, {}, b, all).then;
+    a.broken = 0;
+    CHECK(vmp::car_work(s, {}, a, all).repair); // ... and it is not forgotten either
+}
+
+static void test_fate() {
+    using vmp::Fate;
+    const uint64_t gone = 5'000'000;
+    CHECK(vmp::fate(false, 0, gone, gone) == Fate::Lost);                  // the game cannot be asked
+    CHECK(vmp::fate(true, 0, gone, gone + 100'000) == Fate::Watch);
+    CHECK(vmp::fate(true, 0, gone, gone + 200'000) == Fate::Ended);        // nothing exploded there
+    CHECK(vmp::fate(true, gone + 50'000, gone, gone + 50'000) == Fate::Exploded);
+    CHECK(vmp::fate(true, gone - 16'000, gone, gone) == Fate::Exploded);   // the blast a frame before it went
+    CHECK(vmp::fate(true, gone - 400'000, gone, gone) == Fate::Lost);      // something else was burning there
+    CHECK(vmp::blast_reach(0, 0) == 4.0f && vmp::blast_reach(100, 0.033f) > 6.0f && vmp::blast_reach(290, 1) == 12.0f);
+}
+
 int main() {
     test_wire();
     test_messages();
@@ -3591,6 +4351,22 @@ int main() {
     test_world_delta();
     test_track_and_replay();
     test_ready();
+    test_world_format();
+    test_player_cap();
+    test_worlds_saved();
+    test_projectile_end();
+    test_world_step();
+    test_host_stays();
+    test_turned_away();
+    test_paused_client();
+    test_car_outlives_exit();
+    test_seat_told();
+    test_marks_and_uses();
+    test_tick_budgets();
+    test_chat_missed();
+    test_plugin_boxes();
+    test_car_work();
+    test_fate();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

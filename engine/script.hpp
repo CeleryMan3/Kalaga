@@ -3,7 +3,8 @@
 //
 //   Events                         handler arguments
 //   start, stop, second            -
-//   join                           player id              (return false to turn the player away)
+//   join                           player id              (return false to turn the player away, and a text to tell it why.
+//                                  Nobody has been told of the player yet, and nobody will be)
 //   respawn                        player id
 //   leave                          player id, name
 //   hit                            shooter id, victim id, the victim's health after
@@ -12,9 +13,16 @@
 //   chat                           player id, text        (return false to refuse the line)
 //   harm                           attacker id, owner id, health taken (-1: killed), cause ("bullet", "blast", "vehicle", "melee")  (return false to refuse)
 //   reach                          player id, mark id     (the player walked into an "area" mark)
-//   use                            player id, mark id     (the player pressed the use key in a "use" mark)
+//   use                            player id, mark id     (the player pressed the use key in a "use" mark; return false
+//                                  to say no: its game is told so)
+//   arrive                         player id, world       (after set_world: its game has followed, the player is there now)
 //   mission                        state ("running", "passed", "failed", "over", "none"), name, part, owner id (nil: a script's)
 //   command                        name, the rest of the line (return true when handled)
+//
+//   join, var, chat, harm, use and command are answered on the spot. The others are told at the end
+//   of the tick, in their order, within the time a tick has for scripts (ServerConfig::
+//   script_budget_ms): what does not fit waits for the next one. A handler that runs longer than
+//   script_handler_ms is stopped. The server's `scripts` command says what each event costs.
 //
 //   Functions
 //   log(...)                       a line in the server's log (print is the same)
@@ -26,6 +34,8 @@
 //                                  with "ev." is a signal: told to who is here now, gone in ten seconds, never saved
 //   set_world(id, n)               puts the player in world n (0..255; everyone starts in 0): it sees, and is seen
 //                                  by, only what is in the same world (an interior, an instance of a mission)
+//   world_keep(n [, on])           players who leave in world n come back to it and their place there (while the
+//                                  script says so). In any other world they come back to their last place in world 0
 //   mark_set(n, kind, x, y, z [, radius [, label [, world [, player]]]])
 //                                  mark n (0..63) is a place the players are shown: kind "point" (only shown),
 //                                  "area" (the `reach` event when a player walks in) or "use" (the `use` event
@@ -52,6 +62,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mp {
@@ -97,6 +108,7 @@ public:
     virtual bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal) = 0; // state: start, stage, pass, fail
     virtual bool script_mission(MissionInfo& out) = 0;
     virtual bool script_set_world(int id, int world) = 0;
+    virtual bool script_world_keep(int world, bool on) = 0;
     virtual bool script_mark_set(int id, const std::string& kind, Vec3 pos, float radius, const std::string& label, int world, int player) = 0; // player < 0: everyone
     virtual bool script_mark_clear(int id) = 0;
     virtual int script_thing_create(const std::string& kind, uint64_t model, Vec3 pos, float heading, int world) = 0; // -1: refused
@@ -115,6 +127,8 @@ struct ScriptArg {
     ScriptArg(const char* v) : ScriptArg(std::string_view(v)) {}
 };
 
+struct ScriptCost { uint64_t calls = 0, total_us = 0, max_us = 0; };
+
 class Script {
 public:
     explicit Script(ScriptApi& api);
@@ -122,7 +136,11 @@ public:
     bool load_file(const std::string& path, std::string& error);
     bool load_text(const std::string& code, const std::string& name, std::string& error);
     // Calls every handler of `event`. 0: none answered, 1: one returned true, -1: one returned false.
-    int emit(const char* event, std::initializer_list<ScriptArg> args = {});
+    int emit(const char* event, std::initializer_list<ScriptArg> args = {}) { return emit(event, args.begin(), args.size()); }
+    int emit(const char* event, const ScriptArg* args, size_t n);
+    const std::string& why() const;       // the text a handler returned with its `false`, in the last emit
+    void set_handler_limit(int ms);
+    std::vector<std::pair<std::string, ScriptCost>> costs() const; // what each event's handlers have taken so far
 
 private:
     struct Impl;
