@@ -18,7 +18,9 @@ itself could not keep up, so a slow generator cannot make the server look fast.
 `--send always` turns off send-on-change for a comparison.
 Stress options: `--burst-ms 200` (loss in bursts, not per packet), `--churn 30` (percent of the
 players who leave and rejoin per minute), `--shooters 20` (percent who fire at the nearest player),
-`--npcs 12` (street pedestrians every player's game shares). It prints p99.9 and, once a minute, its
+`--npcs 12` (street pedestrians every player's game shares), `--up-ms 10 --down-ms 60` (each way's
+delay on its own; `--mirror` turns them round for every second player), `--script FILE.lua` (what a
+game mode costs a tick), `--flood 50000` (packets a second of noise from a stranger). It prints p99.9 and, once a minute, its
 memory, so a long `--duration` is a soak test.
 The server listens on IPv4 and IPv6 unless `--bind` names one address; `--server` and `vicemp.ini`
 take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
@@ -29,14 +31,14 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 | Path | What it is |
 |---|---|
-| `engine/messages.hpp`, `wire.hpp` | The protocol (version 12): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 13): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
 | `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
 | `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
 | `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
 | `engine/crypto.cpp` | Packet encryption on Monocypher (vendored in `third_party/`): X25519 key exchange, XChaCha20-Poly1305, replay window |
 | `engine/predictor.hpp` | Constant velocity, constant acceleration and constant-turn-rate prediction |
 | `apps/` | `mp-server`, `mp-bench`, `mp-bot` |
-| `native/` | `vicemp.dll`: our own native hook into the game (`hook.cpp`) and the adapter on `ClientCore` (`plugin.cpp`) |
+| `native/` | `vicemp.dll`: our own native hook into the game (`hook.cpp`), the adapter on `ClientCore` (`plugin.cpp`) and what it decides without the game (`logic.hpp`, tested on Linux) |
 | `tests/` | Wire, messages, predictor, decoder fuzzing, and a real server with clients over loopback |
 
 ## How it works
@@ -361,3 +363,42 @@ Server, bots and plugin must all be protocol 12.
 - **`tools/bundle_logs.py`** packs logs into one local file without passwords, keys, addresses, e-mail addresses or home folders. Names and chat stay in.
 
 Not done: walls. The server has no map, so it believes the shooter's game about what stopped a bullet, and a wall does not shield from a blast. That needs the game's collision geometry on the server.
+
+## Added 2026-12-13 (protocol 13): endings that are answered, world changes, saves
+
+Server, bots and plugin must all be protocol 13. An older build is told to update, not let in.
+
+**Server and client**
+- **How a thrown thing ended is answered.** The client says it until the server has answered (two seconds at most), and the others hear it on the reliable combat lane. Three ends: it blew up, it went without blowing up, or the game cannot tell (`ShotKind::Lost`). Only the first one hurts anybody.
+- **Use keys are answered** (`Msg::Answer`): done, gone, too far, too soon, not now, refused. One press at a time; a repeat of the same press is answered from memory and never runs the script twice.
+- **Moving to another world is a step both sides take.** Every move has a number; what a client sent from the world before is dropped, and its clock, marks and cars are the new world's from the first snapshot. Scripts hear `arrive(player, world)` when the player is really there.
+- **Seats.** A passenger is told the seat it was given, or that the car is full, instead of sitting on somebody in its own game.
+- **The host stays the host** until it leaves or its game has not run for `--host-grace` seconds (20). Then the player who has been here longest takes over, one with a game before one without.
+- **A refused player is told why** (full, name in use, name kept, too many from one address, or a script's own words: `return false, "text"` from `join`), and nobody hears of a player who was never let in.
+- **Scripts have a share of the tick.** Events wait in a queue and run after the tick's packets are out, for `--script-ms` (4) at most; one handler is stopped after 20 ms. `scripts` on the console lists what each event costs.
+- **Noise costs little.** Packets over 800 a second for one player, or 200 a second from one unknown address, are dropped before any decryption, and a read never takes more than 4 ms of a tick.
+- **A car outlives a paused or leaving passenger or driver** where it stood, with its looks; a paused player keeps its seat.
+- **Marks** know which setting of a number a key press meant, count a player who runs through one between two packets, and do not count a jump as walking.
+- **Chat** says how many players a line did not reach because their queue was full.
+
+**Saves**: world format 3. Each player's record has its world, and with `world_keep(n)` a script makes players who leave in world `n` come back to it; from other worlds they come back to where they last were in world 0. A version 2 or damaged file is copied aside (`.v2`, `.cut`) before anything is written, and the server does not start if that copy cannot be made, or if the file is from a newer version.
+
+**Plugin** (run against a pretend game under Wine, not in the real one)
+- A grenade that is gone has not necessarily gone off: the game is asked whether something explodes there (`IS_EXPLOSION_IN_SPHERE`) for 0.2 s. If this build cannot answer, the others are told "not known".
+- A tyre, window, door or dent that is whole again in its own game, or a health that rose, repairs the car here, and then all that is still broken is broken again.
+- What others did to our street peds and cars is kept by index, not in a list of 256: nothing is lost in a loading screen, and a kill stays a kill.
+- The seat the server gives is taken (`SET_PED_INTO_VEHICLE`), or the car is left when it is full.
+- **Speed of the game.** It is held at 1 while connected and given back afterwards. No native reads the speed, so the plugin hooks `SET_TIME_SCALE` and remembers what the game's scripts last asked for. Two limits: a slow motion that began before the plugin was loaded, or that the game's own code sets without that native, is not known, and the speed is then given back as normal.
+
+Tests: 21,287 checks, release and ASan + UBSan, 0 failed. Benchmark, 100 players in a crowd on a busy
+machine (the generator marked the runs invalid): tick p99 7.0 ms with street life and shooters; 8.1 ms
+with 50,000 packets a second of noise on top, which nobody's position error shows.
+
+**Unequal delays.** A client works out the server's clock as if both ways took the same time, so it is off
+by half their difference. With 10 ms up and 60 ms down for everybody the clocks are 25 ms off, all the
+same way, and nothing is seen of it. With every second player the other way round it adds up: cars are
+drawn 124 cm off (p95) instead of 12. Shots still hit what they were aimed at (960 of 960), since
+the server goes back to what the shooter saw. No exchange of packets between two machines can measure
+that difference, so this is a limit, not a bug.
+
+Not done: walls (see above). Two real games have never been connected to each other yet.
