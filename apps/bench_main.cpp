@@ -19,7 +19,8 @@
 //            [--busy]         what players do besides moving: aim and car switches that change, a horn,
 //                             a thrown thing every two seconds from the shooters, a chat line now and then
 //            [--npcs 0]       every player's game shares this many street pedestrians (at most 40)
-//            [--carjack]      street authorities stand a car beside other players, who take it: how long the hand-over takes
+//            [--carjack]      street authorities stand a car beside other players, who take it: how long the hand-over takes.
+//                             The run fails unless 20 were tried, 99% were given, and 95% of those within 250 ms and a round trip
 //            [--fixed-horizon] every replica is carried forward the connection's whole horizon (no adaptive shortening)
 #include "client_core.hpp"
 #include "server.hpp"
@@ -33,6 +34,7 @@
 #include <queue>
 #include <random>
 #include <thread>
+#include <unordered_map>
 #include <unistd.h>
 
 using namespace mp;
@@ -251,6 +253,8 @@ int main(int argc, char** argv) {
     Hist handover(0.001, 5000);                         // seconds from getting into a street car to the server giving it
     double clock_sum = 0;                               // and which way it is off, seconds
     uint64_t corrections = 0, handover_failed = 0;      // players drawn over half a metre from where their next sample put them
+    uint64_t handover_beaten = 0;                       // two reached for one car and the other got it: as it should be
+    std::unordered_map<uint16_t, uint64_t> got_at;      // car -> when it was last given to someone
     uint64_t moving_looks = 0, underruns = 0;           // looks at a moving player; those past its newest sample's horizon (it stands still)
     uint64_t churns = 0, rejoin_failed = 0, shots_sent = 0, shot_hits = 0;
     // Coverage: every (viewer, player in range) pair looked at counts once, drawn or not. A replica
@@ -381,8 +385,8 @@ int main(int argc, char** argv) {
                 }
                 const Agent& g = me;
                 if (a.carjack && measuring && !g.driver) {
-                    if (c.taking && !c.got && c.core->my_car() == c.take_id) { handover.add(static_cast<double>(now - c.take_from_us) * 1e-6); c.got = true; }
-                    if (c.taking && now - c.take_from_us > 2'000'000) { if (!c.got) handover_failed++; c.taking = false; c.next_take_us = now + 1'000'000; }
+                    if (c.taking && !c.got && c.core->my_car() == c.take_id) { handover.add(static_cast<double>(now - c.take_from_us) * 1e-6); c.got = true; got_at[c.take_id] = now; }
+                    if (c.taking && now - c.take_from_us > 2'000'000) { if (!c.got) { auto o = got_at.find(c.take_id); (o != got_at.end() && o->second + 1'000'000 > c.take_from_us ? handover_beaten : handover_failed)++; } c.taking = false; c.next_take_us = now + 1'000'000; }
                     if (!c.taking && now >= c.next_take_us && now + 3'000'000 < end) {
                         c.next_take_us = now + 50'000;
                         for (uint16_t id : c.core->live()) {
@@ -627,8 +631,8 @@ int main(int argc, char** argv) {
     std::printf("clock error ms      p50 %.2f  p95 %.2f  p99 %.2f  (%+.2f on average; the two ways' difference explains %+.2f)\n", clock_err.pct(0.5) * 1e3, clock_err.pct(0.95) * 1e3, clock_err.pct(0.99) * 1e3,
                 clock_mean, (a.down_ms - a.up_ms) / -2.0);
     if (a.carjack)
-        std::printf("car hand-over ms    p50 %.0f  p95 %.0f  p99 %.0f  (%llu given, %llu not within 2 s)\n", handover.pct(0.5) * 1e3, handover.pct(0.95) * 1e3, handover.pct(0.99) * 1e3,
-                    static_cast<unsigned long long>(handover.n), static_cast<unsigned long long>(handover_failed));
+        std::printf("car hand-over ms    p50 %.0f  p95 %.0f  p99 %.0f  (%llu given, %llu not within 2 s, %llu went to another player who reached for the same car)\n", handover.pct(0.5) * 1e3, handover.pct(0.95) * 1e3, handover.pct(0.99) * 1e3,
+                    static_cast<unsigned long long>(handover.n), static_cast<unsigned long long>(handover_failed), static_cast<unsigned long long>(handover_beaten));
     if (a.npcs > 0)
         std::printf("street left out     %llu looks over 30 m off (mostly ones made again elsewhere), %llu stale\n", static_cast<unsigned long long>(npc_far),
                     static_cast<unsigned long long>(npc_stale));
@@ -643,6 +647,14 @@ int main(int argc, char** argv) {
     bool cover_ok = pairs >= kMinSamples && coverage >= 99.0;
     bool walk_ok = !walkers || (err_walk.n >= kMinSamples && err_walk.pct(0.95) <= 0.15);
     bool drive_ok = !drivers || (err_drive.n >= kMinSamples && err_drive.pct(0.95) <= 0.50);
+    bool hand_ok = true;
+    if (a.carjack) { // none tried is not "none failed"
+        const uint64_t tried = handover.n + handover_failed;
+        const double given = tried ? 100.0 * static_cast<double>(handover.n) / static_cast<double>(tried) : 0.0, limit = 250.0 + a.rtt_ms + 3 * a.jitter_ms;
+        hand_ok = tried >= 20 && given >= 99.0 && handover.pct(0.95) * 1e3 <= limit;
+        std::printf("car hand-overs      %llu tried (20 at least), %.1f%% given (99%%), p95 %.0f ms (%.0f): %s%s\n", static_cast<unsigned long long>(tried), given, handover.pct(0.95) * 1e3, limit,
+                    hand_ok ? "pass" : "FAIL", tried < 20 ? " (too few players near each other: --scenario crowd, more clients, or longer)" : "");
+    }
     std::printf("targets: generator %s, tick p99<=8ms %s, coverage>=99%% %s, on-foot p95<=15cm %s, driving p95<=50cm %s\n", gen_ok ? "ok" : "INVALID RUN",
                 tick_ok ? "pass" : "FAIL", cover_ok ? "pass" : "FAIL", walk_ok ? (walkers ? "pass" : "n/a") : "FAIL", drive_ok ? (drivers ? "pass" : "n/a") : "FAIL");
 
@@ -664,5 +676,5 @@ int main(int argc, char** argv) {
         }
     }
     // 3: the load generator fell behind, the numbers mean nothing. 4: they mean something and a target was missed.
-    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok ? 0 : 4;
+    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok && hand_ok ? 0 : 4;
 }

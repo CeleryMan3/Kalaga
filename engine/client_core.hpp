@@ -232,6 +232,7 @@ private:
     void on_reliable(Reader& r, uint64_t ctr);
     void on_answer(Reader& r);
     uint32_t tok() const { return wire_token(token_, epoch_); } // what our messages carry
+    void drop_signals(uint16_t from);
     bool over_a_second_old(const std::string& stamp) const;     // a combat event's `name`: when it happened
     void send_sealed(const uint8_t* plain, size_t n, size_t prefix);
     int lose_ = 0;
@@ -309,6 +310,7 @@ private:
     std::map<std::string, Ask> asks_; // world variables proposed and not yet confirmed
     bool host_ = false, have_health_ = false, has_spawn_ = false;
     uint8_t life_ = 0;
+    std::unordered_map<std::string, uint16_t> signal_from_; // signals ("ev.") a player's game said: whose
     uint16_t hurt_seen_ = 0; // SnapshotHeader::hurt, as far as it was told to on_damage_
     int health_ = 100, max_street_ = kMissionK0;
     Bye bye_ = Bye::Gone;

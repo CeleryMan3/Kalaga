@@ -1167,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 13);
+    CHECK(kProtocol == 14);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -2015,8 +2015,8 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 13);
-    pkt[2] = 12; // the build before this one: its Use and its projectile ends mean something else, so it is told to update, not let in
+    static_assert(kProtocol == 14);
+    pkt[2] = 13; // the build before this one: its states are laid out differently, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     n = raw.recv(in, sizeof in, from);
@@ -2132,7 +2132,7 @@ static void test_entities() {
     CHECK(!at(lo, entity_id(hi_id, 0)));                       // the other game's street is not heard
     CHECK(!at(lo, entity_id(lo_id, 0)));                       // and nobody is sent its own
     const Replica* p = at(hi, lo_id);                          // a player's description travels the same way
-    CHECK(p && p->has_meta && p->meta.model == 0xAA && p->meta.model2 == 0xBB && p->meta.seat == 1 && p->meta.kind == Kind::Player);
+    CHECK(p && p->has_meta && p->meta.model == 0xAA && p->meta.model2 == 0xBB && p->meta.seat == 0 && p->meta.kind == Kind::Player); // (on foot and on its way into no car: a seat means nothing)
     meta[lo].model2 = 0;                                       // out of the car
     run(200);
     CHECK(at(hi, lo_id) && at(hi, lo_id)->meta.model2 == 0);
@@ -4213,17 +4213,18 @@ static void test_plugin_boxes() {
 
 // A pretend car: what the game's natives would make of the work, to compare with what its own game says.
 static void test_car_work() {
-    struct Car { uint8_t on = 0, open = 0, broken = 0, tyres = 0, windows = 0; int health = 1000; uint32_t paint = 0; int repairs = 0; };
-    const vmp::CarCan all{true, true, true};
+    struct Car { uint8_t on = 0, open = 0, broken = 0, tyres = 0, windows = 0; int health = 1000, engine = 1000; uint32_t paint = 0; int repairs = 0; };
+    const vmp::CarCan all{true, true, true, true};
     const auto work = [&](Car& c, vmp::CarShown& shown, const Detail& d, const VehicleLook& l) {
         const vmp::CarWork w = vmp::car_work(shown, d, l, all);
-        if (w.repair) { c.repairs++; c.broken = c.tyres = c.windows = c.open = 0; c.health = 1000; c.on = kCarEngine; } // (a repair may start it, shut its doors ...)
-        if (w.wreck) { c.on = kCarWrecked; c.health = 0; }
-        if (w.burn) c.on |= kCarBurning;
+        if (w.repair) { c.repairs++; c.broken = c.tyres = c.windows = c.open = 0; c.health = c.engine = 1000; c.on = kCarEngine; } // (a repair may start it, shut its doors ...)
+        if (w.wreck) { c.on = kCarWrecked; c.health = c.engine = 0; }
+        if (w.burn) { c.on |= kCarBurning; c.engine = 0; }
         c.on = static_cast<uint8_t>((c.on & ~w.switches) | (w.then.on & w.switches));
         c.tyres |= w.burst; c.windows |= w.smash; c.broken |= w.tear;
         c.open = static_cast<uint8_t>((c.open | w.open) & ~w.shut & ~w.tear);
         if (w.health) c.health = w.then.look.health;
+        if (w.engine) c.engine = w.then.look.engine;
         if (w.primary) c.paint = w.then.look.primary;
         shown = w.then;
         CHECK(!vmp::car_work(shown, d, l, all).any()); // done is done
@@ -4235,11 +4236,14 @@ static void test_car_work() {
     Detail d;
     VehicleLook l;
     d.known = kAll;
-    l.known = kLookPaint | kLookHealth | kLookBroken | kLookTyres | kLookWindows;
-    l.health = 1000; l.primary = 5;
+    constexpr uint8_t kAllLooks = kLookPaint | kLookHealth | kLookBroken | kLookTyres | kLookWindows | kLookEngine;
+    l.known = kAllLooks;
+    l.health = l.engine = 1000; l.primary = 5;
     int wrong = 0;
     for (int i = 0; i < 20000; ++i) { // any state after any other: the car ends up as it is over there
-        switch (rng() % 9) {
+        switch (rng() % 11) {
+        case 9: l.engine = static_cast<uint16_t>(rng() % 101 * 10); break;
+        case 10: d.on = static_cast<uint8_t>(kCarEngine | kCarBurning); break;
         case 0: l.broken = static_cast<uint8_t>(rng() & 0x3F); break;
         case 1: l.tyres = static_cast<uint8_t>(rng()); break;
         case 2: l.windows = static_cast<uint8_t>(rng()); break;
@@ -4247,13 +4251,14 @@ static void test_car_work() {
         case 4: d.open = static_cast<uint8_t>(rng() & 0x3F); break;
         case 5: d.on = static_cast<uint8_t>(rng() & (kCarEngine | kCarLights | kCarSiren)); break;
         case 6: d.on = kCarWrecked; break;
-        case 7: l = VehicleLook{}; l.known = kLookPaint | kLookHealth | kLookBroken | kLookTyres | kLookWindows; l.health = 1000; l.primary = static_cast<uint32_t>(1 + rng() % 9); d.on = kCarEngine; d.open = 0; break; // from the workshop
+        case 7: l = VehicleLook{}; l.known = kAllLooks; l.health = l.engine = 1000; l.primary = static_cast<uint32_t>(1 + rng() % 9); d.on = kCarEngine; d.open = 0; break; // from the workshop
         default: break;
         }
         work(car, shown, d, l);
         const bool wreck = d.on & kCarWrecked;
         if (car.broken != l.broken || car.tyres != l.tyres || car.windows != l.windows || car.open != static_cast<uint8_t>(d.open & ~l.broken) || car.paint != l.primary ||
-            car.on != d.on || (!wreck && std::abs(car.health - l.health) >= vmp::kHealthRise)) ++wrong;
+            car.on != d.on || (!wreck && std::abs(car.health - l.health) >= vmp::kHealthRise) ||
+            std::abs(car.engine - (d.on & (kCarWrecked | kCarBurning) ? 0 : l.engine)) >= vmp::kHealthRise) ++wrong;
     }
     CHECK(wrong == 0);
 
@@ -4290,6 +4295,214 @@ static void test_fate() {
     CHECK(vmp::fate(true, gone - 16'000, gone, gone) == Fate::Exploded);   // the blast a frame before it went
     CHECK(vmp::fate(true, gone - 400'000, gone, gone) == Fate::Lost);      // something else was burning there
     CHECK(vmp::blast_reach(0, 0) == 4.0f && vmp::blast_reach(100, 0.033f) > 6.0f && vmp::blast_reach(290, 1) == 12.0f);
+}
+
+// A death is shown to the one who died before it is over, however short: the last of the
+// health it lost is told in that life's snapshots only.
+static void test_death_is_seen() {
+    Party g(2, [](ServerConfig& c) { c.hit_damage = 100; c.respawn_ms = 0; c.regen_per_s = 0; });
+    g[1].pos = {10, 0, 0};
+    int lost = 0;
+    std::vector<int> died;
+    g.c(1).set_damage_hook([&](uint8_t, int n) { lost += n; });
+    g.run(400);
+    const uint8_t life = g.c(1).life();
+    const auto fire = [&] { g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 100, 5); };
+    g[1].held = true; // its line is bad just then
+    fire();
+    g.run(400);
+    CHECK(g.c(1).life() == life && !g.c(1).dead());
+    g[1].held = false;
+    bool dead = false;
+    g.run(150, [&] { return dead = g.c(1).dead(); });
+    CHECK(dead && lost == 100 && g.c(1).life() == life);
+    // Its game dies too, and is whole again a while later: only then does the next life begin.
+    g[1].flags = kFlagDead;
+    g.run(600);
+    CHECK(g.c(1).life() == life && g.c(1).dead());
+    g[1].flags = 0;
+    g.run(200);
+    CHECK(static_cast<uint8_t>(life + 1) == g.c(1).life() && g.c(1).health() == 100 && lost == 100);
+    // A client with no game has no death of its own to tell of: a moment, and it is back.
+    fire();
+    g.run(150, [&] { return g.c(1).dead(); });
+    CHECK(g.c(1).dead());
+    g.run(600);
+    CHECK(static_cast<uint8_t>(life + 2) == g.c(1).life() && lost == 200);
+    // One whose game is loading has not seen it: it waits for it.
+    fire();
+    g.run(150, [&] { return g.c(1).dead(); });
+    g[1].flags = kFlagAway;
+    g.run(600);
+    CHECK(static_cast<uint8_t>(life + 2) == g.c(1).life());
+    g[1].flags = 0;
+    g.run(400);
+    CHECK(static_cast<uint8_t>(life + 3) == g.c(1).life());
+    CHECK(g.finish().deaths == 3);
+}
+
+// What a player's game signals (the host's jump) is of the world it was said in, and of that player.
+static void test_signal_of_its_world() {
+    for (int order = 0; order < 3; ++order) {
+        Party g(2, [](ServerConfig& c) { c.max_players = 4; });
+        g.run(300);
+        const int host = g.c(0).host() ? 0 : 1, guest = 1 - host;
+        int heard = 0;
+        g.c(guest).set_var_hook([&](const std::string& k, const std::string&) { heard += k == "ev.warp"; });
+        const std::string jump = "1 2 3 1 " + std::to_string(g.c(host).id()) + " 0";
+        g.c(host).set_var("ev.warp", jump);
+        g.run(200);
+        CHECK(heard == 1 && g.c(guest).vars().count("ev.warp"));
+        heard = 0;
+        g[guest].held = true;
+        g.c(host).set_var("ev.warp", "4 5 6 2 " + std::to_string(g.c(host).id()) + " 0");
+        g.run(200);
+        if (order < 2) g.server->command("world p" + std::to_string(guest) + " 1");
+        else g.c(host).disconnect(); // gone before the guest hears of either
+        g.run(300);
+        if (order == 1) std::reverse(g[guest].waiting.begin(), g[guest].waiting.end()); // the newest first: the jump reaches it in the other world
+        g[guest].held = false;
+        g.run(300);
+        CHECK((order < 2) == (g.c(guest).world() == 1));
+        CHECK(order != 1 || heard == 0);
+        CHECK(!g.c(guest).vars().count("ev.warp")); // what a game acts on, a frame later, is not there any more
+        if (order == 2) continue;
+        // In the same world again it hears the next one, and none of the old.
+        heard = 0;
+        g.server->command("world p" + std::to_string(guest) + " 0");
+        g.run(400);
+        CHECK(heard == 0);
+        g.c(host).set_var("ev.warp", "7 8 9 3 " + std::to_string(g.c(host).id()) + " 0");
+        g.run(200);
+        CHECK(heard == 1);
+    }
+}
+
+// No seat is given out that the car does not have, by the rider's own game's count.
+static void test_seats_of_the_car() {
+    Party g(1, [](ServerConfig& c) { c.max_players = 8; });
+    g[0].flags = kFlagVehicle; g[0].meta.model = 1; g[0].meta.model2 = 0x777;
+    g.run(300);
+    const uint16_t car = g.c(0).my_car();
+    std::vector<int> told(6, -1);
+    for (int i = 1; i <= 5; ++i) {
+        auto& x = g.add("r" + std::to_string(i), {1, 0, 0});
+        x.flags = kFlagVehicle; x.meta.model = 2; x.meta.model2 = 0x777; x.meta.car = car; x.meta.seat = 1; x.meta.room = 3; // four doors
+        x.core->set_seat_hook([&told, i](uint16_t, uint8_t s) { told[static_cast<size_t>(i)] = s; });
+        g.run(120);
+    }
+    g.run(300);
+    CHECK(told[1] == -1 && told[2] == 2 && told[3] == 3 && told[4] == 0 && told[5] == 0);
+    std::multiset<int> seats;
+    for (int i = 1; i <= 5; ++i) if (const Replica* r = g.seen(0, i); r && r->meta.car == car) { seats.insert(r->meta.seat); CHECK(r->meta.room == 0); }
+    CHECK(seats == std::multiset<int>({1, 2, 3}));
+    g[5].meta.seat = 7; // a seat there is none of, even free
+    g[3].flags = 0; g[3].meta.model2 = 0; g[3].meta.car = kNoLink; g[3].meta.seat = g[3].meta.room = 0;
+    g.run(300);
+    const Replica* r = g.seen(0, 5);
+    const Replica* r4 = g.seen(0, 4);
+    CHECK(r && r4 && (r->meta.car == car) != (r4->meta.car == car) && std::max(r->meta.car == car ? r->meta.seat : 0, r4->meta.car == car ? r4->meta.seat : 0) == 3); // one of the two gets the free one
+}
+
+// Harm that finds its owner's queue full waits for room: that game's ped would live on otherwise.
+static void test_harm_waits_for_room() {
+    Party g(8, [](ServerConfig& c) { c.max_players = 8; c.hit_damage = 0; });
+    int owner = 0;
+    for (int i = 0; i < 8; ++i) if (g.c(i).authority()) owner = i;
+    for (int i = 0; i < 8; ++i) g[i].pos = {static_cast<float>(i % 3), static_cast<float>(i / 3), 0};
+    constexpr int kPeds = 30;
+    for (int k = 0; k < kPeds; ++k) {
+        OwnedEntity e;
+        e.k = static_cast<uint8_t>(k); e.kind = Kind::Ped; e.model = 0x50; e.pos = {1, 1, 0};
+        e.has_detail = true; e.look.known = kLookHealth; e.look.health = 10000;
+        g[owner].list.push_back(e);
+    }
+    g.run(900);
+    const int other = owner ? 0 : 1;
+    std::vector<uint16_t> peds(kPeds, kNoLink);
+    for (uint16_t id : g.c(other).live()) if (is_entity(id)) peds[g.c(other).replicas()[id].meta.k] = id;
+    CHECK(std::count(peds.begin(), peds.end(), kNoLink) == 0);
+    std::map<int, int> left; // k -> the health it was last told is left
+    g.c(owner).set_harm_hook([&](int k, uint8_t, uint16_t, int, int hp) { left[k] = hp; });
+    g[owner].held = true; // it hears nothing and acks nothing, for longer than its combat lane has room
+    for (int i = 0; i < 70; ++i) {
+        for (int who = 0; who < 8; ++who) if (who != owner) for (int n = 0; n < 4; ++n) g.c(who).harm(peds[static_cast<size_t>((i * 4 + n + who * 4) % kPeds)], 1, false, Cause::Melee);
+        g.run(90);
+    }
+    g.run(700);
+    g.c(other).harm(peds[0], 200, true, Cause::Melee); // the last of it: one is killed
+    g.run(700);
+    CHECK(left.empty());
+    g[owner].held = false;
+    const auto told_all = [&] { // it is told what everyone else sees
+        for (int k = 0; k < kPeds; ++k) {
+            const Replica& r = g.c(other).replicas()[peds[static_cast<size_t>(k)]];
+            if (!left.count(k) || left[k] != r.meta.look.health) return false;
+        }
+        return true;
+    };
+    g.run(9000, told_all);
+    CHECK(told_all() && left[0] == 0);
+    CHECK(g.finish().harm_held > 0);
+}
+
+// Getting into a car is shown from its first step: which car, which seat.
+static void test_boarding() {
+    Party g(2);
+    const int host = g.c(0).authority() ? 0 : 1, guest = 1 - host;
+    g[0].pos = {0, 0, 0}; g[1].pos = {4, 0, 0};
+    OwnedEntity e;
+    e.k = 7; e.kind = Kind::Vehicle; e.model = 0x900; e.pos = {2, 2, 0};
+    g[host].list.push_back(e);
+    g.run(600);
+    uint16_t car = kNoLink;
+    for (uint16_t id : g.c(guest).live()) if (is_entity(id)) car = id;
+    CHECK(car != kNoLink);
+    const auto into = [&](int who) { const Replica* r = g.seen(1 - who, who); return r ? std::make_pair(r->meta.car, static_cast<int>(r->meta.seat)) : std::make_pair(uint16_t{1}, -1); };
+    g[guest].meta.car = car; g[guest].meta.seat = 1; // by its id
+    g[host].meta.car = 7; g[host].meta.seat = 0;     // a car of its own street: by its index
+    g.run(300);
+    CHECK(into(guest) == std::make_pair(car, 1) && into(host) == std::make_pair(car, 0));
+    const Replica* stands = shown(g.c(guest), car);
+    CHECK(stands && stands->valid && g.c(host).my_car() == kNoLink); // nobody has it yet: it stands there still
+    g[guest].meta.car = kNoLink; g[guest].meta.seat = 0; // it thinks better of it
+    g[host].flags = kFlagVehicle; g[host].meta.model2 = 0x900; g[host].meta.car = kNoLink; // and this one is in
+    g[host].list.clear(); g[host].pos = {2, 2, 0};
+    g.run(300);
+    CHECK(into(guest).first == kNoLink);
+    g[guest].pos = {60, 0, 0}; g[guest].meta.car = car; // not from over there
+    g.run(2300);
+    CHECK(into(guest).first == kNoLink && g.finish().violations == 0);
+}
+
+// The engine's health travels beside the body's, through a hand-over too, in whatever unit the game has.
+static void test_engine_health() {
+    Party g(2);
+    g[0].flags = kFlagVehicle; g[0].meta.model = 1; g[0].meta.model2 = 0x777;
+    g[0].detail.known = kCarEngine; g[0].detail.on = kCarEngine;
+    g[0].meta.look.known = kLookHealth | kLookEngine; g[0].meta.look.health = 900; g[0].meta.look.engine = 340;
+    g.run(400);
+    const Replica* r = g.seen(1, 0);
+    CHECK(r && (r->meta.look.known & kLookEngine) && r->meta.look.engine == 340 && r->meta.look.health == 900);
+    const uint16_t car = g.c(0).my_car();
+    OwnedEntity left; // it gets out: the car stands there as it was
+    left.k = kParkedK; left.kind = Kind::Vehicle; left.model = 0x777; left.has_detail = true; left.look = g[0].meta.look;
+    g[0].flags = 0; g[0].meta = {}; g[0].meta.model = 1; g[0].detail = {}; g[0].list.push_back(left);
+    g.run(500);
+    const Replica* p = shown(g.c(1), car);
+    CHECK(p && p->meta.look.engine == 340);
+
+    vmp::EngineUnit u;
+    uint16_t w = 0;
+    CHECK(!u.to_wire(1000, w)); // not known yet: nothing is said
+    for (int i = 0; i < 3; ++i) u.look(1000, 1);
+    u.look(400, 1); u.look(1000, 0.5f); // a car that is not whole settles nothing
+    CHECK(u.full() == 0);
+    u.look(1000, 1);
+    CHECK(u.full() == 1000 && u.to_wire(456, w) && w == 460 && u.to_game(460) == 460 && u.to_wire(-3000, w) && w == 0 && !u.to_wire(NAN, w));
+    vmp::EngineUnit one;
+    for (int i = 0; i < 4; ++i) one.look(1, 1);
+    CHECK(one.full() == 1 && one.to_wire(0.456f, w) && w == 460 && std::fabs(one.to_game(460) - 0.46f) < 1e-5f && !one.to_wire(1000, w));
 }
 
 int main() {
@@ -4367,6 +4580,12 @@ int main() {
     test_plugin_boxes();
     test_car_work();
     test_fate();
+    test_death_is_seen();
+    test_signal_of_its_world();
+    test_seats_of_the_car();
+    test_harm_waits_for_room();
+    test_boarding();
+    test_engine_health();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

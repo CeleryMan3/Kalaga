@@ -86,6 +86,7 @@ struct ServerStats {
     uint64_t interest_early = 0; // looks at something beyond the radius because it is closing in
     uint64_t save_tick_us = 0;  // what handing the last save to the saver cost the tick
     uint64_t seats_contested = 0; // states of a passenger in a seat another one has
+    uint64_t harm_held = 0; // harm that waited for room in its owner's queue
     uint64_t harm_merged = 0, car_handovers = 0, vars_refused = 0; // harm reports folded into one per ped per tick; street cars taken over; host variables refused
     uint64_t stale_epoch = 0;  // messages of a world their sender had been moved out of
     uint64_t chat_missed = 0;  // lines of chat a player with too many waiting was not sent

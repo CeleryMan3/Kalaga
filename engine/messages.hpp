@@ -55,6 +55,11 @@
 // client's messages carry the one they are of, and only those of the present one are heard.
 // A passenger is told the seat it was given. A refused Connect says why.
 //
+// Protocol 14: a client says which death it has seen (`heard`), so nobody is brought back before
+// it knows; a passenger how many seats the car has in its game; a player on foot which car, and
+// which seat, it is getting into. A variable a game signals says whose it is and of which world.
+// A vehicle's engine health travels beside its body's.
+//
 // Sealed client messages carry the player's slot in clear after the header, so the
 // server finds the session by slot, not by address: a client whose address changes
 // (a NAT rebinding, Wi-Fi to mobile) just carries on.
@@ -71,7 +76,7 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 13;
+constexpr uint8_t kProtocol = 14;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
@@ -195,13 +200,14 @@ struct Detail {
     bool operator==(const Detail&) const = default;
 };
 // kLookHealth alone is also how a ped's health travels: in its game's own points, kept by the server.
-enum : uint8_t { kLookPaint = 1, kLookHealth = 2, kLookBroken = 4, kLookTyres = 8, kLookWindows = 16 };
+enum : uint8_t { kLookPaint = 1, kLookHealth = 2, kLookBroken = 4, kLookTyres = 8, kLookWindows = 16, kLookEngine = 32 };
 constexpr uint16_t kMaxLookHealth = 10000;
 struct VehicleLook {
     uint8_t known = 0, broken = 0;
     uint32_t primary = 0, secondary = 0;
     uint16_t health = 0;
     uint8_t tyres = 0, windows = 0; // burst tyres, windows that are gone: a bit each, up to eight
+    uint16_t engine = 0;            // the engine's health, 0..1000
     bool operator==(const VehicleLook&) const = default;
 };
 
@@ -221,6 +227,7 @@ struct Meta {
     uint64_t model = 0, model2 = 0;
     uint16_t car = kNoLink;
     uint8_t seat = 0;
+    uint8_t room = 0; // only in what a passenger's game says: how many passenger seats that car has there (0: it does not say)
     uint16_t owner = kNoLink;
     uint8_t k = 0;
     Kind kind = Kind::Player;
@@ -257,7 +264,10 @@ struct StateMsg {
     Vec3 pos, vel;
     float heading = 0;
     uint8_t flags = 0;
-    Meta meta; // kind is not sent: a State is a player
+    uint8_t heard = 0; // the life this client knows itself to be in (its low seven bits), and 128 if it knows it is dead
+    // Kind is not sent: a State is a player. On foot (no kFlagVehicle) `car` and `seat` are what
+    // it is getting into: an id, or below kMaxOwned an index of its own street.
+    Meta meta;
     bool has_detail = false;
     Detail detail;
 };
@@ -525,7 +535,7 @@ inline bool ped_part(const Detail& d) { return d.ped || d.ped2 || d.move || d.ya
 inline bool car_part(const Detail& d) { return d.known || d.on || d.open || d.tilt_pitch || d.tilt_roll || d.steer; }
 inline size_t look_size(const VehicleLook& v) {
     return 1u + ((v.known & kLookPaint) ? 8u : 0u) + ((v.known & kLookHealth) ? 2u : 0u) + ((v.known & kLookBroken) ? 1u : 0u) +
-           ((v.known & kLookTyres) ? 1u : 0u) + ((v.known & kLookWindows) ? 1u : 0u);
+           ((v.known & kLookTyres) ? 1u : 0u) + ((v.known & kLookWindows) ? 1u : 0u) + ((v.known & kLookEngine) ? 2u : 0u);
 }
 inline void put_look(Writer& w, const VehicleLook& v) {
     w.u8(v.known);
@@ -534,16 +544,18 @@ inline void put_look(Writer& w, const VehicleLook& v) {
     if (v.known & kLookBroken) w.u8(v.broken);
     if (v.known & kLookTyres) w.u8(v.tyres);
     if (v.known & kLookWindows) w.u8(v.windows);
+    if (v.known & kLookEngine) w.u16(v.engine);
 }
 inline bool get_look(Reader& r, VehicleLook& v) {
     v = {};
     v.known = r.u8();
-    if (v.known & ~31) return false;
+    if (v.known & ~63) return false;
     if (v.known & kLookPaint) { v.primary = r.u32(); v.secondary = r.u32(); if (!(v.primary || v.secondary)) return false; }
     if (v.known & kLookHealth) { v.health = r.u16(); if (v.health > kMaxLookHealth) return false; }
     if (v.known & kLookBroken) { v.broken = r.u8(); if (v.broken & ~kDoorMask) return false; }
     if (v.known & kLookTyres) v.tyres = r.u8();
     if (v.known & kLookWindows) v.windows = r.u8();
+    if (v.known & kLookEngine) { v.engine = r.u16(); if (v.engine > 1000) return false; }
     return r.ok();
 }
 inline void put_meta(Writer& w, const Meta& m) {
@@ -573,7 +585,7 @@ inline size_t encode(const StateMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     w.u32(m.token); w.u32(m.seq); w.u64(m.client_time); w.u64(m.sample_time);
     for (uint16_t a : m.rel_ack) w.u16(a);
     w.f32(m.pos.x); w.f32(m.pos.y); w.f32(m.pos.z); put_vel(w, m.vel); w.u16(move_heading(m.heading, m.has_detail)); w.u8(m.flags);
-    w.u64(m.meta.model); w.u64(m.meta.model2); w.u16(m.meta.car); w.u8(m.meta.seat);
+    w.u64(m.meta.model); w.u64(m.meta.model2); w.u16(m.meta.car); w.u8(static_cast<uint8_t>((m.meta.seat & 15) | (m.meta.room << 4))); w.u8(m.heard);
     if (m.has_detail) { put_detail(w, m.detail); put_look(w, m.meta.look); }
     return w.size();
 }
@@ -582,7 +594,7 @@ inline bool decode(StateMsg& m, Reader& r) {
     for (uint16_t& a : m.rel_ack) a = r.u16();
     m.pos.x = r.f32(); m.pos.y = r.f32(); m.pos.z = r.f32(); m.vel = get_vel(r); m.heading = read_heading(r, m.has_detail); m.flags = r.u8();
     m.meta = {};
-    m.meta.model = r.u64(); m.meta.model2 = r.u64(); m.meta.car = r.u16(); m.meta.seat = r.u8(); m.meta.kind = Kind::Player;
+    m.meta.model = r.u64(); m.meta.model2 = r.u64(); m.meta.car = r.u16(); const uint8_t seat = r.u8(); m.meta.seat = seat & 15; m.meta.room = seat >> 4; m.heard = r.u8(); m.meta.kind = Kind::Player;
     m.detail = {}; m.meta.look = {};
     if (m.has_detail && (!get_detail(r, m.detail) || !get_look(r, m.meta.look))) return false;
     return r.ok() && r.left() == 0;
@@ -625,7 +637,7 @@ inline bool decode(EntitiesMsg& m, Reader& r) {
 
 // The least a server may be told to spend on a client per tick: a snapshot's header and one
 // record with everything that can follow it. With less, that record would never go out.
-constexpr size_t kMaxDetailSize = 1 + 2 + 4 + 2 + 1 + 1 + 1 + 2 + 1, kMaxLookSize = 1 + 8 + 2 + 1 + 1 + 1;
+constexpr size_t kMaxDetailSize = 1 + 2 + 4 + 2 + 1 + 1 + 1 + 2 + 1, kMaxLookSize = 1 + 8 + 2 + 1 + 1 + 1 + 2;
 constexpr size_t kMinTickBytes = kSealOverhead + kSnapshotHeaderSize + kRecordSize + kMetaSize + kMaxLookSize + kMaxDetailSize;
 constexpr int min_client_kbps(int tick_rate) { return static_cast<int>((kMinTickBytes * static_cast<size_t>(tick_rate) + 124) / 125); }
 inline void encode(const SnapshotHeader& h, Writer& w) {

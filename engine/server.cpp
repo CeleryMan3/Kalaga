@@ -322,6 +322,8 @@ struct Client {
     uint8_t life = 0;
     uint16_t hurt = 0; // what others took of its health in this life, in all (SnapshotHeader::hurt)
     bool dead = false, client_dead = false; // dead for everyone / its own game says it is
+    bool died = false;                      // its own game has been dead in this death
+    uint64_t knows_us = 0;                  // when it first said that it knows of this death (StateMsg::heard)
     uint64_t dead_until_us = 0, last_hit_us = 0, joined_us = 0, life_since_us = 0;
     // an address this session's packets started to come from, until it answers a PathCheck
     Addr path_addr;
@@ -345,7 +347,7 @@ struct Owned {
     struct HarmTotal { uint32_t token = 0; uint16_t slot = kNoLink, total = 0; };
     HarmTotal harm[16];
     // What players' games did to it since the last tick, told to its owner once per tick.
-    struct PendingHarm { bool on = false; uint8_t cgen = 0; bool kill = false; int taken = 0; int attacker = 0; } ph;
+    struct PendingHarm { bool on = false; uint8_t cgen = 0; bool kill = false; int taken = 0; int attacker = 0; bool waits = false; } ph;
 };
 struct Tomb { uint16_t id; uint8_t gen; uint64_t until_us; };
 struct WorldTomb { uint16_t id; uint8_t gen, world; uint64_t until_us; }; // a player who left a world: gone for those in it
@@ -569,6 +571,7 @@ struct Server::Impl final : ScriptApi {
     }
     void send_sealed_to(Client& c, const uint8_t* plain, size_t n, const Addr& to) { send(out, seal(c.sess, true, plain, n, kPrefix, out, sizeof out), to); }
 
+    static bool lane_full(const Client& c, int lane) { return lane != kLaneSession && c.rel[lane].size() >= (lane == kLaneCombat ? 512u : 256u); }
     uint16_t queue_rel(Client& c, RelKind kind, uint16_t player, std::string_view name, uint16_t other = 0, uint8_t value = 0,
                        std::string_view text = {}, uint8_t damage = 0, uint8_t life = 0, uint16_t hp = 0) {
         const int lane = lane_of(kind);
@@ -576,7 +579,7 @@ struct Server::Impl final : ScriptApi {
         // A client is dropped for a queue it does not empty (tick: no ack for 30 s), not for one
         // the server filled: past a cap, combat and chat events are shed; the session lane holds
         // what must arrive and is only this long when something is badly wrong.
-        if (lane != kLaneSession && q.size() >= (lane == kLaneCombat ? 512u : 256u)) { stats.shed_events++; return c.rel_next[lane]; }
+        if (lane_full(c, lane)) { stats.shed_events++; return c.rel_next[lane]; }
         if (q.size() >= 8192) { c.choked = true; return c.rel_next[lane]; }
         RelOut m{};
         m.id = c.rel_next[lane]++; m.player = player; m.other = other; m.hp = hp; m.kind = kind; m.value = value; m.damage = damage; m.life = life;
@@ -899,7 +902,15 @@ struct Server::Impl final : ScriptApi {
             if (!signals.count(key) && signals.size() >= (from_client ? 8u : 24u)) return false;
             signals[key] = {value, now_us() + 10'000'000};
             // What a game signals is of the world it is in: a jump there moves nobody elsewhere.
-            for (Client& c : clients) if (c.active && (!from_client || c.world == clients[static_cast<size_t>(from)].world)) queue_rel(c, RelKind::Var, 0, key, 0, 0, value);
+            // Each is told whose it is (player: that one's generation, other: its slot + 1) and of
+            // which of its own stays in that world (value: its epoch): one that arrives after
+            // either has changed is not heard.
+            for (Client& c : clients) {
+                if (!c.active) continue;
+                if (!from_client) { queue_rel(c, RelKind::Var, 0, key, 0, 0, value); continue; }
+                const Client& s = clients[static_cast<size_t>(from)];
+                if (c.world == s.world && !c.transit) queue_rel(c, RelKind::Var, s.b.gen, key, static_cast<uint16_t>(from + 1), c.epoch, value);
+            }
             return true;
         }
         auto it = world.vars.find(key);
@@ -1197,7 +1208,7 @@ struct Server::Impl final : ScriptApi {
     void set_dead(int slot, int killer, uint64_t now) {
         Client& c = clients[static_cast<size_t>(slot)];
         if (!c.active || c.dead) return;
-        c.dead = true; c.health = 0;
+        c.dead = true; c.health = 0; c.died = c.client_dead; c.knows_us = 0;
         c.dead_until_us = now + static_cast<uint64_t>(std::max(cfg.respawn_ms, 0)) * 1000;
         c.b.flags |= kFlagDead;
         c.b.detail = {};
@@ -2039,24 +2050,33 @@ struct Server::Impl final : ScriptApi {
         }
         // Told to the owner at the next tick, with whatever else hurt it meanwhile: a crowd
         // shooting one ped is one message to its game, not one per shooter per report.
-        if (!e.ph.on) { e.ph = {true, e.cgen, false, 0, slot}; harm_dirty.push_back(idx); }
+        if (!e.ph.on) { e.ph = {true, e.cgen, false, 0, slot, false}; if (std::find(harm_dirty.begin(), harm_dirty.end(), idx) == harm_dirty.end()) harm_dirty.push_back(idx); }
         else stats.harm_merged++;
         if (kill) e.ph.kill = true; else e.ph.taken += taken;
         e.ph.attacker = slot; // the last one heard: who it is put down to
     }
     std::vector<size_t> harm_dirty;
     void flush_harm() {
+        size_t later_n = 0;
         for (size_t idx : harm_dirty) {
             Owned& e = owned[idx];
             const Owned::PendingHarm ph = e.ph;
-            e.ph = {};
             const int owner = owner_at(idx);
+            // No room in its owner's queue (it is loading, or its line is bad): kept here, with
+            // all that comes to it meanwhile, until there is. Nothing else tells that game: a
+            // ped that is dead for everyone would go on living there.
+            if (ph.on && e.active && e.cgen == ph.cgen && owner >= 0 && clients[static_cast<size_t>(owner)].active && lane_full(clients[static_cast<size_t>(owner)], kLaneCombat)) {
+                if (!e.ph.waits) { e.ph.waits = true; stats.harm_held++; }
+                harm_dirty[later_n++] = idx;
+                continue;
+            }
+            e.ph = {};
             if (!ph.on || !e.active || e.cgen != ph.cgen || owner < 0 || !clients[static_cast<size_t>(owner)].active) continue;
             const bool kill = ph.kill || e.hp == 0;
             queue_rel(clients[static_cast<size_t>(owner)], RelKind::Harm, static_cast<uint16_t>(k_at(idx)), "", harm_who(ph.attacker, e.cgen),
                       static_cast<uint8_t>(kill ? kHarmKill : std::clamp(ph.taken, 1, kHarmKill - 1)), {}, 0, e.hp >= 0 ? 1 : 0, static_cast<uint16_t>(std::max(e.hp, 0)));
         }
-        harm_dirty.clear();
+        harm_dirty.resize(later_n);
     }
 
     // What the host's game may say for everyone, and in what form: its clock, its weather, a
@@ -2098,7 +2118,7 @@ struct Server::Impl final : ScriptApi {
         if (!decode(m, r) || !mine(c, m.token)) { stats.bad_packets++; return; }
         if (!within_rate(c, now)) return;
         c.last_recv_us = now;
-        if (slot != host || !current(c, m.token)) return; // it was the host a moment ago, or never was
+        if (slot != host || !current(c, m.token) || (c.transit && signal_key(m.key))) return; // it was the host a moment ago, or never was
         if (!host_may_set(m.key, m.value, slot)) { stats.vars_refused++; return; }
         // Five a second, and a client cannot fill the table: the last 32 places are the scripts' and the admin's.
         if (now - c.var_window_us > 1'000'000) { c.var_window_us = now; c.var_n = 0; }
@@ -2151,20 +2171,46 @@ struct Server::Impl final : ScriptApi {
         const Owned& e = owned[static_cast<size_t>(at)];
         return k_at(static_cast<size_t>(at)) == kParkedK && e.b.meta.model == model && world_at(static_cast<size_t>(at)) == c.world && near(e.b.pos, pos, 30.0f) ? said : kNoLink;
     }
+    // The car a player on foot says it is getting into: anyone's, if it is close by. Its game
+    // does not know the ids of its own street: those it says by their index.
+    uint16_t boards(const Client& c, int slot, uint16_t said, Vec3 pos) const {
+        const Body* b = nullptr;
+        uint8_t w = 0;
+        if (said < kMaxOwned) {
+            const Owned& e = owned[static_cast<size_t>(slot) * kMaxOwned + said];
+            if (!e.active) return kNoLink;
+            said = e.sid;
+        }
+        if (!is_entity(said)) return kNoLink;
+        const int32_t at = by_sid[said];
+        if (at <= -2) {
+            const Client& d = clients[static_cast<size_t>(-(at + 2))];
+            if (!d.active || d.transit) return kNoLink;
+            b = d.car_sid == said ? &d.b : &d.left_body; w = d.car_sid == said ? d.world : d.left_world;
+        } else if (at >= 0) {
+            const Owned& e = owned[static_cast<size_t>(at)];
+            if (!e.active || e.b.meta.kind != Kind::Vehicle) return kNoLink;
+            b = &e.b; w = world_at(static_cast<size_t>(at));
+        } else return kNoLink;
+        return w == c.world && near(b->pos, pos, 15.0f) ? said : kNoLink;
+    }
     // One passenger to a seat. Two games can each think theirs got in first: whoever the
     // server heard in it keeps it, and the other is shown in the next free one (and moves to
     // the one it says once that is free).
     void take_seat(const Client& c, int slot, StateMsg& m) {
-        uint16_t used = 1; // seat 0 is the driver's
+        // How many there are its own game says: ids of seats a car does not have would end up in
+        // the last one it has, two riders in it. The ones too many are left standing.
+        const int last = m.meta.room ? m.meta.room : 15;
+        uint32_t used = 1; // seat 0 is the driver's
         for (int i = 0; i < cfg.max_players; ++i) {
             const Client& o = clients[static_cast<size_t>(i)];
-            if (i != slot && o.active && o.b.has_state && (o.b.flags & kFlagVehicle) && o.b.meta.car == m.meta.car && o.b.meta.seat && !o.transit && o.world == c.world) used |= static_cast<uint16_t>(1u << o.b.meta.seat);
+            if (i != slot && o.active && o.b.has_state && (o.b.flags & kFlagVehicle) && o.b.meta.car == m.meta.car && o.b.meta.seat && !o.transit && o.world == c.world) used |= 1u << o.b.meta.seat;
         }
-        auto free = [&](int s) { return !(used & (1u << s)); };
+        auto free = [&](int s) { return s <= last && !(used & (1u << s)); };
         if (free(m.meta.seat)) return;
         stats.seats_contested++;
         if (c.b.meta.car == m.meta.car && c.b.meta.seat && free(c.b.meta.seat)) { m.meta.seat = c.b.meta.seat; return; }
-        for (int s = 1; s <= 15; ++s) if (free(s)) { m.meta.seat = static_cast<uint8_t>(s); return; }
+        for (int s = 1; s <= last; ++s) if (free(s)) { m.meta.seat = static_cast<uint8_t>(s); return; }
         m.meta.car = kNoLink; // more riders than seats
     }
     // Which car a state is in, by the server's ids. On the way in `m.meta.car` is what the
@@ -2177,7 +2223,12 @@ struct Server::Impl final : ScriptApi {
         const uint64_t model = m.meta.model2;
         m.meta.car = kNoLink;
         c.full_car = kNoLink;
-        if (!in_car) { leave_car(c, now); return; }
+        if (!in_car) {
+            leave_car(c, now);
+            if (!(m.flags & (kFlagVehicle | kFlagDead)) && !c.dead) m.meta.car = boards(c, slot, said, m.pos);
+            if (m.meta.car == kNoLink) m.meta.seat = 0;
+            return;
+        }
         if (m.meta.seat != 0) {
             leave_car(c, now);
             m.meta.car = ride_in(c, slot, said, model, m.pos);
@@ -2281,6 +2332,7 @@ struct Server::Impl final : ScriptApi {
         c.echo_client_time = m.client_time;
         c.echo_recv_us = now;
         c.last_seq = m.seq;
+        if (c.dead && !c.knows_us && m.heard == ((c.life & 127) | 128)) c.knows_us = now;
         // Of the world it was in before the server moved it: its acks and its clock count, where it stood does not.
         if (wire_token(c.token, c.epoch) != m.token) { stats.stale_epoch++; return; }
         const bool arrival = c.transit;
@@ -2335,12 +2387,14 @@ struct Server::Impl final : ScriptApi {
             m.pos = b.pos; m.heading = b.heading; m.meta = b.meta;
             m.flags = static_cast<uint8_t>((m.flags & kFlagDead) | (b.flags & kFlagVehicle));
             if (is_entity(m.meta.car) && by_sid[m.meta.car] == -1) m.meta.car = kNoLink; // the car has gone meanwhile
+            if (!(b.flags & kFlagVehicle)) { m.meta.car = kNoLink; m.meta.seat = 0; } // it gets into nothing just now
         } else {
             resolve_car(c, slot, m, now);
             const bool new_car = b.meta.model2 != m.meta.model2 || b.meta.car != m.meta.car || b.meta.seat != m.meta.seat ||
                                  ((b.flags ^ m.flags) & kFlagVehicle);
             take_details(b, m.detail, m.meta.look, m.meta, m.has_detail, new_car, c.dead || (m.flags & kFlagDead), now);
         }
+        m.meta.room = 0; // (the server's to know, not the others')
         if (away) b.detail.ped2 |= kPedAway;
         else b.detail.ped2 &= static_cast<uint8_t>(~kPedAway);
         const Vec3 was_at = b.pos;
@@ -2348,6 +2402,7 @@ struct Server::Impl final : ScriptApi {
         const bool first = !b.has_state;
         b.pos = m.pos; b.vel = m.vel; b.heading = m.heading;
         c.client_dead = (m.flags & kFlagDead) != 0;
+        c.died |= c.client_dead;
         b.flags = static_cast<uint8_t>((m.flags & kFlagsOfEntity) | (jump ? kFlagTeleport : 0) | (c.dead ? kFlagDead : 0)); // a jump: viewers snap, they do not glide
         b.sample_us = std::max(sample, b.sample_us);
         b.has_state = true;
@@ -2848,7 +2903,11 @@ struct Server::Impl final : ScriptApi {
             for (int lane = 0; lane < kLanes; ++lane) stuck |= !c.rel[lane].empty() && now - std::min(now, c.rel_wait_us[lane]) > 30'000'000; // it never acks
             if (stuck || (now > c.last_recv_us && now - c.last_recv_us > static_cast<uint64_t>(cfg.timeout_ms) * 1000)) { drop(i, true); continue; }
             if (c.dead) {
-                if (now >= c.dead_until_us && !c.client_dead) revive(i, now);
+                // Not before its game knows: the last of its lost health is said in this life's
+                // snapshots only, so a life that ended unseen would take nothing from it. Its game
+                // then dies too, and says so; one that has no such thing to say (a bot) is given a
+                // moment. A game that is loading has done neither yet.
+                if (now >= c.dead_until_us && !c.client_dead && !c.away && c.knows_us && (c.died || now - c.knows_us >= 250'000)) revive(i, now);
             } else if (second && c.health < 100 && cfg.regen_per_s > 0 && now - std::min(now, c.last_hit_us) > static_cast<uint64_t>(std::max(cfg.regen_after_ms, 0)) * 1000) {
                 c.health = std::min(100, c.health + cfg.regen_per_s);
             }

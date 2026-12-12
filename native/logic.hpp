@@ -3,6 +3,7 @@
 // tests (tests/tests.cpp) run it on Linux.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 #include "messages.hpp"
@@ -64,15 +65,15 @@ struct CarShown {
     mp::VehicleLook look;                // only what was really done (`known`: the groups ever told)
     bool operator==(const CarShown&) const = default;
 };
-struct CarCan { bool wreck = false, tyres = false, windows = false; }; // what this game has the natives for
+struct CarCan { bool wreck = false, tyres = false, windows = false, engine = false; }; // what this game has the natives for
 struct CarWork {
     bool repair = false;     // first: the game's own repair, which undoes everything,
     bool revive = false;     // (it was shown wrecked: it can be driven again)
     bool wreck = false, burn = false;                             // and then all of the rest
     uint8_t switches = 0;                                         // of mp::kCarEngine ...: to be set as `on` says
     uint8_t burst = 0, smash = 0, tear = 0, open = 0, shut = 0;   // tyres, windows, doors
-    bool health = false, primary = false, secondary = false;
-    bool any() const { return repair || wreck || burn || switches || burst || smash || tear || open || shut || health || primary || secondary; }
+    bool health = false, engine = false, primary = false, secondary = false;
+    bool any() const { return repair || wreck || burn || switches || burst || smash || tear || open || shut || health || engine || primary || secondary; }
     CarShown then; // what it shows once this is done
 };
 // A burst tyre, a window that went, a door torn off and a dent come back only by the game's
@@ -83,7 +84,7 @@ inline CarWork car_work(const CarShown& shown, const mp::Detail& d, const mp::Ve
     constexpr uint8_t kSwitches = mp::kCarEngine | mp::kCarLights | mp::kCarSiren | mp::kCarHorn, kWreck = mp::kCarWrecked | mp::kCarBurning;
     CarWork w;
     const uint8_t known = static_cast<uint8_t>(d.known & (kSwitches | mp::kCarDoors | (can.wreck ? kWreck : 0)));
-    const uint8_t groups = static_cast<uint8_t>(look.known & ~((can.tyres ? 0 : mp::kLookTyres) | (can.windows ? 0 : mp::kLookWindows)));
+    const uint8_t groups = static_cast<uint8_t>(look.known & ~((can.tyres ? 0 : mp::kLookTyres) | (can.windows ? 0 : mp::kLookWindows) | (can.engine ? 0 : mp::kLookEngine)));
     CarShown was = shown;
     const auto gone = [&](uint8_t bit) { return (known & bit) && (was.on & bit) && !(d.on & bit); };
     w.revive = gone(mp::kCarWrecked);
@@ -91,7 +92,8 @@ inline CarWork car_work(const CarShown& shown, const mp::Detail& d, const mp::Ve
                ((groups & mp::kLookBroken) && (was.look.broken & ~look.broken)) ||
                ((groups & mp::kLookTyres) && (was.look.tyres & ~look.tyres)) ||
                ((groups & mp::kLookWindows) && (was.look.windows & ~look.windows)) ||
-               ((groups & was.look.known & mp::kLookHealth) && look.health >= was.look.health + kHealthRise);
+               ((groups & was.look.known & mp::kLookHealth) && look.health >= was.look.health + kHealthRise) ||
+               ((groups & was.look.known & mp::kLookEngine) && look.engine >= was.look.engine + kHealthRise);
     if (w.repair) {
         // What was told before and is not now stays as it was: that is put back too.
         mp::VehicleLook keep = was.look;
@@ -108,6 +110,7 @@ inline CarWork car_work(const CarShown& shown, const mp::Detail& d, const mp::Ve
     if (groups & mp::kLookTyres) t.look.tyres = look.tyres;
     if (groups & mp::kLookWindows) t.look.windows = look.windows;
     if (groups & mp::kLookHealth) t.look.health = look.health;
+    if (groups & mp::kLookEngine) t.look.engine = look.engine;
     if (groups & mp::kLookPaint) { // (0: a paint it could not name)
         if (look.primary) t.look.primary = look.primary;
         if (look.secondary) t.look.secondary = look.secondary;
@@ -126,10 +129,34 @@ inline CarWork car_work(const CarShown& shown, const mp::Detail& d, const mp::Ve
         w.shut = static_cast<uint8_t>((w.repair ? 0x3F : was.open) & ~t.open & ~t.look.broken);
     }
     w.health = (t.look.known & mp::kLookHealth) && !(t.on & mp::kCarWrecked) && (!(was.look.known & mp::kLookHealth) || was.look.health != t.look.health);
+    w.engine = (t.look.known & mp::kLookEngine) && !(t.on & kWreck) && (!(was.look.known & mp::kLookEngine) || was.look.engine != t.look.engine); // (a wreck's, and a burning one's, is 0 already)
     w.primary = t.look.primary && t.look.primary != was.look.primary;
     w.secondary = t.look.secondary && t.look.secondary != was.look.secondary;
     return w;
 }
+
+// In what unit the game has an engine's health. Other mods of this build disagree (they set
+// 1000 for "whole"; its body health reads 0 to 1), so it is read off healthy cars: nothing is
+// said or set until that is settled.
+class EngineUnit {
+public:
+    // A car's engine as the game says it, and its body's health, 0..1.
+    void look(float engine, float body) {
+        if (!(body >= 0.99f && body <= 1.01f)) return;
+        if (engine > 500.0f && engine <= 1100.0f) { if (votes_ < 16) ++votes_; }
+        else if (engine > 0.5f && engine <= 1.01f) { if (votes_ > -16) --votes_; }
+    }
+    float full() const { return votes_ >= 4 ? 1000.0f : votes_ <= -4 ? 1.0f : 0.0f; } // 0: not known yet
+    bool to_wire(float engine, uint16_t& out) const {
+        if (!full() || !std::isfinite(engine) || engine > full() * 1.1f) return false;
+        out = static_cast<uint16_t>(std::lround(std::clamp(engine / full(), 0.0f, 1.0f) * 100.0f) * 10); // (below 0 it burns: that is told by itself)
+        return true;
+    }
+    float to_game(uint16_t wire) const { return static_cast<float>(wire) / 1000.0f * full(); }
+
+private:
+    int votes_ = 0;
+};
 
 // A thing we threw is gone from the game. An explosion seen where it was: it went off. None in
 // the fifth of a second after: it did not (it sank, it was cleared away). The game cannot be

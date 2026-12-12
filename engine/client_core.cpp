@@ -248,6 +248,7 @@ void ClientCore::send_state(uint64_t now, Vec3 pos, Vec3 vel, float heading, uin
     m.token = tok(); m.seq = ++seq_; m.client_time = now; m.sample_time = server_time(now);
     for (int lane = 0; lane < kLanes; ++lane) m.rel_ack[lane] = rel_ack_[lane];
     m.pos = pos; m.vel = vel; m.heading = heading; m.flags = flags; m.meta = meta; m.detail = detail;
+    m.heard = static_cast<uint8_t>((life_ & 127) | (dead() ? 128 : 0));
     // A passenger's seat is the server's to give (SnapshotHeader::seat): which one we say, and since when.
     const bool rides = (flags & kFlagVehicle) && meta.seat && is_entity(meta.car);
     if (const uint16_t car = rides ? meta.car : kNoLink; car != claim_car_ || (rides && meta.seat != claim_seat_)) {
@@ -498,6 +499,14 @@ void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
     }
 }
 
+void ClientCore::drop_signals(uint16_t from) { // kNoLink: every player's
+    std::erase_if(signal_from_, [&](const auto& s) {
+        if (from != kNoLink && s.second != from) return false;
+        vars_.erase(s.first);
+        return true;
+    });
+}
+
 bool ClientCore::over_a_second_old(const std::string& stamp) const {
     uint32_t when = 0;
     const auto [end, err] = std::from_chars(stamp.data(), stamp.data() + stamp.size(), when, 16);
@@ -560,11 +569,16 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     }
     if (m.kind == RelKind::Var) {
         if (!valid_name(m.name) || !valid_value(m.text)) return;
+        if (signal_key(m.name) && m.other) { // a player's game said it: good in the world it was said in, while that player is here
+            const auto from = static_cast<uint16_t>(m.other - 1);
+            if (m.value != epoch_ || (from != id_ && (from >= kEntityBase || !replicas_[from].joined || replicas_[from].gen != m.player))) return;
+            signal_from_[m.name] = from;
+        } else signal_from_.erase(m.name);
         if (signal_key(m.name)) { // a signal is heard, not kept: only the last few stay to be read
             if (!vars_.count(m.name)) {
                 size_t n = 0;
                 for (const auto& [k, v] : vars_) n += signal_key(k);
-                if (n >= 32) std::erase_if(vars_, [](const auto& kv) { return signal_key(kv.first); });
+                if (n >= 32) { std::erase_if(vars_, [](const auto& kv) { return signal_key(kv.first); }); signal_from_.clear(); if (m.other) signal_from_[m.name] = static_cast<uint16_t>(m.other - 1); }
             }
         } else if (vars_.size() >= 256 + 32 && !vars_.count(m.name)) return;
         vars_[m.name] = m.text;
@@ -578,6 +592,7 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     // even if the snapshot with their tombstones was lost or we are out of range by now. The
     // car it left stays: the server keeps it, and says so in its next description.
     if (m.kind == RelKind::PlayerLeft || replicas_[m.player].joined) {
+        drop_signals(m.player); // what it signalled goes with it
         std::vector<uint16_t> theirs;
         for (auto& [id, rep] : replicas_.owned_) {
             if (!rep.has_meta || rep.meta.owner != m.player) continue;
@@ -622,6 +637,8 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         const std::vector<uint16_t> shown = live_;
         for (uint16_t id : shown) { if (is_entity(id)) clear_replica(id, true); else hide_replica(id); }
         harmed_.clear(); pending_harm_.clear();
+        drop_signals(kNoLink);
+        std::erase_if(asks_, [](const auto& a) { return signal_key(a.first); }); // what we signalled and nobody took was of there too
     }
     ride_ = is_entity(h.ride) ? h.ride : kNoLink; seat_ = ride_ == kNoLink ? 0 : h.seat;
     // Only the answer to the seat we say now: the states in flight said another.
@@ -703,7 +720,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
             if (e.meta.owner != kNoLink) owned_key_[static_cast<uint32_t>(e.meta.owner) * kMaxOwned + e.meta.k] = e.id;
         }
         if (e.has_meta) { rep.meta = e.meta; rep.has_meta = true; }
-        if (!ent && e.has_meta && e.meta.seat == 0) driven(e.meta.car);
+        if (!ent && e.has_meta && (e.flags & kFlagVehicle) && e.meta.seat == 0) driven(e.meta.car);
         if (e.has_detail) rep.detail = e.detail;
         if (e.flags & kFlagDead) rep.detail = {};
         if (!(e.flags & kFlagVehicle)) {
