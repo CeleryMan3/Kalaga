@@ -67,6 +67,8 @@ int main(int argc, char** argv) {
         else if (arg("--ban-file")) cfg.ban_file = argv[++i];
         else if (arg("--script")) cfg.scripts.push_back(argv[++i]);
         else if (arg("--hit-damage")) cfg.hit_damage = std::atoi(argv[++i]);
+        else if (arg("--blast-damage")) cfg.blast_damage = std::atoi(argv[++i]);
+        else if (arg("--blast-radius")) cfg.blast_radius = static_cast<float>(std::atof(argv[++i]));
         else if (arg("--respawn-ms")) cfg.respawn_ms = std::atoi(argv[++i]);
         else if (arg("--max-street")) cfg.max_street = std::atoi(argv[++i]);
         else if (arg("--car-minutes")) cfg.orphan_car_s = std::max(0, std::atoi(argv[++i])) * 60;

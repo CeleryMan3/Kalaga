@@ -742,6 +742,51 @@ static void test_ids_health_mission() {
     }
 }
 
+// An explosion is scored by the server: by distance, once, and only of a thing that flew.
+static void test_blast() {
+    Rig r;
+    Vec3 pos[2] = {{0, 0, 0}, {10, 0, 0}};
+    int damage = 0, bursts = 0;
+    r.c[1].core->set_damage_hook([&](uint8_t life, int amount) { if (life == r.c[1].core->life()) damage += amount; });
+    r.c[1].core->set_shot_hook([&](const Shot& s, uint64_t) { if (s.kind == ShotKind::Exploded) ++bursts; });
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            for (int i = 0; i < 2; ++i) { r.io(i); r.c[i].core->send_state(now_us(), pos[i], {}, 0, 0); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    run(500);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected() && r.c[1].core->health() == 100);
+    ClientCore& me = *r.c[0].core;
+    me.send_projectile(2, ShotKind::Exploded, 0, 0x77, {10, 0, 0}, {}); // it never flew: shown, not scored
+    run(200);
+    CHECK(bursts == 1 && damage == 0 && r.c[1].core->health() == 100);
+    me.send_projectile(1, ShotKind::Flying, 0, 0x77, {5, 0, 0}, {20, 0, 0});
+    run(100);
+    me.send_projectile(1, ShotKind::Exploded, 0, 0x77, {9, 0, 0}, {}); // a metre from the other player: 60 * (1 - 1/6)
+    me.send_projectile(1, ShotKind::Exploded, 0, 0x77, {9, 0, 0}, {});
+    run(250);
+    CHECK(bursts == 2 && damage == 50 && r.c[1].core->health() == 50 && r.c[0].core->health() == 100);
+    me.send_projectile(3, ShotKind::Flying, 0, 0x77, {5, 0, 0}, {});
+    run(100);
+    me.send_projectile(3, ShotKind::Exploded, 0, 0x77, {100, 0, 0}, {}); // far from where it last was
+    run(200);
+    me.send_projectile(4, ShotKind::Flying, 0, 0x77, {5, 0, 0}, {});
+    run(100);
+    me.send_projectile(4, ShotKind::Exploded, 0, 0x77, {3, 0, 0}, {}); // out of reach of anyone but its thrower
+    run(200);
+    CHECK(damage == 50 && r.c[1].core->health() == 50 && r.c[0].core->health() == 100);
+    run(900); // two blasts a second are scored
+    me.send_projectile(5, ShotKind::Flying, 0, 0x77, {9, 0, 0}, {});
+    run(100);
+    me.send_projectile(5, ShotKind::Exploded, 0, 0x77, {10, 0, 0}, {}); // on top of it
+    run(300);
+    CHECK(r.c[1].core->dead() && r.seen(0, r.c[1].core->id()) && (r.seen(0, r.c[1].core->id())->sample.flags & kFlagDead));
+    const ServerStats& st = r.finish();
+    CHECK(st.blasts == 3 && st.hits == 2);
+}
+
 // A full snapshot must not retire a removal that did not fit in it.
 static void test_mission_removals_under_budget() {
     Rig r(5000, [](ServerConfig& c) { c.max_client_kbps = 64; });
@@ -1091,7 +1136,7 @@ static void test_sync2() {
     run(250);
     CHECK((victim_harms == std::vector<int>{25, 5})); // totals belong to a session, not to a slot
     const ServerStats& st = r.finish();
-    CHECK(st.shots == 3 && st.hits == 1 && st.rate_limited >= 3 && st.violations >= 4);
+    CHECK(st.shots == 3 && st.hits == 2 && st.blasts == 1 && st.rate_limited >= 3 && st.violations >= 4); // one bullet, one blast
     {
         Rig practice(5000, [](ServerConfig& sc) { sc.hit_damage = 0; });
         int hits = 0, damage_calls = 0;
@@ -2154,6 +2199,7 @@ int main() {
     test_entities();
     test_missions();
     test_ids_health_mission();
+    test_blast();
     test_mission_removals_under_budget();
     test_metadata_first_copy_lost();
     test_sync2_wire();

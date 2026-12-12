@@ -183,7 +183,7 @@ Open at that point (most of it closed by protocol 9 below): testing in the game;
 
 ## Added 2026-12-12 (protocol 9): ids, health, missions, projectiles, lanes
 
-Server, bots and plugin must be from this build. Release and ASan + UBSan: 662 checks, 0 failed.
+Server, bots and plugin must be from this build. Release and ASan + UBSan: 671 checks, 0 failed.
 `vicemp.dll` cross-builds without warnings. 100 players with 12 street things each: tick p99
 4.2 ms (4.5 ms with `--busy`), both runs valid. Nothing in the plugin has run in the game yet.
 
@@ -209,6 +209,10 @@ Server, bots and plugin must be from this build. Release and ASan + UBSan: 662 c
 - **Three reliable lanes**: session (join, leave, variables, mission), combat (hit, harm) and
   chat, each with its own numbering, acknowledgment and resend. Chat waits when a tick has
   used a quarter of the player's budget, and a chat burst cannot hold up a hit.
+- **Explosions are scored.** A thing that was seen flying and blows up near where it last was
+  takes the other players' health by distance: `--blast-damage` (60) at its middle, nothing at
+  `--blast-radius` (6 m), two a second per player at most. The server has no map, so a wall
+  does not shield; what it does to its thrower is the thrower's own game's to say.
 - **More state.** Peds: jumping, climbing, falling, swimming, reloading, parachute, the weapon
   in hand. Vehicles: nose up and lean, burst tyres, missing windows.
 
@@ -237,6 +241,5 @@ What this does not do:
   and the mission's state.
 - A thing that vanishes within 20 s of being thrown is told as blown up; the explosion's type
   is not known (the others show type 2).
-- Explosions are not scored by the server: only bullets take a player's health there.
 - Street pedestrians and traffic still go when their owner leaves; only cars are kept.
 

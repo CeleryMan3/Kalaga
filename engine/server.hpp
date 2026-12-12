@@ -35,6 +35,10 @@ struct ServerConfig {
     // only reported), at 0 the player is dead for everyone until respawn_ms have passed and
     // its own game shows it alive again. Unhurt for regen_after_ms, it gains regen_per_s.
     int hit_damage = 20;
+    // An explosion of a thrown or launched thing takes blast_damage at its middle, falling
+    // to nothing at blast_radius metres (0: explosions are only shown).
+    int blast_damage = 60;
+    float blast_radius = 6.0f;
     int respawn_ms = 5000;
     int regen_per_s = 2;
     int regen_after_ms = 10000;
@@ -52,7 +56,7 @@ struct ServerStats {
     uint64_t bad_packets = 0, violations = 0, rejected = 0, rate_limited = 0;
     uint64_t records = 0, suppressed = 0; // entity updates sent, and skipped as predictable
     uint64_t bad_auth = 0;                // Connects sealed with the wrong key (wrong password)
-    uint64_t shots = 0, hits = 0, shed_shots = 0; // shed: tracers a full line went without
+    uint64_t shots = 0, hits = 0, blasts = 0, shed_shots = 0; // shed: tracers a full line went without
     uint64_t migrations = 0;    // sessions that carried on from a new address
     uint64_t wrong_version = 0; // datagrams of another protocol version (answered with ours)
     uint64_t entity_msgs = 0, entity_records = 0;

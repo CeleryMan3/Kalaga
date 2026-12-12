@@ -230,6 +230,9 @@ struct Client {
     uint64_t projectile_us = 0, end_window_us = 0, mission_window_us = 0;
     int end_n = 0, mission_n = 0, ended_n = 0;
     uint8_t ended[8] = {};      // its projectiles that have ended: each ends once
+    struct Flew { uint8_t pid = 0; Vec3 pos; uint64_t us = 0; } flew[8]; // those in the air: where each last was
+    uint64_t blast_window_us = 0;
+    int blast_n = 0;
     float move_budget = 5.0f; // metres this player may still move right now (see on_state)
     bool authority = false;   // its game populates the street around it (see tick)
     uint64_t delay_us = 0;    // how long its packets take to get here, smoothed: taken as the way back too
@@ -956,28 +959,43 @@ struct Server::Impl final : ScriptApi {
             shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, ShotKind::Bullet, 0, 0, m.weapon, m.origin, dir, static_cast<uint16_t>(std::max(1.0f, std::round(reach * 10.0f)))};
         if (best < 0) return;
         stats.hits++;
-        Client& v = clients[static_cast<size_t>(best)];
-        const auto damage = static_cast<uint8_t>(std::clamp(cfg.hit_damage, 0, v.health));
+        hurt(best, slot, cfg.hit_damage, now);
+    }
+
+    // Takes `amount` of a player's health for `slot`'s shot or blast: both are told, at 0 it is dead.
+    void hurt(int victim, int slot, int amount, uint64_t now) {
+        Client& c = clients[static_cast<size_t>(slot)];
+        Client& v = clients[static_cast<size_t>(victim)];
+        const auto damage = static_cast<uint8_t>(std::clamp(amount, 0, v.health));
         if (damage) { v.health -= damage; v.last_hit_us = now; }
         const auto hp = static_cast<uint8_t>(v.health);
-        queue_rel(c, RelKind::Hit, static_cast<uint16_t>(best), "", static_cast<uint16_t>(slot), hp, {}, damage, v.life);
-        queue_rel(v, RelKind::Hit, static_cast<uint16_t>(best), "", static_cast<uint16_t>(slot), hp, {}, damage, v.life);
-        if (script) script->emit("hit", {slot, best, static_cast<int>(hp)});
-        if (cfg.hit_damage > 0 && v.health == 0) set_dead(best, slot, now);
+        queue_rel(c, RelKind::Hit, static_cast<uint16_t>(victim), "", static_cast<uint16_t>(slot), hp, {}, damage, v.life);
+        queue_rel(v, RelKind::Hit, static_cast<uint16_t>(victim), "", static_cast<uint16_t>(slot), hp, {}, damage, v.life);
+        if (script) script->emit("hit", {slot, victim, static_cast<int>(hp)});
+        if (cfg.hit_damage > 0 && v.health == 0) set_dead(victim, slot, now);
     }
 
     // A thrown or launched thing of this client's game: where it is, or that it ended (and
-    // with what explosion). The others are shown it; what an explosion does to a player is
-    // for that player's own game to say (it reports itself dead, like a fall).
+    // with what explosion). The others are shown it. An explosion takes the health of the
+    // other players near it, most at its middle and none at blast_radius, if the thing was
+    // seen flying first and blew up near where it last was; two a second at most. The
+    // server has no map, so a wall does not shield. What it does to its thrower is for the
+    // thrower's own game to say (it reports itself dead, like a fall).
     void on_projectile(Client& c, int slot, Reader& r, uint64_t now) {
         ProjectileMsg m;
         if (!decode(m, r) || m.token != c.token) { stats.bad_packets++; return; }
         if (!within_rate(c, now) || !c.b.has_state || c.dead) return;
         if (c.projectile_seq && static_cast<int32_t>(m.seq - c.projectile_seq) <= 0) return;
         c.projectile_seq = m.seq;
+        Client::Flew* flew = nullptr;
+        for (auto& f : c.flew) if (f.pid == m.pid && f.us) flew = &f;
         if (m.kind == ShotKind::Flying) {
             if (now - c.projectile_us < 30'000) { stats.rate_limited++; return; }
             c.projectile_us = now;
+            if ((m.pos - c.b.pos).length2() <= 150.0f * 150.0f) {
+                if (!flew) flew = &*std::min_element(std::begin(c.flew), std::end(c.flew), [](const auto& a, const auto& b) { return a.us < b.us; });
+                *flew = {m.pid, m.pos, now};
+            }
         } else {
             if (std::find(std::begin(c.ended), std::end(c.ended), m.pid) != std::end(c.ended) && c.ended_n) return; // said already
             if (now - c.end_window_us > 1'000'000) { c.end_window_us = now; c.end_n = 0; }
@@ -987,6 +1005,21 @@ struct Server::Impl final : ScriptApi {
         if ((m.pos - c.b.pos).length2() > 150.0f * 150.0f) { stats.violations++; return; }
         if (shot_count < static_cast<int>(std::size(shots)))
             shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel, 0};
+        if (m.kind == ShotKind::Flying) return;
+        const bool flown = flew && now - flew->us < 30'000'000 && (m.pos - flew->pos).length2() <= 60.0f * 60.0f;
+        if (flew) flew->us = 0;
+        if (m.kind != ShotKind::Exploded || !flown || cfg.hit_damage <= 0 || cfg.blast_damage <= 0 || cfg.blast_radius <= 0) return;
+        if (now - c.blast_window_us > 1'000'000) { c.blast_window_us = now; c.blast_n = 0; }
+        if (++c.blast_n > 2) { stats.rate_limited++; return; }
+        stats.blasts++;
+        for (int i = 0; i < cfg.max_players; ++i) {
+            Client& v = clients[static_cast<size_t>(i)];
+            if (i == slot || !v.active || !v.b.has_state || v.dead) continue;
+            const float d = (v.b.pos - m.pos).length();
+            if (d >= cfg.blast_radius) continue;
+            const int amount = static_cast<int>(std::lround(static_cast<float>(cfg.blast_damage) * (1.0f - d / cfg.blast_radius)));
+            if (amount > 0) { stats.hits++; hurt(i, slot, amount, now); }
+        }
     }
 
     // ---- the session's mission ----------------------------------------------------
