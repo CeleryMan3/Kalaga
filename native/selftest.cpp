@@ -266,6 +266,20 @@ int run(const std::string& what) {
         };
         g_phase = 2; tick();
         EXPECT(!switched_off());
+    } else if (what == "cars") { // what the server calls the cars of this game
+        if (!online) { probe_natives(); if (!g_core) new_session(mp::now_us()); }
+        g_moment = [] {
+            busy();
+            EXPECT(sid_of({201, 1}) == 2000 && sid_of({202, 1}) == 2001 && sid_of({250, 1}) == mp::kNoLink && sid_of({}) == mp::kNoLink);
+            g_mine[7].used = true; g_mine[7].kind = mp::Kind::Vehicle; g_mine[7].e = {250, 1};
+            EXPECT(sid_of({250, 1}) == 7);
+            g_mine[7].kind = mp::Kind::Ped;
+            EXPECT(sid_of({250, 1}) == mp::kNoLink);
+            g_mine[7] = {};
+            EXPECT(g_can.boarding && g_can.engine);
+        };
+        g_phase = 2; tick();
+        EXPECT(!switched_off() && faults_total() == 0);
     } else { printf("no such test: %s\n", what.c_str()); return 2; }
     if (online && switched_off()) EXPECT(g_core->closed() && readiness().off);
     g_quit = true;

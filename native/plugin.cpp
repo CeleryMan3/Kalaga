@@ -122,7 +122,10 @@ struct Can {
     bool release = false, enter = false, leave = false, player_dead = false, teleport = false, faded = false;
     // protocol 11
     bool wreck = false, fire = false, wreck_show = false, steer = false;
+    // protocol 14
+    bool boarding = false, engine = false;
 } g_can;
+EngineUnit g_engine_unit;
 uint32_t g_natives_seen = 0;    // natives_generation() when g_can was last filled in
 bool g_loading_disbelieved = false; // the game's "loading" answer made no sense: not asked again
 bool g_kinds_trusted = false;   // the game's ped/vehicle model answers made sense for our own model
@@ -161,6 +164,7 @@ struct Puppet {
     uint64_t check_us = 0, dead_us = 0;
     uint64_t task_us = 0, seat_us = 0;
     bool tilted = false; // a car of ours: last put leaning (it is levelled when its own game has it level again)
+    uint16_t board_sid = mp::kNoLink; // players on foot: the car they were last seen getting into
     uint64_t enter_us = 0, leave_us = 0; // when it was sent walking into, or out of, a car (as the game animates it)
     float task_heading = 0;
     float off = 0; // how far it has been from where it should be, summed: past a point it is put there outright
@@ -592,6 +596,21 @@ Entity car_by_sid(uint16_t sid) {
     return {};
 }
 
+// And the other way: what the server calls a car of this game. One of our own street goes by its
+// index there (an id below kMaxOwned), as we are never told its id. kNoLink: the others do not know it.
+uint16_t sid_of(Entity car) {
+    if (!car.valid()) return mp::kNoLink;
+    if (car == g_own.e && mp::is_entity(g_own.sid)) return g_own.sid;
+    if (car == g_last_car && mp::is_entity(g_core->my_car())) return g_core->my_car();
+    for (const auto& [id, pu] : g_puppets) {
+        if (mp::is_entity(id) && pu.body == car) return id;
+        if (!mp::is_entity(id) && pu.car == car) return pu.car_sid;
+    }
+    for (const auto& [id, l] : g_loose) if (l.e == car) return id;
+    for (int k = 0; k < mp::kParkedK; ++k) if (g_mine[k].used && g_mine[k].kind == mp::Kind::Vehicle && g_mine[k].e == car) return static_cast<uint16_t>(k);
+    return mp::kNoLink;
+}
+
 // The server's id for the car we drive changed. If it is a car this game held for another
 // (a street car of another game we took the wheel of, or one that stood), it is ours now:
 // out of the puppets, hurt like any car, and sent on under that id.
@@ -1006,6 +1025,13 @@ void read_vehicle(Entity car, Entity driver, mp::Detail& d, mp::VehicleLook& loo
         look.known |= mp::kLookHealth;
         look.health = static_cast<uint16_t>(std::lround(hp * 100.0f) * 10);
     }
+    if (g_can.engine) {
+        const float engine = native::VEHICLE_ENGINE_HEALTH(car);
+        const float was = g_engine_unit.full();
+        g_engine_unit.look(engine, hp);
+        if (!was && g_engine_unit.full()) log("a whole engine is %.0f in this game", static_cast<double>(g_engine_unit.full()));
+        if (g_engine_unit.to_wire(engine, look.engine)) look.known |= mp::kLookEngine;
+    }
     uint32_t a = native::PAINT_IN_SLOT(car, kPrimaryPaint), b = native::PAINT_IN_SLOT(car, kSecondaryPaint);
     if (native::IS_PAINT_ITEM(a)) look.primary = a;
     if (native::IS_PAINT_ITEM(b)) look.secondary = b;
@@ -1053,7 +1079,7 @@ void apply_vehicle(Puppet& pu, Entity car, const mp::Replica& r, uint64_t now) {
         pu.steer = d.steer;
         native::SET_VEHICLE_STEER_BIAS(car, std::clamp(d.steer / 40.0f, -1.0f, 1.0f));
     }
-    const CarWork w = car_work(pu.car_shown, d, r.meta.look, {g_can.wreck_show, g_can.tyres, g_can.windows});
+    const CarWork w = car_work(pu.car_shown, d, r.meta.look, {g_can.wreck_show, g_can.tyres, g_can.windows, g_can.engine && g_engine_unit.full() > 0});
     if (w.any() && now - pu.car_detail_us >= (w.repair ? 500'000u : 100'000u)) {
         const CarShown& t = w.then;
         if (w.revive) native::SET_VEHICLE_UNDRIVEABLE(car, false);
@@ -1071,6 +1097,7 @@ void apply_vehicle(Puppet& pu, Entity car, const mp::Replica& r, uint64_t now) {
         if (w.switches & mp::kCarSiren) native::SET_SIREN(car, (t.on & mp::kCarSiren) != 0);
         if ((w.switches & mp::kCarHorn) && !(t.on & mp::kCarHorn)) native::STOP_HORN(car);
         if (w.health) native::SET_BODY_HEALTH(car, t.look.health / 1000.0f);
+        if (w.engine) native::SET_VEHICLE_ENGINE_HEALTH(car, g_engine_unit.to_game(t.look.engine));
         if (w.primary && native::IS_PAINT_ITEM(t.look.primary)) native::FIT_PAINT(car, t.look.primary);
         if (w.secondary && native::IS_PAINT_ITEM(t.look.secondary)) native::FIT_PAINT(car, t.look.secondary);
         for (int door = 0; door < 6; ++door) {
@@ -1876,6 +1903,8 @@ void probe_natives() {
     g_can.wreck = native_exists(native::kEntityDead); g_can.fire = native_exists(native::kOnFire);
     g_can.wreck_show = native_exists(native::kSetEngineHealth) && native_exists(native::kUndriveable);
     g_can.steer = native_exists(native::kSteerBias);
+    g_can.boarding = native_exists(native::kCarEntering) && native_exists(native::kSeatEntering);
+    g_can.engine = native_exists(native::kEngineHealth) && native_exists(native::kSetEngineHealth);
     g_can.enter = native_exists(native::kEnterVehicle); g_can.leave = native_exists(native::kLeaveVehicle);
     g_can.player_dead = native_exists(native::kPlayerDead) && native_exists(native::kPlayerIndex);
     g_can.teleport = native_exists(native::kTeleportActive); g_can.faded = native_exists(native::kScreenFadedOut);
@@ -2091,7 +2120,7 @@ void frame() {
             if (!g_can_project && (g_cfg.visible_shots || g_cfg.name_tags || g_cfg.ped_states)) log("world projection is missing: no tracers, tags or ped indicators");
             log("and: model kinds %d, weapon check %d, seat count %d, explosions seen %d, speed held %d", g_can.model_kind, g_can.weapon_valid, g_can.passengers, g_can.blast, time_scale_hooked());
             if (!g_can.blast) log("this game cannot say whether something exploded: the others see our grenades vanish, not go off");
-            log("and: model release %d, enter task %d, leave task %d, player dead %d, teleport %d, faded %d", g_can.release, g_can.enter, g_can.leave, g_can.player_dead, g_can.teleport, g_can.faded);
+            log("and: model release %d, enter task %d, leave task %d, player dead %d, teleport %d, faded %d, boarding %d, engine health %d", g_can.release, g_can.enter, g_can.leave, g_can.player_dead, g_can.teleport, g_can.faded, g_can.boarding, g_can.engine);
             if (HANDLE t = CreateThread(nullptr, 0, keepalive, nullptr, 0, nullptr)) CloseHandle(t);
         }
     }
@@ -2341,6 +2370,12 @@ void frame() {
                 if (owner_in && meta.seat == 0) meta.seat = 1; // while that player is in it the wheel is theirs, whatever the game says our seat is
                 meta.car = theirs.car_sid;
             } else if (g_own.e == my_car) meta.car = g_own.sid;
+            if (meta.seat && g_can.passengers) meta.room = static_cast<uint8_t>(std::clamp(native::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(my_car), 0, 15)); // the server gives out no seat past it
+        } else if (g_cfg.vehicles && !me_dead && g_can.boarding && (g_ped_detail.move & mp::kMoveEnter)) {
+            // On its way into a car: the others see it walk there and open the door now, not when it sits.
+            const int seat = native::GET_SEAT_PED_IS_TRYING_TO_ENTER(me);
+            meta.car = seat >= -1 && seat <= 14 ? sid_of(native::GET_VEHICLE_PED_IS_ENTERING(me)) : mp::kNoLink;
+            if (meta.car != mp::kNoLink) meta.seat = static_cast<uint8_t>(seat + 1);
         }
         if (g_cfg.vehicles && g_cfg.vehicle_details && !me_dead && my_car.valid() && meta.seat == 0 &&
             native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me) {
@@ -2604,10 +2639,13 @@ void frame() {
             ride = car_by_sid(sid);
             if (ride.valid() && !native::DOES_ENTITY_EXIST(ride)) ride = Entity{};
             seat = r.meta.seat <= 15 ? r.meta.seat - 1 : 0;
-            if (g_can.passengers && ride.valid()) { // a seat the car does not have: the last it has (a car with no passenger seats: it stands beside it)
+            if (g_can.passengers && ride.valid()) { // a seat the car does not have: it stands beside it (put in the last one it would sit on whoever has that)
                 const int most = native::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(ride);
-                if (most >= 0 && most < 32 && seat >= most) seat = most - 1;
-                if (seat < 0) { native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at)); continue; }
+                if (most >= 0 && most < 32 && seat >= most) {
+                    if (pu.seated) { native::CLEAR_PED_TASKS(pu.body); pu.seated = false; pu.seated_car = {}; pu.seat_us = pu.enter_us = 0; }
+                    native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at + mp::Vec3{2.5f, 0, 0}));
+                    continue;
+                }
             }
             car_model = 0;
             if (!ride.valid()) { native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at)); continue; }
@@ -2666,6 +2704,21 @@ void frame() {
                 }
             }
             continue;
+        }
+        // On its way into a car over there: it walks into ours of that id, into the same seat. If
+        // it gives up, or is not in after six seconds, it stands where its own game has it again.
+        const uint16_t board = !ent && g_cfg.vehicles && g_can.enter && r.has_meta && !(r.sample.flags & mp::kFlagVehicle) && mp::is_entity(r.meta.car) ? r.meta.car : mp::kNoLink;
+        if (board == mp::kNoLink) pu.board_sid = mp::kNoLink;
+        else {
+            const Entity car = car_by_sid(board);
+            const int into = r.meta.seat - 1;
+            const bool there = car.valid() && native::DOES_ENTITY_EXIST(car) && (vec(native::GET_ENTITY_COORDS(car)) - at).length() < 10.0f && (vec(native::GET_ENTITY_COORDS(pu.body)) - at).length() < 8.0f;
+            if (there && pu.board_sid != board) {
+                native::TASK_ENTER_VEHICLE(pu.body, car, 6000, into, 2.0f);
+                pu.board_sid = board; pu.enter_us = now; pu.leave_us = 0;
+                pu.seated = true; pu.seated_car = car; pu.seat = into; pu.pace = 0; pu.seat_us = now; pu.seat_fails = 0;
+            }
+            if (there && pu.seated && pu.seated_car == car && pu.enter_us && now - pu.enter_us < 6'000'000) { pu.ped2 = r.detail.ped2; continue; }
         }
         if (pu.seated) {
             // Out of a car that stands, near where its own game has it: it climbs out, as the game

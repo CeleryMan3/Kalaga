@@ -164,6 +164,10 @@ inline void SET_MODEL_AS_NO_LONGER_NEEDED(uint64_t key) { invoke<void>(kModelRel
 // from the table's argument kinds: enter (ped, car, timeout ms, seat, speed, flags),
 // leave (ped, car, flags, then three the table does not name: passed as nothing)).
 constexpr uint64_t kEnterVehicle = 0xB92F63573DF1AF55ull, kLeaveVehicle = 0x5B6F41FD2C24319Eull;
+// The car a ped is on its way into, and the seat (-1: the driver's).
+constexpr uint64_t kCarEntering = 0x27C85A0306D96E51ull, kSeatEntering = 0x29BE432D90B37A53ull;
+inline Entity GET_VEHICLE_PED_IS_ENTERING(Entity ped) { return invoke<Entity>(kCarEntering, ped, 0); }
+inline int GET_SEAT_PED_IS_TRYING_TO_ENTER(Entity ped) { return invoke<int>(kSeatEntering, ped); }
 inline void TASK_ENTER_VEHICLE(Entity ped, Entity car, int timeout_ms, int seat, float speed) { invoke<void>(kEnterVehicle, ped, car, timeout_ms, seat, speed, 1); }
 inline void TASK_LEAVE_VEHICLE(Entity ped, Entity car) { invoke<void>(kLeaveVehicle, ped, car, 0, 0, 0, 0); }
 // When the game itself has the player's controls (no IS_PLAYER_CONTROL_ON in this build's table):
@@ -257,6 +261,8 @@ constexpr uint64_t kEntityDead = 0x18AFB44582A4E077ull, kOnFire = 0x31DA83C1E428
                    kUndriveable = 0x8EC5D56B9177B454ull, kSteerBias = 0x1611B03C7B2551EEull;
 inline bool IS_ENTITY_DEAD(Entity e) { return flag(kEntityDead, e); }
 inline bool IS_ENTITY_ON_FIRE(Entity e) { return flag(kOnFire, e); }
+constexpr uint64_t kEngineHealth = 0xBC4DDF7E6F240053ull;
+inline float VEHICLE_ENGINE_HEALTH(Entity v) { return invoke<float>(kEngineHealth, v); } // in what unit: EngineUnit, logic.hpp
 inline void SET_VEHICLE_ENGINE_HEALTH(Entity v, float hp) { invoke<void>(kSetEngineHealth, v, hp); }
 inline void SET_VEHICLE_UNDRIVEABLE(Entity v, bool on) { invoke<void>(kUndriveable, v, int(on)); }
 inline void SET_VEHICLE_STEER_BIAS(Entity v, float bias) { invoke<void>(kSteerBias, v, bias); }
