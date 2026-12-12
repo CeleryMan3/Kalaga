@@ -214,6 +214,10 @@ int main(int argc, char** argv) {
     Hist err_npc(0.01, 5000);                           // metres, shared street pedestrians
     Hist rejoin(0.001, 10000);                          // seconds from asking to join again to being in
     uint64_t churns = 0, rejoin_failed = 0, shots_sent = 0, shot_hits = 0;
+    // Coverage: every (viewer, player in range) pair looked at counts once, drawn or not. A replica
+    // not updated for a second, or a player in range that is not shown at all, is not an error
+    // left out of the numbers: it is counted here, and too many of them fail the run.
+    uint64_t pairs = 0, stale_pairs = 0, missing_pairs = 0, npc_far = 0, npc_stale = 0;
     auto rss_mb = [] {
         long pages = 0, res = 0;
         if (FILE* f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld", &pages, &res) != 2) res = 0; std::fclose(f); }
@@ -252,7 +256,11 @@ int main(int argc, char** argv) {
         if (now - next_step > 1000) late_steps++;
         steps++;
         next_step += step_us;
-        if (now > next_step + 20 * step_us) next_step = now;
+        if (now > next_step + 20 * step_us) { // a stall: the steps it jumped over are late steps too, not one
+            const uint64_t skipped = (now - next_step) / step_us;
+            late_steps += skipped; steps += skipped;
+            next_step = now;
+        }
         if (!measuring && now >= measuring_from) rss_start = rss_mb();
         if (now >= next_rss_us) { // a long run shows its memory once a minute: a leak is a line that keeps climbing
             if (now > measuring_from) { std::printf("memory after %llu min: %.1f MB\n", static_cast<unsigned long long>((now - measuring_from) / 60'000'000), rss_mb()); std::fflush(stdout); }
@@ -387,14 +395,16 @@ int main(int argc, char** argv) {
         }
 
         if (measuring && steps % 16 == 0) { // about 60 times a second: what every client draws against the truth right now
+            std::vector<char> shown(static_cast<size_t>(a.clients));
             for (int i = 0; i < a.clients; ++i) {
                 SimClient& c = *clients[static_cast<size_t>(i)];
-                if (!c.core->connected() || !c.core->clock_ready()) continue;
+                if (!c.core->connected() || !c.core->clock_ready() || now < c.measure_from_us) continue;
                 uint64_t local = c.local(now);
                 const auto& reps = c.core->replicas();
+                std::fill(shown.begin(), shown.end(), 0);
                 for (uint16_t id : c.core->live()) {
                     const Replica& r = reps[id];
-                    if (local - r.updated_local_us > 1'000'000) continue;
+                    const bool stale = local - r.updated_local_us > 1'000'000;
                     if (is_entity(id)) { // someone's street pedestrian
                         if (!r.has_meta || r.meta.owner == kNoLink) continue;
                         int oi = index_of_id[r.meta.owner];
@@ -402,17 +412,29 @@ int main(int argc, char** argv) {
                         if (oi < 0 || now < clients[static_cast<size_t>(oi)]->measure_from_us || k >= clients[static_cast<size_t>(oi)]->npcs.size()) continue;
                         const Agent& n = clients[static_cast<size_t>(oi)]->npcs[k];
                         if (r.sample.pos.x == 0 && r.sample.pos.y == 0) continue;
+                        if (stale) { npc_stale++; continue; }
                         float e = (c.core->render_pos(r, local) - n.pos).length();
-                        if (e < 30.0f) err_npc.add(e); // further off is one just removed and made again elsewhere
+                        if (e < 30.0f) err_npc.add(e);
+                        else npc_far++; // most are one just removed and made again elsewhere: counted, and shown
                         continue;
                     }
                     int ti = index_of_id[id];
-                    if (ti < 0 || now < clients[static_cast<size_t>(ti)]->measure_from_us) continue;
+                    if (ti < 0 || ti == i || now < clients[static_cast<size_t>(ti)]->measure_from_us) continue;
                     const Agent& g = agents[static_cast<size_t>(ti)];
                     // Only players the server still replicates to this client (interest radius 400 m, with a margin).
                     if ((g.pos - agents[static_cast<size_t>(i)].pos).length() > 380.0f) continue;
+                    shown[static_cast<size_t>(ti)] = 1;
+                    pairs++;
+                    if (stale) { stale_pairs++; continue; }
                     double e = (c.core->render_pos(r, local) - g.pos).length();
                     (g.driver ? err_drive : err_walk).add(e);
+                }
+                // Well inside the radius, connected, measured, and not shown at all: missing.
+                for (int j = 0; j < a.clients; ++j) {
+                    const SimClient& o = *clients[static_cast<size_t>(j)];
+                    if (j == i || shown[static_cast<size_t>(j)] || !o.core->connected() || now < o.measure_from_us) continue;
+                    if ((agents[static_cast<size_t>(j)].pos - agents[static_cast<size_t>(i)].pos).length() > 350.0f) continue;
+                    pairs++; missing_pairs++;
                 }
             }
         }
@@ -437,9 +459,15 @@ int main(int argc, char** argv) {
         ss = server->stats();
     }
     // Only the measured part of the run counts for tick times.
+    // Counted from the end: a server that skipped ticks while everyone was joining has fewer
+    // warm-up entries than warm-up seconds times the rate, and skipping that many from the
+    // front would throw measured ticks away instead.
     std::vector<uint32_t> ticks;
-    size_t skip = std::min(ss.tick_us.size(), static_cast<size_t>(a.warmup) * static_cast<size_t>(a.tick_rate));
-    ticks.assign(ss.tick_us.begin() + static_cast<long>(skip), ss.tick_us.end());
+    size_t keep = std::min(ss.tick_us.size(), static_cast<size_t>(a.duration) * static_cast<size_t>(a.tick_rate));
+    ticks.assign(ss.tick_us.end() - static_cast<long>(keep), ss.tick_us.end());
+    const uint32_t period_us = static_cast<uint32_t>(1'000'000 / std::max(a.tick_rate, 1));
+    const size_t over = static_cast<size_t>(std::count_if(ticks.begin(), ticks.end(), [&](uint32_t w) { return w > period_us; }));
+    const double over_pct = ticks.empty() ? 0.0 : 100.0 * static_cast<double>(over) / static_cast<double>(ticks.size());
     std::sort(ticks.begin(), ticks.end());
     auto tp = [&](double p) { return ticks.empty() ? 0.0 : ticks[static_cast<size_t>(p * static_cast<double>(ticks.size() - 1))] / 1000.0; };
     double secs = static_cast<double>(a.warmup + a.duration);
@@ -450,8 +478,8 @@ int main(int argc, char** argv) {
                 a.scenario.c_str(), a.clients, connected, a.rtt_ms, a.jitter_ms, a.loss_pct,
                 a.burst_ms > 0 ? (" in bursts of " + std::to_string(static_cast<int>(a.burst_ms)) + " ms").c_str() : "", a.predict.c_str(), a.duration, a.warmup);
     if (server) {
-        std::printf("server tick ms      p50 %.3f  p99 %.3f  p99.9 %.3f  max %.3f   late ticks %llu of %llu\n", tp(0.5), tp(0.99), tp(0.999), tp(1.0),
-                    static_cast<unsigned long long>(ss.late_ticks), static_cast<unsigned long long>(ss.ticks));
+        std::printf("server tick ms      p50 %.3f  p99 %.3f  p99.9 %.3f  max %.3f   late ticks %llu of %llu (whole run); measured ticks over their period %.2f%%\n", tp(0.5), tp(0.99), tp(0.999), tp(1.0),
+                    static_cast<unsigned long long>(ss.late_ticks), static_cast<unsigned long long>(ss.ticks), over_pct);
         { const double n = static_cast<double>(std::max<uint64_t>(ss.ticks, 1)) * 1000.0;
           std::printf("tick phases ms/tick  packets in %.3f  grid %.3f  replicate %.3f  shots+reliable %.3f  flush %.3f\n", static_cast<double>(ss.phase_us[0]) / n, static_cast<double>(ss.phase_us[1]) / n, static_cast<double>(ss.phase_us[2]) / n, static_cast<double>(ss.phase_us[3]) / n, static_cast<double>(ss.phase_us[4]) / n); }
         std::printf("server upload       %.1f kbit/s per client, %.2f Mbit/s in total; refused moves %llu, bad packets %llu\n", kbps, kbps * connected / 1000.0,
@@ -480,12 +508,25 @@ int main(int argc, char** argv) {
                     rejoin.pct(0.5) * 1e3, rejoin.pct(0.99) * 1e3, static_cast<unsigned long long>(rejoin_failed));
     std::printf("memory              %.1f MB at the start of the measurement, %.1f MB at the end (%+.1f MB), server and all clients\n", rss_start, rss_end, rss_end - rss_start);
     std::printf("load generator      %.2f%% of steps late\n", late_pct);
+    const double coverage = pairs ? 100.0 * static_cast<double>(pairs - stale_pairs - missing_pairs) / static_cast<double>(pairs) : 0.0;
+    std::printf("coverage            %.2f%% of %llu in-range looks drawn fresh; %llu stale (no update for 1 s), %llu not shown at all\n", coverage,
+                static_cast<unsigned long long>(pairs), static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs));
+    if (a.npcs > 0)
+        std::printf("street left out     %llu looks over 30 m off (mostly ones made again elsewhere), %llu stale\n", static_cast<unsigned long long>(npc_far),
+                    static_cast<unsigned long long>(npc_stale));
 
-    bool gen_ok = late_pct < 1.0 && connected + rejoining == a.clients && rejoin_failed == 0;
-    bool tick_ok = !server || tp(0.99) <= 8.0;
-    bool walk_ok = err_walk.pct(0.95) <= 0.15, drive_ok = err_drive.pct(0.95) <= 0.50;
-    std::printf("targets: generator %s, tick p99<=8ms %s, on-foot p95<=15cm %s, driving p95<=50cm %s\n", gen_ok ? "ok" : "INVALID RUN", tick_ok ? "pass" : "FAIL",
-                walk_ok ? "pass" : "FAIL", drive_ok ? "pass" : "FAIL");
+    // A target with nothing measured is not met: 1 client, or replication that never shows anyone,
+    // must not pass. The kinds of player the scenario has are the ones that must be measured.
+    bool walkers = false, drivers = false;
+    for (const Agent& g : agents) (g.driver ? drivers : walkers) = true;
+    constexpr uint64_t kMinSamples = 200;
+    bool gen_ok = a.clients >= 2 && late_pct < 1.0 && connected + rejoining == a.clients && rejoin_failed == 0;
+    bool tick_ok = !server || (!ticks.empty() && tp(0.99) <= 8.0 && over_pct <= 1.0);
+    bool cover_ok = pairs >= kMinSamples && coverage >= 99.0;
+    bool walk_ok = !walkers || (err_walk.n >= kMinSamples && err_walk.pct(0.95) <= 0.15);
+    bool drive_ok = !drivers || (err_drive.n >= kMinSamples && err_drive.pct(0.95) <= 0.50);
+    std::printf("targets: generator %s, tick p99<=8ms %s, coverage>=99%% %s, on-foot p95<=15cm %s, driving p95<=50cm %s\n", gen_ok ? "ok" : "INVALID RUN",
+                tick_ok ? "pass" : "FAIL", cover_ok ? "pass" : "FAIL", walk_ok ? (walkers ? "pass" : "n/a") : "FAIL", drive_ok ? (drivers ? "pass" : "n/a") : "FAIL");
 
     if (!a.out.empty()) {
         if (FILE* f = std::fopen(a.out.c_str(), "w")) {
@@ -494,15 +535,15 @@ int main(int argc, char** argv) {
                          "\"duration_s\":%d,\"tick_ms\":{\"p50\":%.3f,\"p99\":%.3f,\"max\":%.3f},\"late_ticks\":%llu,\"kbps_per_client\":%.1f,"
                          "\"state_age_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"near_gap_ms\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
                          "\"err_walk_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},\"err_drive_cm\":{\"p50\":%.1f,\"p95\":%.1f,\"p99\":%.1f},"
-                         "\"late_steps_pct\":%.2f,\"valid\":%s}\n",
+                         "\"late_steps_pct\":%.2f,\"coverage_pct\":%.2f,\"stale_pairs\":%llu,\"missing_pairs\":%llu,\"valid\":%s}\n",
                          a.scenario.c_str(), a.clients, connected, a.rtt_ms, a.jitter_ms, a.loss_pct, a.predict.c_str(), static_cast<unsigned long long>(a.seed),
                          a.duration, tp(0.5), tp(0.99), tp(1.0), static_cast<unsigned long long>(ss.late_ticks), kbps, age.pct(0.5) * 1e3, age.pct(0.95) * 1e3,
                          age.pct(0.99) * 1e3, near_gap.pct(0.5) * 1e3, near_gap.pct(0.95) * 1e3, near_gap.pct(0.99) * 1e3, err_walk.pct(0.5) * 100,
                          err_walk.pct(0.95) * 100, err_walk.pct(0.99) * 100, err_drive.pct(0.5) * 100, err_drive.pct(0.95) * 100, err_drive.pct(0.99) * 100,
-                         late_pct, gen_ok ? "true" : "false");
+                         late_pct, coverage, static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs), gen_ok ? "true" : "false");
             std::fclose(f);
         }
     }
     // 3: the load generator fell behind, the numbers mean nothing. 4: they mean something and a target was missed.
-    return !gen_ok ? 3 : tick_ok && walk_ok && drive_ok ? 0 : 4;
+    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok ? 0 : 4;
 }

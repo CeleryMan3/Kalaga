@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace mp {
@@ -119,7 +120,13 @@ struct World {
         ok = ok && ::fsync(fileno(f)) == 0; // on the disk before it takes the old file's name
         ok = std::fclose(f) == 0 && ok;
         if (!ok) { std::remove(tmp.c_str()); return false; }
-        return std::rename(tmp.c_str(), path.c_str()) == 0;
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) return false;
+        // The new name on the disk too: without this a power cut can bring the old file back.
+        const size_t slash = path.find_last_of('/');
+        const std::string dir = slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
+        const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) { ::fsync(fd); ::close(fd); }
+        return true;
     }
 };
 

@@ -21,6 +21,15 @@ struct ServerConfig {
     float max_speed = 120.0f;       // m/s: faster movement is refused
     int timeout_ms = 5000;
     std::string password;           // clients must know it to join (empty: open server)
+    // Joins: at most join_burst at once from one address (an IPv6 /64), then one a second; at
+    // most joins_per_s from everywhere; at most max_per_ip players from one address. Loopback
+    // (bots and tests on this machine) is not limited unless limit_loopback.
+    int join_burst = 4;
+    int joins_per_s = 50;
+    int max_per_ip = 8;
+    bool limit_loopback = false;
+    int remember_after_s = 30;      // a name played less than this is not added to the saved world (nor is its car left standing)
+    int mission_quiet_s = 120;      // a player's mission it has said nothing of for this long is over
     std::string key_file;           // where the server's key pair lives (empty: a new key every start)
     bool send_on_change = true;     // skip updates the viewer can already predict
     float send_error_m = 0.03f;     // ...to within this, plus 0.5 mm per metre of distance
@@ -67,6 +76,7 @@ struct ServerStats {
     uint64_t harm_refused = 0; // reports of harm to another game's ped that the reporter was not seen to do
     uint64_t uses = 0;         // use-key presses in a mark, passed to the scripts
     uint64_t name_taken = 0; // Connects refused: the name's saved record belongs to another player's key
+    uint64_t join_limited = 0, replayed = 0, shed_events = 0; // joins held back; Connects seen before; reliable events a full queue went without
     int peak_players = 0, peak_entities = 0;
     // Where a tick's time goes, in microseconds summed over all ticks: packets in, the grid,
     // replication (interest and encoding), shots and the reliable lane, the socket flush.

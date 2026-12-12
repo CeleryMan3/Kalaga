@@ -7,6 +7,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -21,8 +22,23 @@ struct Script::Impl {
     size_t used = 0;
     int budget = 0; // hook calls left for the call in hand
     bool guarded = false; // inside a protected call: only there is the memory limit applied (an error outside one would end the server)
+    bool expired = false; // the outer call's time is up: every hook and every big allocation fails from here on
+    int64_t deadline_us = 0; // steady clock, for the outermost call and all it sets off
+    unsigned allocs = 0;
     static constexpr size_t kMaxMemory = 128u << 20;
     static constexpr int kHookEvery = 100'000, kBudget = 300; // 30 million instructions a call
+    // Time too, for work done inside one library call (string.rep, upper, gsub on a huge string)
+    // that the instruction count cannot see: a tick is 16 ms, so a handler gets 50 (a script's
+    // first run, which sets everything up, 500).
+    static constexpr int64_t kHandlerUs = 50'000, kLoadUs = 500'000;
+
+    static int64_t mono_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    bool out_of_time() {
+        if (!expired && guarded && deadline_us && mono_us() > deadline_us) expired = true;
+        return expired;
+    }
 
     explicit Impl(ScriptApi& a) : api(a) {}
 
@@ -31,13 +47,17 @@ struct Script::Impl {
         if (!ptr) osize = 0;
         if (nsize == 0) { self->used -= osize; std::free(ptr); return nullptr; }
         if (self->guarded && nsize > osize && self->used + (nsize - osize) > kMaxMemory) return nullptr;
+        // A big block, or every 256th, looks at the clock: a library call that builds huge strings stops here.
+        if (self->guarded && nsize > osize && (nsize >= 4096 || (++self->allocs & 255) == 0) && self->out_of_time()) return nullptr;
         void* p = std::realloc(ptr, nsize);
         if (p) self->used = self->used - osize + nsize;
         return p;
     }
     static Impl* self(lua_State* L) { return *static_cast<Impl**>(lua_getextraspace(L)); }
     static void hook(lua_State* L, lua_Debug*) {
-        if (--self(L)->budget <= 0) {
+        Impl* me = self(L);
+        if (--me->budget <= 0 || me->out_of_time()) {
+            me->budget = 0;
             lua_sethook(L, hook, LUA_MASKCOUNT, 1); // and again at once if the script catches this
             luaL_error(L, "the script ran too long and was stopped");
         }
@@ -241,16 +261,19 @@ struct Script::Impl {
     }
 
     // Calls the function on the stack top with `nargs` arguments under it... (function, args) -> nresults.
-    bool call(int nargs, int nresults, std::string& error) {
+    bool call(int nargs, int nresults, std::string& error, int64_t limit_us = kHandlerUs) {
         const bool outer = !guarded;
-        if (outer) { budget = kBudget; mp_match_steps = 0; } // one budget for a handler and all it sets off
-        lua_sethook(L, hook, LUA_MASKCOUNT, kHookEvery);
+        if (outer) { // one budget for a handler and all it sets off: a nested event (a handler that
+                     // starts a mission, sets a health) leaves the count and the clock as they are
+            budget = kBudget; mp_match_steps = 0; expired = false; deadline_us = mono_us() + limit_us;
+            lua_sethook(L, hook, LUA_MASKCOUNT, kHookEvery);
+        }
         int base = lua_gettop(L) - nargs;
         lua_pushcfunction(L, l_traceback);
         lua_insert(L, base);
         guarded = true;
         int rc = lua_pcall(L, nargs, nresults, base);
-        if (outer) guarded = false;
+        if (outer) { guarded = false; deadline_us = 0; expired = false; }
         if (rc != LUA_OK) {
             const char* m = lua_tostring(L, -1);
             error = m ? m : "error";
@@ -273,7 +296,7 @@ bool Script::load_text(const std::string& code, const std::string& name, std::st
         lua_pop(L, 1);
         return false;
     }
-    return d_->call(0, 0, error);
+    return d_->call(0, 0, error, Impl::kLoadUs);
 }
 
 bool Script::load_file(const std::string& path, std::string& error) {

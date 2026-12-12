@@ -3,6 +3,7 @@
 //                  [--password TEXT] [--key-file PATH] [--no-entities] [--authority-radius METRES]
 //                  [--open-port] [--check-router] [--close-port]
 //                  [--world FILE] [--ban-file FILE] [--script FILE.lua]... [--hit-damage N] [--respawn-ms N] [--max-street N]
+//                  [--blast-damage N] [--blast-radius METRES] [--car-minutes N]
 // --max-street: how many street pedestrians and vehicles one player's game may share (40; about 24 for a full 100-player server).
 // --car-minutes: how long a car stays where it stands after its owner has left the server (10; 0: it goes with its owner).
 // --open-port asks the home router to forward the port (NAT-PMP or UPnP) for as long as the
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 #include <poll.h>
 #include <sys/stat.h>
@@ -34,15 +36,38 @@
 
 static std::atomic<bool> g_stop{false};
 
-// Where the record of a router forwarding is kept while it is up: ~/.local/state/mp-server/portmap-PORT
+// Where the record of a router forwarding is kept while it is up: ~/.local/state/mp-server/portmap-PORT.
+// "" when there is no private place for it: in a shared directory another user could plant a
+// record that sends our clean-up to an address of theirs, or a link that has us overwrite a file.
 static std::string state_file(uint16_t port) {
     const char* x = std::getenv("XDG_STATE_HOME");
     const char* h = std::getenv("HOME");
-    std::string dir = x && *x ? std::string(x) : h && *h ? std::string(h) + "/.local/state" : std::string("/tmp");
+    std::string dir = x && *x ? std::string(x) : h && *h ? std::string(h) + "/.local/state" : std::string();
+    if (dir.empty()) return {};
     ::mkdir(dir.c_str(), 0700);
     dir += "/mp-server";
     ::mkdir(dir.c_str(), 0700);
+    struct stat st{};
+    if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid() || (st.st_mode & 022)) return {};
     return dir + "/portmap-" + std::to_string(port);
+}
+
+// A whole number in [lo, hi], or the run stops with a reason: "--port 70000" is no port 4464.
+static bool number(const char* name, const char* text, long lo, long hi, long& out) {
+    char* end = nullptr;
+    errno = 0;
+    long v = std::strtol(text, &end, 10);
+    if (errno || end == text || *end || v < lo || v > hi) { std::fprintf(stderr, "%s wants a whole number from %ld to %ld, not \"%s\"\n", name, lo, hi, text); return false; }
+    out = v;
+    return true;
+}
+static bool decimal(const char* name, const char* text, double lo, double hi, float& out) {
+    char* end = nullptr;
+    errno = 0;
+    double v = std::strtod(text, &end);
+    if (errno || end == text || *end || !(v >= lo && v <= hi)) { std::fprintf(stderr, "%s wants a number from %g to %g, not \"%s\"\n", name, lo, hi, text); return false; }
+    out = static_cast<float>(v);
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -50,15 +75,19 @@ int main(int argc, char** argv) {
     bool open_port = false, check_router = false, close_port = false;
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0 && i + 1 < argc; };
-        if (arg("--port")) cfg.port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        long v = 0;
+        auto whole = [&](long lo, long hi, auto& field) { const char* n = argv[i]; if (!number(n, argv[++i], lo, hi, v)) return false; field = static_cast<std::remove_reference_t<decltype(field)>>(v); return true; };
+        auto real = [&](double lo, double hi, float& field) { const char* n = argv[i]; return decimal(n, argv[++i], lo, hi, field); };
+        bool good = true;
+        if (arg("--port")) good = whole(0, 65535, cfg.port);
         else if (arg("--bind")) cfg.bind = argv[++i];
-        else if (arg("--max-players")) cfg.max_players = std::atoi(argv[++i]);
-        else if (arg("--tick-rate")) cfg.tick_rate = std::atoi(argv[++i]);
-        else if (arg("--kbps")) cfg.max_client_kbps = std::atoi(argv[++i]);
-        else if (arg("--radius")) cfg.interest_radius = static_cast<float>(std::atof(argv[++i]));
+        else if (arg("--max-players")) good = whole(1, 1000, cfg.max_players);
+        else if (arg("--tick-rate")) good = whole(10, 240, cfg.tick_rate);
+        else if (arg("--kbps")) good = whole(1, 1'000'000, cfg.max_client_kbps);
+        else if (arg("--radius")) good = real(1, 100'000, cfg.interest_radius);
         else if (arg("--password")) cfg.password = argv[++i];
         else if (arg("--key-file")) cfg.key_file = argv[++i];
-        else if (arg("--authority-radius")) cfg.authority_radius = static_cast<float>(std::atof(argv[++i]));
+        else if (arg("--authority-radius")) good = real(1, 100'000, cfg.authority_radius);
         else if (std::strcmp(argv[i], "--no-entities") == 0) cfg.entities = false;
         else if (std::strcmp(argv[i], "--open-port") == 0) open_port = true;
         else if (std::strcmp(argv[i], "--check-router") == 0) check_router = true;
@@ -66,13 +95,14 @@ int main(int argc, char** argv) {
         else if (arg("--world")) cfg.world_file = argv[++i];
         else if (arg("--ban-file")) cfg.ban_file = argv[++i];
         else if (arg("--script")) cfg.scripts.push_back(argv[++i]);
-        else if (arg("--hit-damage")) cfg.hit_damage = std::atoi(argv[++i]);
-        else if (arg("--blast-damage")) cfg.blast_damage = std::atoi(argv[++i]);
-        else if (arg("--blast-radius")) cfg.blast_radius = static_cast<float>(std::atof(argv[++i]));
-        else if (arg("--respawn-ms")) cfg.respawn_ms = std::atoi(argv[++i]);
-        else if (arg("--max-street")) cfg.max_street = std::atoi(argv[++i]);
-        else if (arg("--car-minutes")) cfg.orphan_car_s = std::max(0, std::atoi(argv[++i])) * 60;
+        else if (arg("--hit-damage")) good = whole(0, 100, cfg.hit_damage);
+        else if (arg("--blast-damage")) good = whole(0, 100, cfg.blast_damage);
+        else if (arg("--blast-radius")) good = real(0, 100, cfg.blast_radius);
+        else if (arg("--respawn-ms")) good = whole(0, 600'000, cfg.respawn_ms);
+        else if (arg("--max-street")) good = whole(0, 1000, cfg.max_street);
+        else if (arg("--car-minutes")) { long m = 0; good = whole(0, 24 * 60, m); cfg.orphan_car_s = static_cast<int>(m) * 60; }
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
+        if (!good) return 2;
     }
     if (check_router) { // look, change nothing
         mp::PortMapper pm;
@@ -85,6 +115,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (close_port) {
+        if (state_file(cfg.port).empty()) { std::printf("no private directory for the record of a forwarding (set HOME)\n"); return 1; }
         bool told = mp::PortMapper::cleanup(state_file(cfg.port));
         std::printf(told ? "asked the router to stop forwarding UDP port %u\n" : "no forwarding of UDP port %u is on record from an earlier run\n", cfg.port);
         return 0;
@@ -95,13 +126,19 @@ int main(int argc, char** argv) {
     if (!server.start()) { std::fprintf(stderr, "not started: %s\n", server.error().c_str()); return 1; }
     std::signal(SIGINT, [](int) { g_stop = true; });
     std::signal(SIGTERM, [](int) { g_stop = true; });
-    std::printf("mp-server on %s, port %u, %d players max, %d Hz, protocol %d. Ctrl+C stops it.\n", where, server.port(), cfg.max_players, cfg.tick_rate, MP_PROTOCOL);
+    // What the server runs with (it keeps players and tick rate in its own bounds whatever it is given).
+    std::printf("mp-server on %s, port %u, %d players max, %d Hz, protocol %d. Ctrl+C stops it.\n", where, server.port(), std::clamp(cfg.max_players, 1, 1000),
+                std::clamp(cfg.tick_rate, 10, 240), MP_PROTOCOL);
     std::printf("server key %s%s\n", server.public_key().c_str(), cfg.key_file.empty() ? " (new every start; --key-file keeps it)" : "");
     std::printf("%s\n", cfg.password.empty() ? "no password: anyone who can reach the port can join" : "password required");
     if (!cfg.world_file.empty()) std::printf("the world is kept in %s\n", cfg.world_file.c_str());
     for (const std::string& sc : cfg.scripts) std::printf("script %s loaded\n", sc.c_str());
     mp::PortMapper pm;
     std::thread renew;
+    if (open_port && state_file(server.port()).empty()) {
+        std::printf("not asking the router to forward the port: there is no private directory to keep its record in (set HOME)\n");
+        open_port = false;
+    }
     if (open_port) {
         mp::PortMapConfig pc;
         pc.port = server.port();
@@ -111,22 +148,36 @@ int main(int argc, char** argv) {
         if (!r.ok) std::printf("could not open the port on the router: %s. Forward UDP port %u by hand, or use a VPN such as Tailscale.\n", r.error.c_str(), server.port());
         else if (r.behind_carrier_nat()) std::printf("the router forwards the port (%s), but its own address %s is not public: the provider puts you behind its NAT. Friends cannot connect this way; use a VPN such as Tailscale.\n", r.method.c_str(), r.external_ip.c_str());
         else std::printf("the router forwards UDP port %u to this machine (%s). Friends connect to %s:%u\n", r.external_port, r.method.c_str(), r.external_ip.empty() ? "<your public IP>" : r.external_ip.c_str(), r.external_port);
-        if (r.ok) renew = std::thread([&pm] { // again every 20 minutes, well inside the hour asked for
-            for (int s = 0; !g_stop; ++s) { std::this_thread::sleep_for(std::chrono::seconds(1)); if (s % 1200 == 1199) pm.renew(); }
+        // Again at half of what the router granted (it may give less than the hour asked for),
+        // and every 20 minutes for a lasting one; a failure is said and tried again in a minute.
+        const int every = r.lease_s > 0 ? std::clamp(r.lease_s / 2, 30, 1200) : 1200;
+        if (r.ok) renew = std::thread([&pm, every] {
+            for (int s = 0, next = every; !g_stop; ++s) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                if (s + 1 < next) continue;
+                const bool ok = pm.renew();
+                if (!ok) { std::printf("the router did not renew the forwarding; trying again in a minute\n"); std::fflush(stdout); }
+                next = s + 1 + (ok ? every : 60);
+            }
         });
     }
     std::fflush(stdout);
     // The console: lines typed at the terminal are admin commands. (After the forwarding:
     // its watcher process must be made while this one still has a single thread.)
+    // Only while this process has the terminal: a server started with & that read from it would be
+    // stopped by the system (SIGTTIN) the first time someone types.
+    std::signal(SIGTTIN, SIG_IGN);
     std::thread console([&server] {
         std::string pending; // read straight from the descriptor: a buffered reader would sit on lines poll cannot see
         while (!g_stop) {
+            if (::isatty(0) && ::tcgetpgrp(0) != ::getpgrp()) { std::this_thread::sleep_for(std::chrono::milliseconds(500)); continue; } // in the background for now
             pollfd p{0, POLLIN, 0};
             int r = ::poll(&p, 1, 200);
             if (r < 0 && errno != EINTR) return;
             if (r <= 0) continue;
             char b[1024];
             ssize_t n = ::read(0, b, sizeof b);
+            if (n < 0 && (errno == EIO || errno == EINTR || errno == EAGAIN)) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue; } // put in the background meanwhile
             if (n <= 0) return; // no terminal, or it closed: the server runs on
             pending.append(b, static_cast<size_t>(n));
             for (size_t nl; (nl = pending.find('\n')) != std::string::npos;) {

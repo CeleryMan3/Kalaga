@@ -177,9 +177,10 @@ public:
         int done = 0;
         while (done < tx_n_) {
             int n = ::sendmmsg(fd_, tx_->hdr + done, static_cast<unsigned>(tx_n_ - done), 0);
-            if (n <= 0) { // the send buffer is full, or this one address cannot be reached: that packet is lost, as UDP allows
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) break;
+            if (n <= 0) { // the send buffer is full, or this one address cannot be reached: that one packet is lost,
+                          // as UDP allows, and the rest still get their try (the buffer drains as we go)
                 done++;
+                dropped_++;
                 continue;
             }
             done += n;
@@ -188,6 +189,7 @@ public:
     }
     int fd() const { return fd_; }
     uint16_t port() const { return port_; }
+    uint64_t dropped() const { return dropped_; } // queued packets the system would not take
 
 private:
     struct Batch {
@@ -229,6 +231,7 @@ private:
     uint16_t port_ = 0;
     std::unique_ptr<Batch> rx_, tx_;
     int tx_n_ = 0;
+    uint64_t dropped_ = 0;
 };
 
 } // namespace mp

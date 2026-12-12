@@ -36,6 +36,14 @@ void start(void* module, void (*on_frame)(), bool hook = true);
 bool ready();
 bool native_exists(uint64_t id);
 uint32_t game_build();
+// A native that faults three times is dropped (native_exists says false from then on): this
+// counts those, so what was asked of native_exists can be asked again when it changes.
+uint32_t natives_generation();
+// One fault of a native everything stands on (the player, entities existing, their place,
+// deleting them), or 300 faulted frames in a row, and the plugin is off until the game restarts.
+// `on_off` runs once then, on the tick thread (natives may be called), to undo what it did.
+void set_off_handler(void (*on_off)());
+bool switched_off();
 
 // The raw call: up to 32 argument cells in, 16 result cells out (zeroed when the
 // native is missing or faulted). Only inside on_frame.
@@ -112,11 +120,19 @@ inline void SET_ENTITY_VELOCITY(Entity e, Vector3 v) { invoke<void>(0x91692E90E3
 inline void SET_ENTITY_INVINCIBLE(Entity e, int on) { invoke<void>(0x3BD903475A3C78C9ull, e, on); }
 inline void SET_ENTITY_AS_MISSION_ENTITY(Entity e) { invoke<void>(0xF7D1A79123E63D77ull, e, 1, 1); }
 inline void SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(Entity e, int on) { invoke<void>(0x9268240B607556B2ull, e, on); }
-inline void DELETE_PED(Entity* e) { invoke<void>(0x066C9A3A33F10EBFull, reinterpret_cast<uint64_t>(e)); }
-inline void DELETE_ENTITY(Entity* e) { invoke<void>(0x42E65B68B32C7387ull, reinterpret_cast<uint64_t>(e)); }
+// The handle goes in by reference, as every out-cell does here: 16-byte aligned, the game writes it 16 bytes at a time.
+inline void DELETE_PED(Entity* e) { alignas(16) Entity c = *e; invoke<void>(0x066C9A3A33F10EBFull, reinterpret_cast<uint64_t>(&c)); *e = c; }
+inline void DELETE_ENTITY(Entity* e) { alignas(16) Entity c = *e; invoke<void>(0x42E65B68B32C7387ull, reinterpret_cast<uint64_t>(&c)); *e = c; }
 // Models stream in: ask, then wait until loaded, before creating anything of that model.
 inline void REQUEST_MODEL(uint64_t key) { invoke<void>(0x9DB903CF05D701C5ull, key, 0); }
 inline bool HAS_MODEL_LOADED(uint64_t key) { return flag(0x622A2E49ED7C4747ull, key); }
+// What kind of thing a model is (ViceHook's table, "corroborated"; Kerosene checks every model with them, full 64-bit key).
+constexpr uint64_t kModelIsPed = 0x292E82253C0F6216ull, kModelIsVehicle = 0xD21824F5CAB09D98ull, kWeaponValid = 0xA30CCB4C6C838EE9ull,
+                   kMaxPassengers = 0xEA19D1F9563AA0E3ull;
+inline bool IS_MODEL_A_PED(uint64_t key) { return flag(kModelIsPed, key); }
+inline bool IS_MODEL_A_VEHICLE(uint64_t key) { return flag(kModelIsVehicle, key); }
+inline bool IS_WEAPON_VALID(uint32_t weapon) { return flag(kWeaponValid, weapon); } // Kerosene's weapon list, checked in game
+inline int GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(Entity v) { return invoke<int>(kMaxPassengers, v); }
 // Walking: the only way this build animates a ped's legs is a task that moves it.
 // blend: 1 walks, 2 runs, 3 sprints.
 inline void TASK_GO_STRAIGHT_TO_COORD(Entity ped, float x, float y, float z, float blend, int time_ms) {

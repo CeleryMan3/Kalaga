@@ -88,9 +88,13 @@ public:
         show_at_ = at_; show_size_ = SIZE{width_, height_};
         unlock();
         if (!drawn) { hide(); return; }
+        drawn_at_.store(GetTickCount64());
         want_.store(1);
         SetEvent(wake_);
     }
+
+    // A frame that stopped half-way (it faulted): what it drew is not shown, the bitmap is free again.
+    void cancel() { unlock(); }
 
     void hide() { if (thread_ && shown_.load()) { want_.store(2); SetEvent(wake_); } }
 
@@ -127,6 +131,12 @@ private:
                 ShowWindow(window_, SW_HIDE);
                 shown_.store(false);
             }
+            // Frames stopped (a pause, a loading screen, the game lost the focus and waits), or
+            // another program is in front: the last picture is not left on top of everything.
+            if (shown_.load() && (GetTickCount64() - drawn_at_.load() > 500 || !foreground())) {
+                ShowWindow(window_, SW_HIDE);
+                shown_.store(false);
+            }
         }
     }
 
@@ -135,6 +145,7 @@ private:
     HMODULE module_ = nullptr;
     std::atomic<int> want_{0}; // 1: show what was drawn, 2: hide
     std::atomic<bool> shown_{false};
+    std::atomic<uint64_t> drawn_at_{0}; // when the frame thread last finished a picture (GetTickCount64)
     POINT show_at_{};
     SIZE show_size_{};
     bool locked_ = false;

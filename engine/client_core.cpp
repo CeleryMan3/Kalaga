@@ -1,8 +1,57 @@
 #include "client_core.hpp"
 
+#include <cmath>
 #include <cstring>
 
 namespace mp {
+
+namespace {
+// Time since `t`, never negative: two threads may take turns with `now`s read a moment apart.
+inline uint64_t since(uint64_t now, uint64_t t) { return now > t ? now - t : 0; }
+
+// What the server says goes to the game's screen: printable UTF-8, no controls, no
+// direction overrides (the rules chat is held to, with room for a whole line).
+bool printable(std::string_view s, size_t max) {
+    if (s.size() > max) return false;
+    for (size_t at = 0; at < s.size();) {
+        unsigned c = static_cast<unsigned char>(s[at++]);
+        if (c < 0x80) { if (c < 32 || c == 127) return false; continue; }
+        const unsigned n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+        if (c < 0xC2 || c > 0xF4 || n > s.size() - at) return false;
+        c &= 0x7F >> (n + 1);
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned next = static_cast<unsigned char>(s[at++]);
+            if ((next & 0xC0) != 0x80) return false;
+            c = (c << 6) | (next & 63);
+        }
+        if (c < (n == 1 ? 0xA0u : n == 2 ? 0x800u : 0x10000u) || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) || c == 0x2028 || c == 0x2029 ||
+            (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) return false;
+    }
+    return true;
+}
+
+// A decimal number, read the same in every locale (sscanf's %f takes the game's decimal comma).
+bool read_float(const char*& p, float& out) {
+    while (*p == ' ') ++p;
+    const char* start = p;
+    double v = 0, scale = 1;
+    bool neg = false, digits = false;
+    if (*p == '-' || *p == '+') neg = *p++ == '-';
+    for (; *p >= '0' && *p <= '9'; ++p) { v = v * 10 + (*p - '0'); digits = true; }
+    if (*p == '.') for (++p; *p >= '0' && *p <= '9'; ++p) { scale /= 10; v += (*p - '0') * scale; digits = true; }
+    if (!digits) { p = start; return false; }
+    if (*p == 'e' || *p == 'E') {
+        const char* e = p++;
+        bool eneg = false; int ex = 0, ed = 0;
+        if (*p == '-' || *p == '+') eneg = *p++ == '-';
+        for (; *p >= '0' && *p <= '9' && ed < 4; ++p, ++ed) ex = ex * 10 + (*p - '0');
+        if (!ed) p = e;
+        else v *= std::pow(10.0, eneg ? -ex : ex);
+    }
+    out = static_cast<float>(neg ? -v : v);
+    return std::isfinite(out);
+}
+} // namespace
 
 ClientCore::ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send) : cfg_(std::move(cfg)), nonce_(nonce), send_(std::move(send)) {
     random_bytes(secret_, sizeof secret_); // a new key pair for every connection
@@ -30,7 +79,7 @@ bool ClientCore::DetailOut::due(uint64_t now, uint64_t body, uint64_t vehicle, u
         detail = d; look = l; model = body; car = vehicle; gen = generation;
         used = true; tries = 3; sent_us = 0;
     }
-    if (!used || (sent_us && now - sent_us < (tries ? 100'000 : 2'000'000))) return false;
+    if (!used || (sent_us && since(now, sent_us) < (tries ? 100'000 : 2'000'000))) return false;
     if (tries) --tries;
     sent_us = now;
     return true;
@@ -80,7 +129,7 @@ void ClientCore::update(uint64_t now) {
                 if (is_entity(id) && now > replicas_[id].updated_local_us + 10'000'000) clear_replica(id, true);
             }
         }
-        if (chat_tries_ && (!chat_sent_us_ || now - chat_sent_us_ >= 100'000)) {
+        if (chat_tries_ && (!chat_sent_us_ || since(now, chat_sent_us_) >= 100'000)) {
             uint8_t b[128];
             send_sealed(b, encode(ChatMsg{token_, chat_seq_, chat_text_}, id_, b, sizeof b), kClientPrefix);
             chat_sent_us_ = now;
@@ -89,15 +138,20 @@ void ClientCore::update(uint64_t now) {
         for (auto it = pending_harm_.begin(); it != pending_harm_.end();) {
             const uint16_t id = *it;
             Harmed& h = harmed_.at(id);
-            if (h.sent_us && now - h.sent_us < 100'000) { ++it; continue; }
+            if (h.sent_us && since(now, h.sent_us) < 100'000) { ++it; continue; }
             h.sent_us = now;
             HarmMsg m{token_, id, h.gen, h.total, h.cause};
             uint8_t b[64];
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
             it = ++h.tries == 5 ? pending_harm_.erase(it) : std::next(it);
         }
-        if (mission_out_.used && (mission_out_.tries > 0 || (static_cast<MissionSt>(mission_out_.m.state & 7) == MissionSt::Running && now - mission_out_.sent_us >= 5'000'000)) &&
-            (!mission_out_.sent_us || now - mission_out_.sent_us >= 250'000)) {
+        const MissionSt said = static_cast<MissionSt>(mission_out_.m.state & 7);
+        const uint64_t quiet = since(now, mission_out_.sent_us);
+        // An end is said again each second for as long as the server still has our mission running:
+        // three lost copies, or copies its rate limit dropped, must not leave it running for ever.
+        const bool end_unheard = said != MissionSt::Running && mission_.owner == id_ && mission_.state == MissionSt::Running && quiet >= 1'000'000;
+        if (mission_out_.used && (mission_out_.tries > 0 || (said == MissionSt::Running && quiet >= 5'000'000) || end_unheard) &&
+            (!mission_out_.sent_us || quiet >= 250'000)) {
             if (mission_out_.tries > 0) --mission_out_.tries;
             mission_out_.sent_us = now;
             if (++mission_out_.m.seq == 0) ++mission_out_.m.seq; // every copy is newer: the last one said wins
@@ -107,7 +161,7 @@ void ClientCore::update(uint64_t now) {
         }
         for (auto it = asks_.begin(); it != asks_.end();) {
             Ask& a = it->second;
-            if (now - a.sent_us < 250'000 && a.sent_us) { ++it; continue; }
+            if (since(now, a.sent_us) < 250'000 && a.sent_us) { ++it; continue; }
             if (a.tries >= 8) { it = asks_.erase(it); continue; } // refused, or lost eight times over
             a.tries++; a.sent_us = now;
             SetVarMsg m{token_, it->first, a.value};
@@ -117,11 +171,11 @@ void ClientCore::update(uint64_t now) {
         }
     }
     if (state_ != St::Hello && state_ != St::Connect) return;
-    if (last_handshake_us_ && now - last_handshake_us_ < 250'000) return;
+    if (last_handshake_us_ && since(now, last_handshake_us_) < 250'000) return;
     last_handshake_us_ = now;
     // No Welcome for 3 s: the cookie is stale (the server restarted mid-handshake). Start over.
     // A new key pair with it: a session key is never used for two handshakes.
-    if (state_ == St::Connect && now - connect_since_us_ > 3'000'000) {
+    if (state_ == St::Connect && since(now, connect_since_us_) > 3'000'000) {
         state_ = St::Hello; have_key_ = false;
         random_bytes(secret_, sizeof secret_);
         x25519_public(pub_, secret_);
@@ -230,13 +284,13 @@ void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32
 
 Vec3 ClientCore::render_pos(const Replica& r, uint64_t now) const {
     Vec3 p = predict(r.sample, server_time(now), cfg_.model, horizon());
-    float age = static_cast<float>(now - r.offset_local_us) * 1e-6f;
+    float age = static_cast<float>(since(now, r.offset_local_us)) * 1e-6f;
     return p + r.offset * std::exp(-cfg_.smoothing_rate * age);
 }
 
 float ClientCore::render_heading(const Replica& r, uint64_t now) const {
     float h = predict_heading(r.sample, server_time(now), cfg_.model, horizon());
-    float age = static_cast<float>(now - r.offset_local_us) * 1e-6f;
+    float age = static_cast<float>(since(now, r.offset_local_us)) * 1e-6f;
     return wrap_angle(h + r.heading_offset * std::exp(-cfg_.smoothing_rate * age));
 }
 
@@ -287,7 +341,8 @@ void ClientCore::on_packet(const uint8_t* data, size_t len, uint64_t now) {
         if (state_ != St::Connect || !decode(m, r)) return;
         id_ = m.id; token_ = m.token;
         offset_us_ = static_cast<int64_t>(m.server_time) - static_cast<int64_t>(now); // rough until the first echo
-        has_spawn_ = m.has_spawn; spawn_ = m.spawn; spawn_heading_ = m.spawn_heading;
+        has_spawn_ = m.has_spawn && world_pos(m.spawn) && std::isfinite(m.spawn_heading); spawn_ = has_spawn_ ? m.spawn : Vec3{};
+        spawn_heading_ = has_spawn_ ? m.spawn_heading : 0.0f;
         max_street_ = std::min<int>(m.max_street, kMissionK0);
         state_ = St::Active;
         break;
@@ -395,7 +450,7 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         if (on_hit_) on_hit_(m.other, m.player);
         return;
     }
-    if (m.kind == RelKind::Text) { if (on_text_) on_text_(m.text); return; }
+    if (m.kind == RelKind::Text) { if (on_text_ && !m.text.empty() && printable(m.text, kMaxText)) on_text_(m.text); return; }
     if (m.kind == RelKind::ChatResult) {
         if (chat_tries_ && m.other == static_cast<uint16_t>(chat_seq_) && m.value <= static_cast<uint8_t>(ChatEnd::Refused)) {
             chat_tries_ = 0;
@@ -411,7 +466,8 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         mission_.state = static_cast<MissionSt>(m.value & 7);
         mission_.cutscene = (m.value & kMissionCut) != 0;
         mission_.stage = m.damage; mission_.serial = m.other; mission_.owner = m.player;
-        mission_.name = m.name; mission_.goal = valid_value(m.text) ? m.text : std::string{};
+        mission_.name = printable(m.name, kMaxName) ? m.name : std::string("mission");
+        mission_.goal = printable(m.text, kMaxText) ? m.text : std::string{};
         // The server has another's mission, or ended ours: what we were saying is over.
         if (mission_.owner != id_ || mission_.state != MissionSt::Running) { if (mission_out_.used && mission_out_.tries == 0) mission_out_.used = false; }
         if (on_mission_) on_mission_(mission_);
@@ -420,8 +476,10 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     if (m.kind == RelKind::Mark) {
         MarkView k;
         float x = 0, y = 0, z = 0, radius = 0;
-        k.kind = static_cast<MarkKind>(m.value); k.world = static_cast<uint8_t>(m.other); k.label = valid_value(m.name) ? m.name : std::string{};
-        if (k.kind == MarkKind::None || std::sscanf(m.text.c_str(), "%f %f %f %f", &x, &y, &z, &radius) != 4 || !world_pos({x, y, z}) || !std::isfinite(radius) || radius < 0) marks_.erase(m.player);
+        k.kind = static_cast<MarkKind>(m.value); k.world = static_cast<uint8_t>(m.other); k.label = printable(m.name, kMaxText) ? m.name : std::string{};
+        const char* p = m.text.c_str();
+        const bool parsed = read_float(p, x) && read_float(p, y) && read_float(p, z) && read_float(p, radius);
+        if (k.kind == MarkKind::None || !parsed || !world_pos({x, y, z}) || !std::isfinite(radius) || radius < 0) marks_.erase(m.player);
         else { k.pos = {x, y, z}; k.radius = radius; marks_[m.player] = k; }
         if (on_mark_) on_mark_(m.player);
         return;
@@ -460,7 +518,7 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     }
     clear_replica(m.player); // whoever had this slot before is not this player
     Replica& rep = replicas_.make(m.player);
-    if (m.kind == RelKind::PlayerJoined) { rep.name = m.name; rep.joined = true; rep.gen = m.other & 7; rep.intro_ctr = ctr; }
+    if (m.kind == RelKind::PlayerJoined) { rep.name = valid_name(m.name) ? m.name : std::string("player"); rep.joined = true; rep.gen = m.other & 7; rep.intro_ctr = ctr; }
 }
 
 void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {

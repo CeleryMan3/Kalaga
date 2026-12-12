@@ -29,7 +29,7 @@ take `IP:PORT`, `NAME:PORT` or `[IPv6]:PORT`.
 
 | Path | What it is |
 |---|---|
-| `engine/messages.hpp`, `wire.hpp` | The protocol (version 9): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
+| `engine/messages.hpp`, `wire.hpp` | The protocol (version 10): explicit little-endian encoding, 20-byte motion records with optional details and descriptions, 1200-byte datagrams |
 | `engine/server.cpp` | Sessions (cookie handshake, found by slot so an address may change), movement validation, client-owned street entities, 128 m spatial grid, per-viewer priorities, bandwidth budget, reliable lane for join/leave |
 | `engine/udp.hpp` | IPv4/IPv6 socket; packets go in and out in batches (`recvmmsg`, `sendmmsg`) |
 | `engine/client_core.cpp` | Handshake, clock sync, state sending, predicted replicas with smoothed corrections. The game adapter will sit on this class |
@@ -315,3 +315,14 @@ The plugin loads, hooks the tick, connects, reports the game's mission and cutsc
 - The mission detector starts and ends a "mission" every few seconds outside cutscenes: to be looked at.
 - `mp-bot --at X Y Z` makes a bot wait at a place (a bot at the origin is never told of a player far away, so it never followed).
 
+
+## Third review, 2026-12-12 (still protocol 10): client, scripts, tools
+
+- **Scripts really stop.** The instruction count was reset by every nested event (a handler that starts a mission or sets a health set off another handler), so a loop doing that ran for ever. The count and a clock now belong to the outermost handler: 30 million instructions or 50 ms (500 ms for a script's first run), whichever comes first. The clock is also checked by the allocator, so work inside one library call (`upper` on a 100 MB string) is stopped too.
+- **A mission's end is heard.** It was sent three times and then never again; now it is said every second for as long as the server still has our mission running.
+- **A full send buffer loses one packet, not the batch.** `flush()` used to give up on the rest of up to 64 queued datagrams.
+- **What the server says is checked by the client.** Text, player and mission names, mark labels: printable UTF-8 only; a spawn place outside the world is ignored. Mark positions are read the same in every locale (a game with a decimal comma lost them). Time differences never underflow when two threads take turns. `wrap_angle` returns 0 for inf/NaN and copes with huge angles (it looped for ever).
+- **Port forwarding.** Only the gateway's SSDP answer is believed, and its description must be on the gateway (any machine on the network could answer and name a false outside address). The NAT-PMP lease the router grants is read and renewed at half of it; a failed renewal is logged and retried in a minute. An HTTP exchange with the router has an overall deadline. The forwarding record is only kept in a private directory under `$HOME`/`$XDG_STATE_HOME`; without one, `--open-port` is refused.
+- **mp-server.** Numeric arguments are range-checked (`--port 70000` was port 4464); the banner shows the player and tick limits the server really uses. A server started in the background no longer stops (SIGTTIN) when someone types; it reads the console only while it has the terminal.
+- **mp-bot** checks `--name`, `--identity` and `--at` before connecting and says what a Reject can mean (full, name taken, or a name kept for another key).
+- **mp-bench** no longer passes on nothing: 2 clients at least, 200 samples per kind of player the scenario has, and a coverage target (99% of in-range viewer/player looks drawn fresh; stale and missing ones are counted, not left out). Skipped steps after a stall count as late. Measured ticks are taken from the end of the run, and more than 1% of them over their period fails the tick target. Street looks over 30 m off are counted and printed.

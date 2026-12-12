@@ -6,6 +6,9 @@
 #include "world.hpp"
 #include "../native/model_key.hpp"
 
+#include <algorithm>
+#include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -364,6 +367,7 @@ struct Rig {
     std::vector<std::string> logs; // what the server said
     explicit Rig(int timeout_ms = 5000, const std::function<void(ServerConfig&)>& tweak = {}) {
         sc.bind = "127.0.0.1"; sc.port = 0; sc.max_players = 4; sc.timeout_ms = timeout_ms; sc.interest_radius = 200000;
+        sc.remember_after_s = 0; // tests' players stay a moment: they are kept all the same
         sc.log = [this](const std::string& line) { std::lock_guard<std::mutex> lock(log_mu); logs.push_back(line); };
         if (tweak) tweak(sc);
         server = std::make_unique<Server>(sc);
@@ -2402,6 +2406,192 @@ static void test_world() {
 
 // A name's saved place belongs to the key that first used it: the same name without that
 // key, or with another, is not let in; the key itself comes back to where it left.
+// Clients of a server of our own, on any socket: pumped together, each sending a state while connected.
+struct Pool {
+    struct G { UdpSocket sock; std::unique_ptr<ClientCore> core; Addr to; };
+    std::vector<std::unique_ptr<G>> g;
+    G& add(const std::string& bind, const Addr& to, const std::string& name, const std::string& identity = "") {
+        auto x = std::make_unique<G>();
+        CHECK(x->sock.open(bind, 0));
+        ClientConfig cc;
+        cc.name = name; cc.identity = identity;
+        UdpSocket* s = &x->sock;
+        x->to = to;
+        x->core = std::make_unique<ClientCore>(cc, 4000 + g.size() * 17 + (now_us() & 0xFFF), [s, to](const uint8_t* d, size_t n) { s->send(d, n, to); });
+        g.push_back(std::move(x));
+        return *g.back();
+    }
+    void pump(int ms) {
+        uint8_t b[2048];
+        Addr from;
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            for (auto& x : g) {
+                const uint64_t now = now_us();
+                x->core->update(now);
+                if (x->core->connected()) x->core->send_state(now, {1, 2, 3}, {}, 0, 0);
+                for (int n; (n = x->sock.recv(b, sizeof b, from)) >= 0;) x->core->on_packet(b, static_cast<size_t>(n), now);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    int connected() const { int n = 0; for (auto& x : g) n += x->core->connected(); return n; }
+};
+
+// Joining over and over from one address is held back (every join and leave is told to
+// everyone here), and one address holds only so many places; those already here stay.
+static void test_join_churn() {
+    ServerConfig sc;
+    sc.bind = "127.0.0.1"; sc.port = 0; sc.max_players = 8; sc.limit_loopback = true; sc.join_burst = 2; sc.max_per_ip = 3;
+    Server server(sc);
+    CHECK(server.start());
+    std::atomic<bool> stop{false};
+    std::thread th([&] { server.run(stop); });
+    Addr sa;
+    parse_addr("127.0.0.1", server.port(), sa);
+    Pool p;
+    for (int i = 0; i < 5; ++i) p.add("127.0.0.1", sa, "j" + std::to_string(i));
+    p.pump(400);
+    CHECK(p.connected() == 2); // two at once...
+    p.pump(1300);
+    CHECK(p.connected() == 3); // ...then one a second, and three from one address at most
+    p.pump(1200);
+    int rejected = 0;
+    for (auto& x : p.g) rejected += x->core->rejected();
+    CHECK(p.connected() == 3 && rejected >= 1);
+    stop = true;
+    th.join();
+    CHECK(server.stats().join_limited > 0 && server.stats().peak_players == 3 && server.stats().kicks == 0);
+}
+
+// A name is added to the saved world only once it has been played a while.
+static void test_saved_records() {
+    const std::string wf = temp_dir() + "/w-rec";
+    std::remove(wf.c_str());
+    Rig r(5000, [&](ServerConfig& sc) { sc.world_file = wf; sc.remember_after_s = 1; });
+    r.hold({1, 2, 3}, {4, 5, 6}, {}, 300);
+    r.c[0].core->disconnect(); // here 0.3 s: not kept
+    const uint64_t until = now_us() + 1'000'000;
+    while (now_us() < until) { r.io(1); r.c[1].core->send_state(now_us(), {4, 5, 6}, {}, 0, 0); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+    r.finish(); // (saves on the way out: r1 has played 1.3 s)
+    World w;
+    CHECK(w.load(wf) == World::Load::Ok && !w.players.count("r0") && w.players.count("r1"));
+}
+
+// A name in use is its player's: another address without its key is turned away, the same
+// address (its game back after a crash) takes over. A key does not claim a name kept without one.
+static void test_live_names() {
+    UdpSocket probe;
+    if (!probe.open("::1", 0)) { std::printf("note: no IPv6 loopback, the live name test is skipped\n"); return; }
+    const std::string wf = temp_dir() + "/w-names";
+    std::remove(wf.c_str());
+    ServerConfig sc;
+    sc.port = 0; sc.max_players = 6; sc.remember_after_s = 0; sc.world_file = wf;
+    Server server(sc);
+    CHECK(server.start());
+    std::atomic<bool> stop{false};
+    std::thread th([&] { server.run(stop); });
+    Addr a4, a6;
+    CHECK(parse_endpoint("127.0.0.1:" + std::to_string(server.port()), a4) && parse_endpoint("[::1]:" + std::to_string(server.port()), a6));
+    Pool p;
+    auto& a = p.add("127.0.0.1", a4, "dup");
+    p.pump(300);
+    CHECK(a.core->connected());
+    auto& b = p.add("::", a6, "dup"); // another address, no key
+    p.pump(400);
+    CHECK(b.core->rejected() && a.core->connected());
+    auto& c = p.add("127.0.0.1", a4, "dup"); // the same address, another port: its game back
+    p.pump(400);
+    CHECK(c.core->connected() && !a.core->connected());
+    auto& d = p.add("127.0.0.1", a4, "free");
+    p.pump(300);
+    CHECK(d.core->connected());
+    d.core->disconnect();
+    p.pump(100);
+    auto& e = p.add("::", a6, "free", std::string(64, 'a')); // a key, on a name kept without one
+    p.pump(300);
+    CHECK(e.core->connected());
+    e.core->disconnect();
+    p.pump(100);
+    auto& f = p.add("127.0.0.1", a4, "free"); // still anyone's
+    p.pump(300);
+    CHECK(f.core->connected());
+    stop = true;
+    th.join();
+    World w;
+    CHECK(w.load(wf) == World::Load::Ok && w.players.count("free") && w.players["free"].owner.empty());
+}
+
+// A thrown thing flies no faster than anything flies: it cannot hop onto a player and blow up there.
+static void test_projectile_hop() {
+    Rig r;
+    Vec3 pos[2] = {{0, 0, 0}, {100, 0, 0}};
+    int damage = 0;
+    r.c[1].core->set_damage_hook([&](uint8_t, int amount) { damage += amount; });
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            for (int i = 0; i < 2; ++i) { r.io(i); r.c[i].core->send_state(now_us(), pos[i], {}, 0, 0); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    run(500);
+    ClientCore& me = *r.c[0].core;
+    me.send_projectile(1, ShotKind::Flying, 0, 0x77, {1, 0, 0}, {});
+    run(50);
+    me.send_projectile(1, ShotKind::Flying, 0, 0x77, {99, 0, 0}, {}); // 98 m in 50 ms
+    run(50);
+    me.send_projectile(1, ShotKind::Exploded, 0, 0x77, {99, 0, 0}, {});
+    run(300);
+    CHECK(damage == 0 && r.c[1].core->health() == 100);
+    const ServerStats& st = r.finish();
+    CHECK(st.violations >= 1 && st.blasts == 0);
+}
+
+// Being away a moment buys no jump: once every 2 s, back from a loading screen or not.
+static void test_away_jump() {
+    Rig r;
+    auto run = [&](Vec3 p0, uint8_t f0, int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            r.io(0); r.io(1);
+            r.c[0].core->send_state(now_us(), p0, {}, 0, f0);
+            r.c[1].core->send_state(now_us(), {10, 0, 0}, {}, 0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    run({0, 0, 0}, 0, 300);
+    run({500, 0, 0}, 0, 200); // a jump: allowed
+    CHECK(r.seen0() && std::fabs(r.seen0()->sample.pos.x - 500.0f) < 0.1f);
+    run({500, 0, 0}, kFlagAway, 700);
+    run({1000, 0, 0}, 0, 300); // back, and somewhere else again at once: refused
+    CHECK(r.seen0() && std::fabs(r.seen0()->sample.pos.x - 500.0f) < 0.1f);
+    run({1000, 0, 0}, 0, 1200); // 2 s after the last jump: allowed
+    CHECK(r.seen0() && std::fabs(r.seen0()->sample.pos.x - 1000.0f) < 0.1f);
+    CHECK(r.finish().violations > 0);
+}
+
+// A recorded Connect played back from the address it came from, after the session moved on,
+// makes no second player under that name.
+static void test_connect_replay() {
+    Rig r;
+    std::vector<uint8_t> connect;
+    r.tap = [&](const uint8_t* d, size_t n) { if (n > 60 && d[3] == static_cast<uint8_t>(Msg::Connect)) connect.assign(d, d + n); };
+    r.hold({0, 0, 0}, {10, 0, 0}, {}, 400);
+    r.tap = nullptr;
+    CHECK(r.seen0() != nullptr && !connect.empty());
+    const uint16_t before = r.c[0].sock.port();
+    CHECK(r.c[0].sock.open("127.0.0.1", 0) && r.c[0].sock.port() != before);
+    r.hold({5, 0, 0}, {10, 0, 0}, {}, 400); // the session follows it to its new address
+    UdpSocket old;
+    CHECK(old.open("127.0.0.1", before));
+    for (int i = 0; i < 3; ++i) { old.send(connect.data(), connect.size(), r.sa); r.hold({5, 0, 0}, {10, 0, 0}, {}, 100); }
+    r.hold({5, 0, 0}, {10, 0, 0}, {}, 200);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected());
+    const ServerStats& st = r.finish();
+    CHECK(st.replayed >= 1 && st.peak_players == 2 && st.migrations == 1);
+}
+
 static void test_identity() {
     uint8_t seed[32] = {7}, pub[32], sig[64];
     const uint8_t text[5] = {1, 2, 3, 4, 5};
@@ -2443,6 +2633,206 @@ static void test_identity() {
 
 // Lua scripts: events in, the server's functions out; a script cannot reach the file
 // system, and one that never returns is stopped without taking the server down.
+// A server played by hand: a real handshake, then whatever sealed message a test wants the
+// client to hear, valid or not. What the client sends is kept, and can be opened.
+struct FakeServer {
+    std::vector<std::vector<uint8_t>> sent;
+    std::unique_ptr<ClientCore> core;
+    Session sv;
+    uint8_t sec[32] = {}, pub[32] = {};
+    uint64_t now = 1'000'000;
+    std::string password;
+    explicit FakeServer(ClientConfig cc = {}) : password(cc.password) {
+        if (cc.name.empty()) cc.name = "fz";
+        core = std::make_unique<ClientCore>(cc, 5, [this](const uint8_t* d, size_t n) { sent.emplace_back(d, d + n); });
+        random_bytes(sec, 32);
+        x25519_public(pub, sec);
+    }
+    // Hello, Challenge, Connect, then `w` sealed (false: the client stopped before its Connect).
+    bool join(WelcomeMsg w = {}) {
+        core->update(now);
+        ChallengeMsg ch;
+        ch.nonce = 5; ch.cookie = 9;
+        std::memcpy(ch.server_pub, pub, 32);
+        uint8_t b[256];
+        sent.clear();
+        core->on_packet(b, encode(ch, b, sizeof b), now);
+        const std::vector<uint8_t>* connect = nullptr;
+        for (const auto& p : sent) if (p.size() > kConnectPrefix && p[3] == static_cast<uint8_t>(Msg::Connect)) connect = &p;
+        if (!connect) return false;
+        if (!derive_key(sv.key, sec, connect->data() + 20, connect->data() + 20, pub, password)) return false;
+        if (!w.token) { w.id = 3; w.token = 77; w.tick_rate = 60; w.server_time = now; w.max_street = 40; }
+        deliver(b, encode(w, b, sizeof b));
+        return core->connected();
+    }
+    void deliver(const uint8_t* plain, size_t n) {
+        uint8_t out[kMaxDatagram + 64];
+        if (size_t k = seal(sv, true, plain, n, kPrefix, out, sizeof out)) core->on_packet(out, k, now);
+    }
+    void reliable(uint16_t id, RelKind kind, uint16_t player, std::string_view name, uint16_t other, uint8_t value, std::string_view text, uint8_t damage = 0) {
+        uint8_t b[512];
+        deliver(b, encode_reliable(id, kind, player, name, other, value, text, damage, 0, 0, b, sizeof b));
+    }
+    // The client's Mission messages sent since the last call, opened.
+    std::vector<MissionMsg> missions_sent() {
+        std::vector<MissionMsg> out;
+        for (const auto& p : sent) {
+            uint8_t plain[kMaxDatagram + 64];
+            size_t n = open(sv, false, p.data(), p.size(), kClientPrefix, plain, sizeof plain);
+            if (!n) continue;
+            Reader r(plain, n);
+            Msg t;
+            if (!parse_header(r, t) || t != Msg::Mission) continue;
+            r.u16();
+            MissionMsg m;
+            if (decode(m, r)) out.push_back(m);
+        }
+        sent.clear();
+        return out;
+    }
+};
+
+static bool printable_text(const std::string& s) {
+    return std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 32 || c == 127; });
+}
+
+// A hostile server: sealed noise of every kind, and well-formed messages with bad strings and
+// places, must not crash the client nor reach the game.
+static void test_sealed_fuzz() {
+    { // the spawn the server names must be a place in the world
+        FakeServer f;
+        WelcomeMsg w; w.id = 3; w.token = 77; w.has_spawn = true; w.spawn = {1e30f, 0, 0};
+        CHECK(f.join(w) && !f.core->has_spawn());
+        FakeServer g;
+        w.spawn = {1, 2, 3};
+        CHECK(g.join(w) && g.core->has_spawn() && (g.core->spawn_pos() - Vec3{1, 2, 3}).length() < 1e-4f);
+    }
+    { // pinned to another key: no Connect goes out
+        uint8_t other_sec[32], other_pub[32];
+        random_bytes(other_sec, 32); x25519_public(other_pub, other_sec);
+        ClientConfig cc; cc.server_key = to_hex(other_pub, 32);
+        FakeServer f(cc);
+        CHECK(!f.join() && f.core->wrong_server_key() && !f.core->connected());
+    }
+    FakeServer f;
+    CHECK(f.join());
+    int texts = 0, bad = 0;
+    f.core->set_text_hook([&](const std::string& t) { texts++; if (t.empty() || !printable_text(t)) bad++; });
+    f.core->set_mission_hook([&](const MissionView& m) { if (!printable_text(m.name) || !printable_text(m.goal)) bad++; });
+    std::mt19937_64 rng(7);
+    const Msg kinds[] = {Msg::Snapshot, Msg::Reliable, Msg::Shots, Msg::Welcome, Msg::Reject, Msg::Disconnect, Msg::Chat, Msg::Mission};
+    uint8_t b[600];
+    for (int i = 0; i < 60000; ++i) {
+        f.now += 1000;
+        if (i % 3 == 0) { // well formed, with any bytes for its strings
+            std::string name(rng() % 24, ' '), text(rng() % 130, ' ');
+            for (char& c : name) c = static_cast<char>(rng());
+            for (char& c : text) c = static_cast<char>(rng());
+            const auto kind = static_cast<RelKind>(1 + rng() % 9);
+            f.reliable(static_cast<uint16_t>(rng() % 40), kind, static_cast<uint16_t>(rng() % 70), name, static_cast<uint16_t>(rng() % 300),
+                       static_cast<uint8_t>(rng() % 5), text, static_cast<uint8_t>(rng() % 4));
+        } else {
+            Writer w(b, sizeof b);
+            begin(w, kinds[rng() % std::size(kinds)]);
+            for (size_t k = rng() % 500; k; --k) w.u8(static_cast<uint8_t>(rng()));
+            f.deliver(b, w.size());
+        }
+        f.core->update(f.now);
+        if (f.core->closed()) break; // a Disconnect that happened to carry the token
+    }
+    CHECK(bad == 0);
+    for (uint16_t id : f.core->live()) CHECK(f.core->replicas()[id].name.empty() || valid_name(f.core->replicas()[id].name));
+    for (const auto& [k, m] : f.core->marks()) CHECK(printable_text(m.label) && world_pos(m.pos) && std::isfinite(m.radius));
+    // The sealed decoders on their own, on the same kind of noise.
+    for (int i = 0; i < 200000; ++i) {
+        size_t n = rng() % 300;
+        for (size_t k = 0; k < n; ++k) b[k] = static_cast<uint8_t>(rng());
+        Reader r1(b, n), r2(b, n), r3(b, n), r4(b, n), r5(b, n), r6(b, n), r7(b, n);
+        ReliableMsg rm; SnapshotHeader sh; WelcomeMsg wm; MissionMsg mm; SetVarMsg vm; HarmMsg hm; UseMsg um;
+        decode(rm, r1); decode(sh, r2); decode(wm, r3); decode(mm, r4); decode(vm, r5); decode(hm, r6); decode(um, r7);
+    }
+}
+
+// Reliable ids wrap at 65535 within a lane; one that comes early across the wrap waits for the one before.
+static void test_reliable_lane_wrap() {
+    FakeServer f;
+    CHECK(f.join());
+    std::vector<int> order;
+    f.core->set_text_hook([&](const std::string& t) { order.push_back(std::atoi(t.c_str())); });
+    const int total = 70000;
+    for (int i = 1; i <= total; ++i) {
+        if (i == 65535) { // 0 (the 65536th) comes before 65535
+            f.reliable(0, RelKind::Text, 0, {}, 0, 0, std::to_string(65536));
+            f.reliable(65535, RelKind::Text, 0, {}, 0, 0, std::to_string(65535));
+            ++i;
+            continue;
+        }
+        f.reliable(static_cast<uint16_t>(i), RelKind::Text, 0, {}, 0, 0, std::to_string(i));
+    }
+    bool in_order = static_cast<int>(order.size()) == total;
+    for (int i = 0; in_order && i < total; ++i) in_order = order[static_cast<size_t>(i)] == i + 1;
+    CHECK(in_order);
+}
+
+// The end of our mission is said until the server has it, not three times and never again.
+static void test_mission_end_lost() {
+    FakeServer f;
+    CHECK(f.join());
+    const uint16_t me = f.core->id();
+    const uint8_t running = static_cast<uint8_t>(MissionSt::Running), passed = static_cast<uint8_t>(MissionSt::Passed);
+    f.core->report_mission(MissionSt::Running, 0, false, "heist", "");
+    f.reliable(1, RelKind::Mission, me, "heist", 1, running, "");
+    for (int i = 0; i < 20; ++i) { f.now += 50'000; f.core->update(f.now); }
+    f.missions_sent();
+    f.core->report_mission(MissionSt::Passed, 0, false, "heist", ""); // and every copy of it is lost
+    int ends = 0;
+    for (int i = 0; i < 120; ++i) { f.now += 50'000; f.core->update(f.now); for (const auto& m : f.missions_sent()) ends += (m.state & 7) == passed; }
+    CHECK(ends >= 7); // three at once, then once a second
+    f.reliable(2, RelKind::Mission, me, "heist", 1, passed, ""); // heard at last
+    int after = 0;
+    for (int i = 0; i < 60; ++i) { f.now += 50'000; f.core->update(f.now); for (const auto& m : f.missions_sent()) after += (m.state & 7) == passed; }
+    CHECK(after == 0);
+}
+
+// A mark's place reads the same whatever the process's numeric locale (a decimal comma).
+static void test_mark_locale() {
+    FakeServer f;
+    CHECK(f.join());
+    const char* was = std::setlocale(LC_NUMERIC, nullptr);
+    std::string saved = was ? was : "C";
+    const bool comma = std::setlocale(LC_NUMERIC, "ru_RU.utf8") || std::setlocale(LC_NUMERIC, "de_DE.UTF-8");
+    f.reliable(1, RelKind::Mark, 4, "here", 0, static_cast<uint8_t>(MarkKind::Point), "1.50 -2.25 3.00 4.0");
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    auto it = f.core->marks().find(4);
+    CHECK(it != f.core->marks().end() && (it->second.pos - Vec3{1.5f, -2.25f, 3.0f}).length() < 1e-4f && std::fabs(it->second.radius - 4.0f) < 1e-4f);
+    if (!comma) std::printf("(no comma locale here: the mark test ran in C)\n");
+}
+
+// Scripts: an event set off from inside a handler does not restart the count; time spent
+// inside one library call, and memory, are bounded too.
+static void test_script_limits() {
+    const char* code = R"lua(
+        on("mission", function() end)
+        on("command", function(name, rest)
+            if name == "nest" then while true do mission_start("a") mission_end(true) end end
+            if name == "upper" then local s = ("x"):rep(30000000) while true do s = s:upper():lower() end end
+            if name == "hog" then local t = {} for i = 1, 1e9 do t[i] = ("y"):rep(1000000) .. i end end
+            if name == "alive" then log("still here"); return true end
+        end)
+    )lua";
+    Rig r(5000, [&](ServerConfig& c) { c.script_text = code; });
+    r.hold({10, 10, 0}, {20, 10, 0}, {}, 400);
+    CHECK(r.c[0].core->connected() && r.c[1].core->connected());
+    const uint64_t t0 = now_us();
+    r.server->command("nest");
+    r.server->command("upper");
+    r.server->command("hog");
+    r.server->command("alive");
+    r.hold({10, 10, 0}, {20, 10, 0}, {}, 1500);
+    CHECK(r.logged("still here") == 1 && r.logged("script error in 'command'") == 3);
+    CHECK(now_us() - t0 < 5'000'000); // (the clients may be gone: "nest" floods them with mission news, which is the server's to shed)
+}
+
 static void test_script() {
     const char* code = R"lua(
         assert(io == nil and os == nil and load == nil and dofile == nil and require == nil and debug == nil)
@@ -2552,7 +2942,18 @@ int main() {
     test_admin();
     test_world();
     test_identity();
+    test_join_churn();
+    test_saved_records();
+    test_live_names();
+    test_projectile_hop();
+    test_away_jump();
+    test_connect_replay();
     test_script();
+    test_sealed_fuzz();
+    test_reliable_lane_wrap();
+    test_mission_end_lost();
+    test_mark_locale();
+    test_script_limits();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

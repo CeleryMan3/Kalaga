@@ -178,10 +178,38 @@ void stage(int n, const char* what, long long v = 0) {
     if (n < 8 && !said[n]) { said[n] = true; log("tick stage %d: %s (%lld)", n, what, v); }
 }
 
-bool g_fault_off = false; // the frame function faulted too often: it is not called again
+bool g_fault_off = false; // the plugin is switched off: the frame function is not called again
+bool g_off_pending = false; // a native the plugin cannot do without faulted: off after this frame
+const char* g_off_why = "";
+void (*g_on_off)() = nullptr;
+uint32_t g_generation = 0; // counts natives dropped (native_exists answers change)
+
+// What we catch: the faults a wrong argument or a stale handle makes. Anything else (a stack
+// overflow, a breakpoint, the C++ runtime's own) is the game's or the debugger's: passed on.
+bool ours(DWORD code, bool cxx = false) {
+    return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION ||
+           code == EXCEPTION_IN_PAGE_ERROR || code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_DATATYPE_MISALIGNMENT ||
+           (cxx && code == 0xE06D7363u); // a C++ exception of ours (an allocation that failed): only from our own frame function
+}
+
+void run_off_handler() {
+    if (!g_on_off) return;
+    __try { g_on_off(); } __except (ours(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { log("switching off faulted: some of what the plugin did in the game may stay"); }
+}
+
+// Switched off for good: the plugin's own clean-up runs once, on this (the tick) thread.
+void switch_off(const char* why) {
+    if (g_fault_off) return;
+    g_fault_off = true;
+    log("the plugin is off until the game restarts: %s", why);
+    g_tick_thread = GetCurrentThreadId();
+    run_off_handler();
+}
 
 void tick_guarded() {
     if (g_fault_off) return;
+    static int faults = 0, in_a_row = 0;
+    volatile bool ran = false; // (read by the handler: kept in memory)
     __try {
         stage(0, "the tick native was called, reading the frame counter");
         int64_t frame = call_int(g_frame_count);
@@ -193,13 +221,15 @@ void tick_guarded() {
         g_last_frame = frame;
         g_tick_thread = GetCurrentThreadId();
         stage(3, "first frame function call, frame", frame);
+        ran = true;
         g_on_frame();
         stage(4, "first frame function returned");
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        static int faults = 0;
+        in_a_row = 0;
+    } __except (ours(GetExceptionCode(), true) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         if (faults++ < 10) log("frame faulted (0x%08lX)", GetExceptionCode());
-        if (faults == 300) { g_fault_off = true; log("300 frames faulted: the plugin is off until the game restarts"); }
+        if (ran && ++in_a_row >= 300) switch_off("300 frames in a row faulted"); // (a fault now and then over hours is not counted up)
     }
+    if (g_off_pending) switch_off(g_off_why);
     g_tick_thread = 0;
 }
 
@@ -220,7 +250,7 @@ int call_handler(void* handler, NativeContext* ctx) {
     __try {
         reinterpret_cast<Handler>(handler)(ctx);
         return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ours(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return static_cast<int>(GetExceptionCode());
     }
 }
@@ -401,12 +431,20 @@ void start(void* module, void (*on_frame)(), bool hook) {
     g_log = _wfopen((g_dir + L"\\vicemp.log").c_str(), L"w");
     g_on_frame = on_frame;
     if (!hook) return;
+    // Never unloaded: the tick detour, the keep-alive and overlay threads all run our code. A
+    // FreeLibrary from anyone would pull it from under them, so the module is pinned.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&start), &pinned))
+        log("could not pin the module (%lu): unloading it would crash the game", GetLastError());
     log("vicemp native hook starting");
     CloseHandle(CreateThread(nullptr, 0, start_thread, nullptr, 0, nullptr));
 }
 
 bool ready() { return g_ready; }
 bool native_exists(uint64_t id) { return g_natives.count(id) != 0; }
+uint32_t natives_generation() { return g_generation; }
+bool switched_off() { return g_fault_off; }
+void set_off_handler(void (*on_off)()) { g_on_off = on_off; }
 uint32_t game_build() { return g_build; }
 
 uint64_t* call(uint64_t id, const uint64_t* args, int argc) {
@@ -418,10 +456,20 @@ uint64_t* call(uint64_t id, const uint64_t* args, int argc) {
     memcpy(in, args, sizeof(uint64_t) * static_cast<size_t>(argc));
     NativeContext ctx{in, ret, argc, 4};
     if (int code = call_handler(it->second, &ctx)) {
-        static int faults = 0;
-        if (faults++ < 20) log("native 0x%016llX faulted (0x%08X): it is not called again", static_cast<unsigned long long>(id), code);
         memset(ret, 0, sizeof(ret));
-        g_natives.erase(id); // a native that faults once is not this build's: every later call answers nothing
+        // The natives everything else stands on: "missing" from one of them would be read as an
+        // answer (every entity gone, nothing deleted, us at 0,0,0). One fault and the plugin goes off.
+        static const uint64_t kCore[] = {kPlayerPedId, 0xD1F0E9882BD42914ull /* DOES_ENTITY_EXIST */, 0x6C660BB25792A0F9ull /* GET_ENTITY_COORDS */,
+                                         0x42E65B68B32C7387ull /* DELETE_ENTITY */, 0xF7D1A79123E63D77ull /* SET_ENTITY_AS_MISSION_ENTITY */,
+                                         0xE2DA35F466854298ull /* IS_PED_IN_ANY_VEHICLE */, 0xE5D157829F6B52FEull /* GET_VEHICLE_PED_IS_USING */};
+        static std::unordered_map<uint64_t, int> faults;
+        static int said = 0;
+        const int n = ++faults[id];
+        const bool core = std::find(std::begin(kCore), std::end(kCore), id) != std::end(kCore);
+        if (said++ < 20) log("native 0x%016llX faulted (0x%08X)%s", static_cast<unsigned long long>(id), code,
+                             core ? ": the plugin cannot work without it" : n >= 3 ? ": three times, it is not called again" : "");
+        if (core) { g_off_pending = true; g_off_why = "a native it cannot do without faulted"; }
+        else if (n >= 3) { g_natives.erase(id); ++g_generation; } // not this build's after all: later calls answer nothing, and the plugin asks again what it has
     }
     return ret;
 }

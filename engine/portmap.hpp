@@ -26,6 +26,7 @@ struct PortMapResult {
     std::string method;      // "NAT-PMP" or "UPnP"
     std::string external_ip; // the address friends use, when the router told us
     uint16_t external_port = 0;
+    int lease_s = 0;         // how long the router keeps it (0: until it is removed); renew() well before that
     std::string error;       // when !ok: what was tried
     bool behind_carrier_nat() const; // the router's own address is not a public one: forwarding will not help
 };

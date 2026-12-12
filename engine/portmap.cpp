@@ -10,9 +10,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -74,8 +76,14 @@ bool wait_readable(int fd, int ms) {
     return ::poll(&p, 1, ms) > 0 && (p.revents & POLLIN);
 }
 
+int64_t clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // One HTTP request over a new connection; the whole answer (headers and body), "" on failure.
+// All of it within a few times `wait_ms`: a device that answers a byte at a time is cut off.
 std::string http(const std::string& host, uint16_t port, const std::string& request, int wait_ms) {
+    const int64_t deadline = clock_ms() + 3 * static_cast<int64_t>(wait_ms);
     sockaddr_in to;
     if (!v4(host, port, to)) return {};
     Fd s{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
@@ -92,6 +100,8 @@ std::string http(const std::string& host, uint16_t port, const std::string& requ
     std::string out;
     char b[4096];
     while (out.size() < 512 * 1024) {
+        const int64_t left = deadline - clock_ms();
+        if (left <= 0 || !wait_readable(s.fd, static_cast<int>(left))) break;
         ssize_t n = ::recv(s.fd, b, sizeof b, 0);
         if (n <= 0) break;
         out.append(b, static_cast<size_t>(n));
@@ -174,6 +184,9 @@ bool PortMapper::pmp(int lease_s, bool want_map) {
     std::memcpy(q + 8, &lease, 4);
     if (!ask(q, 12, a, 16, 1)) return false;
     res_.external_port = static_cast<uint16_t>(a[10] << 8 | a[11]);
+    uint32_t granted;
+    std::memcpy(&granted, a + 12, 4);
+    res_.lease_s = static_cast<int>(std::min<uint32_t>(ntohl(granted), 1u << 30)); // the router may give less than asked
     return true;
 }
 
@@ -195,12 +208,20 @@ bool PortMapper::upnp_find() {
         sockaddr_in gw;
         if (cfg_.ssdp_target.empty() && !gateway_.empty() && v4(gateway_, 1900, gw)) ::sendto(s.fd, q.data(), q.size(), 0, reinterpret_cast<const sockaddr*>(&gw), sizeof gw);
     }
+    // Only the router answers: anyone else on the network could send us to a "router" of
+    // its own that says yes to everything and names a false outside address.
+    const std::string router = cfg_.ssdp_target.empty() ? gateway_ : host;
+    if (router.empty()) return false;
     std::string location;
     for (int waited = 0; waited < cfg_.wait_ms && location.empty(); waited += 100) {
         if (!wait_readable(s.fd, 100)) continue;
         char b[2048];
-        ssize_t n = ::recv(s.fd, b, sizeof b - 1, 0);
+        sockaddr_in from{};
+        socklen_t fl = sizeof from;
+        ssize_t n = ::recvfrom(s.fd, b, sizeof b - 1, 0, reinterpret_cast<sockaddr*>(&from), &fl);
         if (n <= 0) continue;
+        char fip[INET_ADDRSTRLEN];
+        if (from.sin_family != AF_INET || !inet_ntop(AF_INET, &from.sin_addr, fip, sizeof fip) || router != fip) continue;
         std::string a(b, static_cast<size_t>(n));
         for (auto& ch : a) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32); // header names in any case
         auto i = a.find("\nlocation:");
@@ -209,6 +230,9 @@ bool PortMapper::upnp_find() {
         auto e = orig.find('\r', i + 10);
         location = orig.substr(i + 10, e == std::string::npos ? std::string::npos : e - i - 10);
         while (!location.empty() && location.front() == ' ') location.erase(0, 1);
+        std::string lh, lp;
+        uint16_t lport = 0;
+        if (!split_url(location, lh, lport, lp) || lh != router) location.clear(); // its description is on the router itself
     }
     std::string dhost, dpath;
     uint16_t dport = 0;
@@ -225,8 +249,8 @@ bool PortMapper::upnp_find() {
         else if (!base.empty()) control_url_ = (base.back() == '/' ? base.substr(0, base.size() - 1) : base) + (ctl.front() == '/' ? ctl : "/" + ctl);
         else control_url_ = "http://" + dhost + ":" + std::to_string(dport) + (ctl.front() == '/' ? ctl : "/" + ctl);
         service_ = sv;
-        sockaddr_in router;
-        if (v4(dhost, dport, router)) local_ip_ = local_ip_towards(router);
+        sockaddr_in router_at;
+        if (v4(dhost, dport, router_at)) local_ip_ = local_ip_towards(router_at);
         std::string a = soap(control_url_, service_, "GetExternalIPAddress", "", cfg_.wait_ms);
         if (http_ok(a)) res_.external_ip = between(a, "<NewExternalIPAddress>", "</NewExternalIPAddress>");
         return !local_ip_.empty();
@@ -242,13 +266,15 @@ bool PortMapper::upnp_map(int lease_s) {
                "<NewPortMappingDescription>mp-server</NewPortMappingDescription><NewLeaseDuration>" + std::to_string(lease) + "</NewLeaseDuration>";
     };
     std::string a = soap(control_url_, service_, "AddPortMapping", args(lease_s), cfg_.wait_ms);
-    if (!http_ok(a) && a.find("<errorCode>725</errorCode>") != std::string::npos) a = soap(control_url_, service_, "AddPortMapping", args(0), cfg_.wait_ms); // only lasting ones
+    bool lasting = lease_s == 0;
+    if (!http_ok(a) && a.find("<errorCode>725</errorCode>") != std::string::npos) { a = soap(control_url_, service_, "AddPortMapping", args(0), cfg_.wait_ms); lasting = true; } // only lasting ones
     if (!http_ok(a)) {
         std::string code = between(a, "<errorCode>", "</errorCode>");
         res_.error = "UPnP: the router refused" + (code.empty() ? std::string{} : " (error " + code + ")");
         return false;
     }
     res_.external_port = cfg_.port;
+    res_.lease_s = lasting ? 0 : lease_s;
     return true;
 }
 

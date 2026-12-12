@@ -678,13 +678,9 @@ inline bool decode(ProjectileMsg& m, Reader& r) {
     return get_shot_body(r, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel) && !r.left() && valid_projectile(m);
 }
 
-// A world variable's name: like a player's name. Its value: any printable text up to kMaxText.
-inline bool valid_value(const std::string& s) {
-    return s.size() <= kMaxText && std::all_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) >= 32 && c != 127; });
-}
-// Chat accepts printable UTF-8 and at least one non-space byte.
-inline bool valid_chat(std::string_view s) {
-    if (s.empty() || s.size() > kMaxChat || s.find_first_not_of(' ') == std::string::npos) return false;
+// Printable UTF-8: no control characters (C0, DEL, C1), no overlong or surrogate forms, and
+// none of the line breaks and direction overrides that could disguise a line on screen.
+inline bool valid_text(std::string_view s) {
     for (size_t at = 0; at < s.size();) {
         unsigned c = static_cast<unsigned char>(s[at++]);
         if (c < 0x80) { if (c < 32 || c == 127) return false; continue; }
@@ -701,6 +697,12 @@ inline bool valid_chat(std::string_view s) {
             (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) return false;
     }
     return true;
+}
+// A world variable's name: like a player's name. Its value: printable text (valid_text) up to kMaxText.
+inline bool valid_value(std::string_view s) { return s.size() <= kMaxText && valid_text(s); }
+// Chat: the same, with at least one non-space byte.
+inline bool valid_chat(std::string_view s) {
+    return !s.empty() && s.size() <= kMaxChat && s.find_first_not_of(' ') != std::string_view::npos && valid_text(s);
 }
 inline size_t encode(const ChatMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     if (!m.seq || !valid_chat(m.text)) return 0;

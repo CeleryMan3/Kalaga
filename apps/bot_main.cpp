@@ -6,6 +6,7 @@
 #include "udp.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,12 @@ int main(int argc, char** argv) {
         else if (arg("--identity")) identity = argv[++i]; // 64 hex digits: this bot's own key
         else { std::fprintf(stderr, "unknown argument: %s\n", argv[i]); return 2; }
     }
+    // Said here, not by silence: the server drops a Connect with a bad name without a word, and
+    // a key that is not 64 hex digits would quietly make this bot one without an identity.
+    if (!valid_name(name)) { std::fprintf(stderr, "--name wants 1 to %zu letters, digits, '_', '.' or '-'\n", kMaxName); return 2; }
+    uint8_t seed[32];
+    if (!identity.empty() && !from_hex(identity, seed, 32)) { std::fprintf(stderr, "--identity wants 64 hex digits\n"); return 2; }
+    if (!std::isfinite(offset) || !world_pos(start)) { std::fprintf(stderr, "--offset and --at want numbers inside the world\n"); return 2; }
     Addr sa;
     if (!parse_endpoint(server, sa)) { std::fprintf(stderr, "--server wants IP:PORT, NAME:PORT or [IPv6]:PORT\n"); return 2; }
     UdpSocket sock;
@@ -67,7 +74,7 @@ int main(int argc, char** argv) {
         if (!core.connected()) text_hooked = false;
         else if (!text_hooked) { text_hooked = true; core_p->set_text_hook([](const std::string& t) { std::printf("server: %s\n", t.c_str()); std::fflush(stdout); }); }
         if (core.connected() != was) { was = core.connected(); std::printf(was ? "connected as player %u\n" : "disconnected\n", core.id()); std::fflush(stdout); }
-        if (core.rejected()) { std::printf("the server is full\n"); return 1; }
+        if (core.rejected()) { std::printf("rejected by the server: it is full, the name is taken, or the name is kept for another identity key\n"); return 1; }
         if (core.server_protocol() && !warned) {
             warned = true;
             std::printf("the server speaks protocol %d, this bot %d: update the older one\n", core.server_protocol(), kProtocol);

@@ -23,6 +23,8 @@ inline uint64_t now_us() {
 
 inline float wrap_angle(float a) {
     const float pi = 3.14159265358979f;
+    if (!std::isfinite(a)) return 0.0f; // a broken angle is no direction (and a loop below would never end)
+    if (a > 8 * pi || a < -8 * pi) a = static_cast<float>(std::remainder(static_cast<double>(a), 2.0 * 3.14159265358979323846));
     while (a > pi) a -= 2 * pi;
     while (a < -pi) a += 2 * pi;
     return a;

@@ -71,11 +71,24 @@ private:
     size_t first_ = 0, count_ = 0;
 };
 
-// An address without its port, as text: what bans are kept by.
+// An address without its port, as text.
 std::string ip_text(const Addr& a) {
     char b[INET6_ADDRSTRLEN] = "";
     if (a.v4()) inet_ntop(AF_INET, a.ip + 12, b, sizeof b); else inet_ntop(AF_INET6, a.ip, b, sizeof b);
     return b;
+}
+// What one subscriber holds: an IPv4 address, or an IPv6 /64 (one home gets a whole /64, and
+// can take any address in it). Limits, kicks and bans are kept by this.
+std::string group_text(const Addr& a) {
+    if (a.v4()) return ip_text(a);
+    Addr g = a;
+    std::memset(g.ip + 8, 0, 8);
+    return ip_text(g) + "/64";
+}
+bool loopback(const Addr& a) {
+    if (a.v4()) return a.ip[12] == 127;
+    static const uint8_t one[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    return std::memcmp(a.ip, one, 16) == 0;
 }
 
 float dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
@@ -216,6 +229,7 @@ struct Client {
     RelQueue rel[kLanes];
     uint16_t rel_next[kLanes] = {1, 1, 1}, rel_ack[kLanes] = {};
     uint64_t rel_sent_us[kLanes] = {};
+    uint64_t rel_wait_us[kLanes] = {}; // since when the lane has waited for an ack that frees something
     // inbound rate limit
     uint64_t window_start_us = 0;
     uint32_t window_pkts = 0;
@@ -316,6 +330,7 @@ struct Server::Impl final : ScriptApi {
     ServerStats stats;
     UdpSocket sock;
     uint8_t cookie_key[32] = {};
+    bool cookie_ok = false; // the cookie key is random: without it anyone could make cookies
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<Client> clients;
     std::unordered_map<Addr, int, AddrHash> by_addr;
@@ -337,7 +352,7 @@ struct Server::Impl final : ScriptApi {
         uint8_t stage = 0;
         bool cut = false;
         std::string name, goal;
-        uint64_t ended_us = 0;
+        uint64_t ended_us = 0, heard_us = 0; // heard_us: its owner last said anything of it
     } mission;
     std::vector<Tomb> tombs;                                // entities removed in the last half second
     std::vector<WorldTomb> world_tombs;
@@ -382,7 +397,37 @@ struct Server::Impl final : ScriptApi {
     std::vector<Kick> kicks;                    // asked for by a script: done at the end of the tick
     int host = -1;                              // the lowest slot in use: its game's time and weather are everyone's
     uint64_t started_us = now_us(), last_second_us = 0, last_save_us = 0;
-    static uint64_t ip_key(const Addr& a) { uint64_t x, y; std::memcpy(&x, a.ip, 8); std::memcpy(&y, a.ip + 8, 8); return mix64(x ^ mix64(y)); }
+    // By group_text: an IPv4 address, or an IPv6 /64.
+    static uint64_t ip_key(const Addr& a) {
+        uint64_t x, y = 0;
+        std::memcpy(&x, a.ip, 8);
+        if (a.v4()) std::memcpy(&y, a.ip + 8, 8);
+        return mix64(x ^ mix64(y ^ (a.v4() ? 4 : 6)));
+    }
+    bool limited(const Addr& a) const { return cfg.limit_loopback || !loopback(a); }
+    // Joins (ServerConfig::join_burst): per address group, a bucket that fills at one a second.
+    struct JoinBucket { double tokens = 0; uint64_t at_us = 0; };
+    std::unordered_map<uint64_t, JoinBucket> join_buckets;
+    uint64_t joins_window_us = 0;
+    int joins_n = 0;
+    double join_tokens(uint64_t key, uint64_t now) {
+        auto it = join_buckets.find(key);
+        if (it == join_buckets.end()) return static_cast<double>(std::max(cfg.join_burst, 1));
+        return std::min<double>(std::max(cfg.join_burst, 1), it->second.tokens + static_cast<double>(now - std::min(now, it->second.at_us)) * 1e-6);
+    }
+    void take_join(uint64_t key, uint64_t now) { join_buckets[key] = {join_tokens(key, now) - 1.0, now}; }
+    // Connects that made a session, by their key and nonce, for as long as their cookie is good:
+    // a recorded one played back makes nothing.
+    // Its own client, from where it was, may say it again once that session has gone (its
+    // Welcome may never have come); but it takes no name in use, and while the session it made
+    // goes on (it moved to another address), nothing at all.
+    struct SeenConnect { uint64_t until_us; Addr from; int slot; uint32_t token; };
+    std::unordered_map<uint64_t, SeenConnect> seen_connects;
+    // How a player left, for a minute, by its key or (without one) its address group: coming
+    // back under another name heals nothing either.
+    struct Hurt { int health; uint64_t until_us; };
+    std::unordered_map<std::string, Hurt> recent_hurt;
+    std::string hurt_key(const Client& c) const { return !c.ident.empty() ? "id " + c.ident : limited(c.addr) ? "ip " + group_text(c.addr) : std::string(); }
 
     static uint64_t wall_us() {
         using namespace std::chrono;
@@ -401,7 +446,7 @@ struct Server::Impl final : ScriptApi {
         sid_gen.assign(65536, 0);
         views.assign(n * n, View{});
         eviews.resize(n);
-        random_bytes(cookie_key, sizeof cookie_key);
+        cookie_ok = random_bytes(cookie_key, sizeof cookie_key);
         eligible.reserve(n * (kMaxOwned + 1));
         stats.tick_us.reserve(1 << 16);
     }
@@ -458,14 +503,18 @@ struct Server::Impl final : ScriptApi {
                        std::string_view text = {}, uint8_t damage = 0, uint8_t life = 0, uint16_t hp = 0) {
         const int lane = lane_of(kind);
         RelQueue& q = c.rel[lane];
-        if (q.size() >= 1024) { c.choked = true; return c.rel_next[lane]; } // a client that never acks: dropped on the next tick
+        // A client is dropped for a queue it does not empty (tick: no ack for 30 s), not for one
+        // the server filled: past a cap, combat and chat events are shed; the session lane holds
+        // what must arrive and is only this long when something is badly wrong.
+        if (lane != kLaneSession && q.size() >= (lane == kLaneCombat ? 512u : 256u)) { stats.shed_events++; return c.rel_next[lane]; }
+        if (q.size() >= 8192) { c.choked = true; return c.rel_next[lane]; }
         RelOut m{};
         m.id = c.rel_next[lane]++; m.player = player; m.other = other; m.hp = hp; m.kind = kind; m.value = value; m.damage = damage; m.life = life;
         m.name_len = static_cast<uint8_t>(std::min(name.size(), kMaxName));
         m.text_len = static_cast<uint8_t>(std::min(text.size(), kMaxText));
         if (m.name_len) std::memcpy(m.name, name.data(), m.name_len);
         if (m.text_len) std::memcpy(m.text, text.data(), m.text_len);
-        if (q.empty()) c.rel_sent_us[lane] = 0;
+        if (q.empty()) { c.rel_sent_us[lane] = 0; c.rel_wait_us[lane] = now_us(); }
         q.push_back(m);
         return m.id;
     }
@@ -550,16 +599,35 @@ struct Server::Impl final : ScriptApi {
         va_end(ap);
         cfg.log(b);
     }
-    void remember(const Client& c, uint64_t now) {
-        if (!c.b.has_state) return;
-        auto it = world.players.find(c.name);
-        if (it == world.players.end() && world.players.size() >= World::kMaxPlayers) return;
-        SavedPlayer& p = it == world.players.end() ? world.players[c.name] : it->second;
+    bool played_long(const Client& c, uint64_t now) const {
+        return now - std::min(now, c.joined_us) >= static_cast<uint64_t>(std::max(cfg.remember_after_s, 0)) * 1'000'000;
+    }
+    // The saved record of `c` in `w`: one a name has already is kept up to date; a new one is
+    // made only for a player that stayed a while, and when the table is full the record seen
+    // longest ago gives way. A record belongs to the key it was made with (none: to nobody):
+    // a key that comes later to a name made without one does not take it.
+    SavedPlayer* record(World& w, const Client& c, uint64_t now) const {
+        if (!c.b.has_state) return nullptr;
+        auto it = w.players.find(c.name);
+        if (it != w.players.end()) return &it->second;
+        if (!played_long(c, now)) return nullptr;
+        if (w.players.size() >= World::kMaxPlayers) {
+            auto oldest = w.players.end();
+            for (auto i = w.players.begin(); i != w.players.end(); ++i)
+                if (oldest == w.players.end() || i->second.last_seen < oldest->second.last_seen) oldest = i;
+            if (oldest != w.players.end()) w.players.erase(oldest);
+        }
+        SavedPlayer& p = w.players[c.name];
+        p.owner = c.ident;
+        return &p;
+    }
+    void fill(SavedPlayer& p, const Client& c, uint64_t now) const {
         p.pos = c.b.pos; p.heading = c.b.heading; p.health = c.dead ? 0 : c.health;
         p.seconds += static_cast<double>(now - std::min(now, c.joined_us)) * 1e-6;
         p.last_seen = wall_us() / 1'000'000;
-        if (!c.ident.empty() && p.owner.empty()) p.owner = c.ident;
-        world_dirty = true;
+    }
+    void remember(const Client& c, uint64_t now) {
+        if (SavedPlayer* p = record(world, c, now)) { fill(*p, c, now); world_dirty = true; }
     }
     // The world is written by a thread of its own: a slow disk never holds up a tick. `wait`:
     // the caller wants it on the disk before it goes on (an admin's save, the server stopping).
@@ -581,7 +649,7 @@ struct Server::Impl final : ScriptApi {
             const bool ok = job.w.save(job.path);
             lock.lock();
             save_busy = false; save_ok = ok;
-            if (!ok) ++save_failed;
+            if (!ok) ++save_failed; else save_failed = 0; // a later write that worked: the world on disk is whole again
             save_done_cv.notify_all();
         }
     }
@@ -600,16 +668,8 @@ struct Server::Impl final : ScriptApi {
             if (save_failed) { logf("could not write the world to %s", cfg.world_file.c_str()); stats.saves -= std::min<uint64_t>(stats.saves, static_cast<uint64_t>(save_failed)); save_failed = 0; world_dirty = true; }
         }
         World w = world; // players still here are saved where they are now, their time counted once
-        for (const Client& c : clients) {
-            if (!c.active || !c.b.has_state) continue;
-            auto it = w.players.find(c.name);
-            if (it == w.players.end() && w.players.size() >= World::kMaxPlayers) continue;
-            SavedPlayer& p = w.players[c.name];
-            p.pos = c.b.pos; p.heading = c.b.heading; p.health = c.dead ? 0 : c.health;
-            p.seconds += static_cast<double>(now - std::min(now, c.joined_us)) * 1e-6;
-            p.last_seen = wall_us() / 1'000'000;
-            if (!c.ident.empty() && p.owner.empty()) p.owner = c.ident;
-        }
+        for (const Client& c : clients)
+            if (c.active) if (SavedPlayer* p = record(w, c, now)) fill(*p, c, now);
         std::unique_lock<std::mutex> lock(save_mu);
         save_job = SaveJob{std::move(w), cfg.world_file}; // one not yet written is replaced: this one is newer
         if (!saver.joinable()) saver = std::thread([this] { saver_run(); });
@@ -625,9 +685,16 @@ struct Server::Impl final : ScriptApi {
     }
 
     // ---- text and world variables -------------------------------------------------
+    // Text from the admin or a script, made fit to show: printable UTF-8 (valid_text), cut to
+    // kMaxText where a character ends. What is not valid UTF-8 shows as '?'.
     static std::string clean_text(std::string t) {
-        if (t.size() > kMaxText) t.resize(kMaxText);
+        if (t.size() > kMaxText) {
+            size_t cut = kMaxText;
+            while (cut > 0 && (static_cast<unsigned char>(t[cut]) & 0xC0) == 0x80) --cut;
+            t.resize(cut);
+        }
         for (char& ch : t) if (static_cast<unsigned char>(ch) < 32 || ch == 127) ch = ' ';
+        if (!valid_text(t)) for (char& ch : t) if (static_cast<unsigned char>(ch) >= 0x80) ch = '?';
         return t;
     }
     bool say(int slot, const std::string& text) {
@@ -819,9 +886,9 @@ struct Server::Impl final : ScriptApi {
     // ---- kick and ban -------------------------------------------------------------
     bool refused(const Addr& from, uint64_t now) {
         if (bans.empty() && kicked_until.empty()) return false;
-        std::string ip = ip_text(from);
-        if (bans.count(ip)) return true;
-        auto k = kicked_until.find(ip);
+        const std::string ip = ip_text(from), group = group_text(from);
+        if (bans.count(ip) || bans.count(group)) return true;
+        auto k = kicked_until.find(group);
         if (k == kicked_until.end()) return false;
         if (now < k->second) return true;
         kicked_until.erase(k);
@@ -836,7 +903,8 @@ struct Server::Impl final : ScriptApi {
             std::string t = line;
             while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
             Addr a;
-            if (!t.empty() && t[0] != '#' && parse_literal(t, a)) bans.insert(ip_text(a));
+            bool whole = false;
+            if (!t.empty() && t[0] != '#' && parse_literal(t, a, &whole)) bans.insert(whole ? group_text(a) : ip_text(a));
         }
         std::fclose(f);
     }
@@ -849,17 +917,21 @@ struct Server::Impl final : ScriptApi {
         for (const std::string& b : bans) std::fprintf(f, "%s\n", b.c_str());
         if (std::fclose(f) != 0 || std::rename(tmp.c_str(), cfg.ban_file.c_str()) != 0) logf("could not write %s", cfg.ban_file.c_str());
     }
-    // An address literal only: a ban never waits on a name lookup.
-    static bool parse_literal(const std::string& text, Addr& out) {
+    // An address literal only: a ban never waits on a name lookup. An IPv6 address may end in
+    // /64 (`whole`: the group, group_text).
+    static bool parse_literal(std::string text, Addr& out, bool* whole = nullptr) {
         in_addr a4; in6_addr a6;
+        if (whole) *whole = false;
         if (inet_pton(AF_INET, text.c_str(), &a4) == 1) { out = Addr{}; out.ip[10] = out.ip[11] = 0xFF; std::memcpy(out.ip + 12, &a4, 4); return true; }
-        if (inet_pton(AF_INET6, text.c_str(), &a6) == 1) { out = Addr{}; std::memcpy(out.ip, &a6, 16); return true; }
+        const bool slash = text.size() > 3 && text.compare(text.size() - 3, 3, "/64") == 0;
+        if (slash) text.resize(text.size() - 3);
+        if (inet_pton(AF_INET6, text.c_str(), &a6) == 1) { out = Addr{}; std::memcpy(out.ip, &a6, 16); if (whole) *whole = slash && !out.v4(); return !slash || !out.v4(); }
         return false;
     }
     void kick(int slot, bool ban, uint64_t now) {
         Client& c = clients[static_cast<size_t>(slot)];
         if (!c.active) return;
-        std::string ip = ip_text(c.addr), name = c.name;
+        std::string ip = group_text(c.addr), name = c.name; // an IPv6 player can take any address of its /64: all of them
         send_sealed(c, buf, encode_bye(c.token, ban ? Bye::Banned : Bye::Kicked, buf, sizeof buf));
         if (ban) { bans.insert(ip); save_bans(); } else kicked_until[ip] = now + 60'000'000;
         stats.kicks++;
@@ -909,18 +981,23 @@ struct Server::Impl final : ScriptApi {
         } else if (name == "kick" || name == "ban") {
             int slot = find_player(first);
             Addr lit;
+            bool whole = false;
             if (slot >= 0) kick(slot, name == "ban", now);
-            else if (name == "ban" && parse_literal(first, lit)) {
-                std::string ip = ip_text(lit);
+            else if (name == "ban" && parse_literal(first, lit, &whole)) {
+                std::string ip = whole ? group_text(lit) : ip_text(lit);
                 bans.insert(ip); save_bans();
-                for (int i = 0; i < cfg.max_players; ++i) if (clients[static_cast<size_t>(i)].active && ip_text(clients[static_cast<size_t>(i)].addr) == ip) kick(i, true, now);
+                for (int i = 0; i < cfg.max_players; ++i)
+                    if (const Client& o = clients[static_cast<size_t>(i)]; o.active && (ip_text(o.addr) == ip || group_text(o.addr) == ip)) kick(i, true, now);
                 logf("banned %s", ip.c_str());
             } else logf("no player '%s'", first.c_str());
         } else if (name == "unban") {
             Addr lit;
-            std::string ip = parse_literal(first, lit) ? ip_text(lit) : first;
+            bool whole = false;
+            const bool parsed = parse_literal(first, lit, &whole);
+            std::string ip = parsed ? (whole ? group_text(lit) : ip_text(lit)) : first;
             bool was = bans.erase(ip) > 0;
-            kicked_until.erase(ip);
+            if (parsed && !whole && !lit.v4()) was |= bans.erase(group_text(lit)) > 0; // a player's ban covers its /64
+            kicked_until.erase(parsed ? group_text(lit) : ip);
             if (was) save_bans();
             logf(was ? "unbanned %s" : "%s was not banned", ip.c_str());
         } else if (name == "bans") {
@@ -1019,7 +1096,13 @@ struct Server::Impl final : ScriptApi {
     double script_now() override { return static_cast<double>(now_us() - started_us) * 1e-6; }
     bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal) override {
         const uint64_t now = now_us();
-        if (state == "start") return !name.empty() && name.size() <= kMaxName && valid_value(name) && mission.state != MissionSt::Running && mission_set(-1, MissionSt::Running, 0, false, name, goal, now);
+        if (state == "start") {
+            if (name.empty() || name.size() > kMaxName || !valid_value(name) || (mission.state == MissionSt::Running && mission.owner < 0)) return false;
+            // A script's mission comes before a player's game's: that one is over.
+            if (mission.state == MissionSt::Running) mission_set(mission.owner, MissionSt::Over, mission.stage, false, mission.name, mission.goal, now, true);
+            if (mission.state != MissionSt::None) mission_set(mission.owner, MissionSt::None, 0, false, "", "", now, true);
+            return mission_set(-1, MissionSt::Running, 0, false, name, goal, now);
+        }
         if (mission.state != MissionSt::Running || mission.owner != -1) return false;
         if (state == "stage") return mission_set(-1, MissionSt::Running, static_cast<uint8_t>(std::clamp(stage, 0, 255)), false, mission.name, goal, now);
         return mission_set(-1, state == "pass" ? MissionSt::Passed : MissionSt::Failed, mission.stage, false, mission.name, mission.goal, now);
@@ -1056,14 +1139,21 @@ struct Server::Impl final : ScriptApi {
         if (!c.active) return;
         if (notify) send_sealed(c, buf, encode_bye(c.token, why, buf, sizeof buf));
         const uint64_t now = now_us();
-        // Its car stays: the one it left parked, or the one it sat at the wheel of.
+        // Its car stays: the one it left parked, or the one it sat at the wheel of. (Not that of a
+        // player here only a moment: joining and leaving over and over would leave cars anywhere.)
+        const bool stayed = played_long(c, now);
         if (Owned& left = owned[static_cast<size_t>(slot) * kMaxOwned + kParkedK]; left.active) {
             const uint16_t sid = left.sid;
             const Body was = left.b;
-            remove_at(static_cast<size_t>(slot) * kMaxOwned + kParkedK, now, true);
-            orphan(sid, was, was.meta.model, now, c.world);
+            remove_at(static_cast<size_t>(slot) * kMaxOwned + kParkedK, now, stayed); // its id goes on with the car, or it is gone
+            if (stayed) orphan(sid, was, was.meta.model, now, c.world);
         }
-        if (c.car_sid != kNoLink) { orphan(c.car_sid, c.b, c.car_model, now, c.world); c.car_sid = kNoLink; }
+        if (c.car_sid != kNoLink) {
+            if (stayed) orphan(c.car_sid, c.b, c.car_model, now, c.world);
+            else { tombs.push_back({c.car_sid, static_cast<uint8_t>(sid_gen[c.car_sid] & 7), now + 500'000}); free_sid(c.car_sid); }
+            c.car_sid = kNoLink;
+        }
+        if (const std::string hk = hurt_key(c); (c.dead || c.health < 100) && !hk.empty()) recent_hurt[hk] = {c.dead ? 0 : c.health, now + 60'000'000};
         for (Mark& m : marks) if (m.kind != MarkKind::None && m.only == slot) m = Mark{}; // what was shown to it alone
         if (c.left_sid != kNoLink) { free_sid(c.left_sid); c.left_sid = kNoLink; }
         remove_all_owned(slot, now);
@@ -1095,6 +1185,16 @@ struct Server::Impl final : ScriptApi {
         if (kx_budget <= 0) return; // the client asks again in 250 ms
         // Past 200 wrong passwords this second, an address that had one waits; one that had none is still served.
         if (auth_fails) if (auto f = auth_fails_by_ip.find(ip_key(from)); f != auth_fails_by_ip.end() && (f->second >= 10 || auth_fails >= 200)) return;
+        // A repeated Connect of a live session (its Welcome was lost) is answered whatever the limits.
+        const auto live = by_addr.find(from);
+        const bool repeat = live != by_addr.end() && clients[static_cast<size_t>(live->second)].nonce == m.nonce;
+        // Joins are limited by address and in all (ServerConfig::join_burst): every join and every
+        // leave is told to everyone here, so joining over and over would flood them all.
+        const uint64_t group = ip_key(from);
+        if (!repeat) {
+            if (now - joins_window_us > 1'000'000) { joins_window_us = now; joins_n = 0; }
+            if (joins_n >= std::max(cfg.joins_per_s, 1) || (limited(from) && join_tokens(group, now) < 1.0)) { stats.join_limited++; return; } // it asks again
+        }
         kx_budget--;
         Session fresh;
         // Our counters start at the wall clock: if this same key ever comes back (a replayed
@@ -1106,6 +1206,16 @@ struct Server::Impl final : ScriptApi {
         if (!n) { stats.bad_auth++; auth_fails++; auth_fails_by_ip[ip_key(from)]++; return; } // a different key: the wrong password
         Reader rn(plain + kConnectPrefix, n - kConnectPrefix);
         if (!decode_connect_name(m, rn)) { stats.bad_packets++; return; }
+        // A Connect that made a session before, played back (from anywhere: it opens all the same
+        // while its cookie is good), makes none now. Its own client's repeat goes on below.
+        const uint64_t connect_id = mix64(keyed_hash64(cookie_key, m.client_pub, 32) ^ mix64(m.nonce));
+        const bool same_session = repeat && same_key(clients[static_cast<size_t>(live->second)].sess, fresh);
+        bool replay = false;
+        if (auto sc = seen_connects.find(connect_id); !same_session && sc != seen_connects.end()) {
+            const Client& made = clients[static_cast<size_t>(sc->second.slot)];
+            if (!(sc->second.from == from) || (made.active && made.token == sc->second.token) || live != by_addr.end()) { stats.replayed++; return; } // (nor a newer session there)
+            replay = true;
+        }
         std::string ident;
         if (m.has_id) {
             uint8_t text[kIdText];
@@ -1113,30 +1223,42 @@ struct Server::Impl final : ScriptApi {
             if (!id_check(m.id_sig, m.id_pub, text, sizeof text)) { stats.bad_packets++; return; }
             ident = to_hex(m.id_pub, 32);
         }
-        // A name whose saved record belongs to a key is that key's alone.
-        if (auto sp = world.players.find(m.name); sp != world.players.end() && !sp->second.owner.empty() && sp->second.owner != ident) {
-            stats.rejected++; stats.name_taken++;
+        auto reject = [&] {
+            stats.rejected++;
             Writer w(buf, sizeof buf); begin(w, Msg::Reject);
             send(out, seal(fresh, true, buf, w.size(), kPrefix, out, sizeof out), from);
-            return;
+        };
+        // A name whose saved record belongs to a key is that key's alone.
+        if (auto sp = world.players.find(m.name); sp != world.players.end() && !sp->second.owner.empty() && sp->second.owner != ident) {
+            stats.name_taken++; reject(); return;
         }
-        // And a name in use now is its user's: nobody else speaks under it.
-        for (const Client& o : clients)
-            if (o.active && o.name == m.name && o.ident != ident && !(o.addr == from)) {
-                stats.rejected++; stats.name_taken++;
-                Writer w(buf, sizeof buf); begin(w, Msg::Reject);
-                send(out, seal(fresh, true, buf, w.size(), kPrefix, out, sizeof out), from);
-                return;
-            }
+        // And a name in use now is its user's: nobody else speaks under it. The same player
+        // back (its key; without one, its address) replaces its old session, which its game
+        // has left (a restart, a crash).
+        int same_player = -1;
+        for (int i = 0; i < cfg.max_players; ++i) {
+            const Client& o = clients[static_cast<size_t>(i)];
+            if (!o.active || o.name != m.name || o.addr == from) continue;
+            if (replay || (ident.empty() ? !o.ident.empty() || ip_key(o.addr) != group : o.ident != ident)) { stats.name_taken++; reject(); return; }
+            same_player = i;
+        }
         int slot = -1;
         bool joined = false;
-        auto it = by_addr.find(from);
-        if (it != by_addr.end()) {
-            slot = it->second; // a repeated Connect: the Welcome was lost
-            const Client& old = clients[static_cast<size_t>(slot)];
-            if (old.nonce != m.nonce || !same_key(old.sess, fresh)) { drop(slot, false); slot = -1; }
+        if (live != by_addr.end()) {
+            slot = live->second; // a repeated Connect: the Welcome was lost
+            if (!same_session) { drop(slot, false); slot = -1; }
         }
         if (slot < 0) {
+            // One address may hold only so many places (the rest are for everyone else).
+            if (limited(from) && cfg.max_per_ip > 0) {
+                int here = 0;
+                for (int i = 0; i < cfg.max_players; ++i) {
+                    const Client& o = clients[static_cast<size_t>(i)];
+                    if (o.active && i != same_player && ip_key(o.addr) == group) ++here;
+                }
+                if (here >= cfg.max_per_ip) { reject(); return; }
+            }
+            if (same_player >= 0) drop(same_player, true, Bye::Gone);
             for (int i = 0; i < cfg.max_players; ++i) if (!clients[static_cast<size_t>(i)].active) { slot = i; break; }
             if (slot < 0) {
                 stats.rejected++;
@@ -1152,6 +1274,9 @@ struct Server::Impl final : ScriptApi {
             c.last_recv_us = now;
             c.joined_us = now;
             joined = true;
+            joins_n++;
+            if (limited(from)) take_join(group, now);
+            seen_connects[connect_id] = {now + 20'000'000, from, slot, c.token}; // the cookie's life at most
             c.b.gen = ++slot_gen[static_cast<size_t>(slot)] & 7; // records of whoever had this slot before are not this player
             by_addr[from] = slot;
             player_count++;
@@ -1171,10 +1296,14 @@ struct Server::Impl final : ScriptApi {
             for (int i = 0; i < kMaxMarks; ++i) if (marks[i].kind != MarkKind::None && marks[i].only < 0) tell_mark(c, i);
             eviews[static_cast<size_t>(slot)].reserve();
             if (host < 0 || slot < host) host = slot;
-            // Leaving and coming back heals nobody: the health this name left with, and dead if it left dead.
-            if (auto sp = world.players.find(c.name); sp != world.players.end() && sp->second.health < 100) {
-                if (sp->second.health <= 0) set_dead(slot, -1, now);
-                else c.health = sp->second.health;
+            // Leaving and coming back heals nobody: the health this name left with, and dead if it
+            // left dead; nor does coming back under another name (by its key or its address, for a minute).
+            int left_with = 100;
+            if (auto sp = world.players.find(c.name); sp != world.players.end()) left_with = sp->second.health;
+            if (auto h = recent_hurt.find(hurt_key(c)); h != recent_hurt.end() && !h->first.empty() && now < h->second.until_us) left_with = std::min(left_with, h->second.health);
+            if (left_with < 100) {
+                if (left_with <= 0) set_dead(slot, -1, now);
+                else c.health = left_with;
             }
         }
         Client& c = clients[static_cast<size_t>(slot)];
@@ -1209,8 +1338,11 @@ struct Server::Impl final : ScriptApi {
         // Judge the shot against the moment the shooter saw, but never more than 300 ms back:
         // a bigger rewind would let a slow connection shoot at the distant past.
         uint64_t t = std::clamp<uint64_t>(m.view_time, now > 300'000 ? now - 300'000 : 0, now);
+        // Fired from where the shooter is: its newest state, give or take how far it moves in a
+        // packet's time (the moment it saw, above, is for its targets: it was moving since).
         Vec3 from;
-        if (!position_at(c, t, from) || (m.origin - from).length2() > 25.0f) { stats.violations++; return; } // not fired from where the shooter was
+        const float slack = 5.0f + c.b.vel.length() * 0.15f;
+        if ((m.origin - c.b.pos).length2() > slack * slack && (!position_at(c, t, from) || (m.origin - from).length2() > 25.0f)) { stats.violations++; return; }
         stats.shots++;
         c.shot_us = now;
         c.fired[c.fired_n++ % 4] = {m.view_time ? m.view_time : 1, m.origin, m.dir};
@@ -1275,7 +1407,9 @@ struct Server::Impl final : ScriptApi {
         if (m.kind == ShotKind::Flying) {
             if (now - c.projectile_us < 30'000) { stats.rate_limited++; return; }
             c.projectile_us = now;
-            // A thing starts its flight at the hand that threw it, and is not heard of first far off.
+            // A thing starts its flight at the hand that threw it, and is not heard of first far
+            // off; then it flies no faster than anything flies, from where it was last.
+            if (flew && (m.pos - flew->pos).length() > 10.0f + 300.0f * static_cast<float>(now - flew->us) * 1e-6f) { stats.violations++; return; }
             if ((m.pos - c.b.pos).length2() <= (flew ? 150.0f * 150.0f : 30.0f * 30.0f)) {
                 if (!flew) flew = &*std::min_element(std::begin(c.flew), std::end(c.flew), [](const auto& a, const auto& b) { return a.us < b.us; });
                 *flew = {m.pid, m.pos, now};
@@ -1329,6 +1463,7 @@ struct Server::Impl final : ScriptApi {
             if (++mission.serial == 0) ++mission.serial;
             mission.owner = owner;
             mission.owner_token = owner >= 0 ? clients[static_cast<size_t>(owner)].token : 0;
+            mission.heard_us = now;
             mission.name = !name.empty() && name.size() <= kMaxName && valid_value(name) ? name : std::string("mission");
             mission.state = MissionSt::None; mission.stage = 0; mission.cut = false; mission.goal.clear();
         }
@@ -1358,6 +1493,7 @@ struct Server::Impl final : ScriptApi {
         if (now - c.mission_window_us > 1'000'000) { c.mission_window_us = now; c.mission_n = 0; }
         if (++c.mission_n > 5) { stats.rate_limited++; return; }
         if (mission.state != MissionSt::Running && static_cast<MissionSt>(m.state & 7) != MissionSt::Running) return; // nothing of its to end
+        if (mission.state == MissionSt::Running && mission.owner == slot) mission.heard_us = now; // (its game says it again every few seconds)
         mission_set(slot, static_cast<MissionSt>(m.state & 7), m.stage, (m.state & kMissionCut) != 0, m.name, m.goal, now);
     }
 
@@ -1581,6 +1717,7 @@ struct Server::Impl final : ScriptApi {
             if (static_cast<int16_t>(m.rel_ack[lane] - static_cast<uint16_t>(c.rel_next[lane] - 1)) > 0) { stats.violations++; return; } // an ack of what was never sent
         for (int lane = 0; lane < kLanes; ++lane) {
             RelQueue& q = c.rel[lane];
+            if (!q.empty() && static_cast<int16_t>(m.rel_ack[lane] - q.front().id) >= 0) c.rel_wait_us[lane] = now; // it acks: it is not stuck
             while (!q.empty() && static_cast<int16_t>(m.rel_ack[lane] - q.front().id) >= 0) q.pop_front();
             if (static_cast<int16_t>(m.rel_ack[lane] - c.rel_ack[lane]) > 0) c.rel_ack[lane] = m.rel_ack[lane];
         }
@@ -1602,10 +1739,10 @@ struct Server::Impl final : ScriptApi {
             float budget = std::min(c.move_budget + limit * dt, limit * 0.5f + 5.0f);
             float moved = (m.pos - c.b.pos).length();
             if (moved <= budget) c.move_budget = budget - moved;
-            // Further than that is a jump (fast travel, a loaded save): once every 2 s, whether
-            // the client flagged it or not; its flag can be lost and a cheat would set it anyway.
-            // A game back from a loading screen is where the loading put it.
-            else if (now - c.last_teleport_us > 2'000'000 || (c.away && now - c.away_since_us > 500'000)) { c.last_teleport_us = now; c.move_budget = 5.0f; jump = true; }
+            // Further than that is a jump (fast travel, a loaded save, a game back from a loading
+            // screen): once every 2 s, whether the client flagged it or not; its flag can be lost
+            // and a cheat would set it anyway. Being away for a moment buys no extra jump.
+            else if (now - c.last_teleport_us > 2'000'000) { c.last_teleport_us = now; c.move_budget = 5.0f; jump = true; }
             else ok = false;
         }
         if (!ok) { stats.violations++; return; }
@@ -1738,7 +1875,11 @@ struct Server::Impl final : ScriptApi {
         auto other = by_addr.find(from);
         if (other != by_addr.end()) return; // that address is another live session's
         if (c.path_check && now - c.path_sent_us < 100'000) return;
-        if (!c.path_check || !(c.path_addr == from)) { c.path_addr = from; random_bytes(&c.path_check, sizeof c.path_check); c.path_check |= 1; }
+        if (!c.path_check || !(c.path_addr == from)) {
+            c.path_check = 0;
+            if (!random_bytes(&c.path_check, sizeof c.path_check)) { c.path_check = 0; return; } // a guessable question proves nothing
+            c.path_addr = from; c.path_check |= 1;
+        }
         c.path_sent_us = now;
         uint8_t b[32];
         send_sealed_to(c, b, encode_path_check(c.token, c.path_check, b, sizeof b), from);
@@ -2059,6 +2200,9 @@ struct Server::Impl final : ScriptApi {
             // Once a minute while anyone is here: where the players are and how they are is the world too.
             if ((world_dirty || player_count > 0) && !cfg.world_file.empty() && now - last_save_us > static_cast<uint64_t>(std::max(cfg.autosave_s, 5)) * 1'000'000) save_world(now);
             for (auto it = signals.begin(); it != signals.end();) it = now > it->second.until_us ? signals.erase(it) : std::next(it);
+            for (auto it = seen_connects.begin(); it != seen_connects.end();) it = now > it->second.until_us ? seen_connects.erase(it) : std::next(it);
+            for (auto it = recent_hurt.begin(); it != recent_hurt.end();) it = now > it->second.until_us ? recent_hurt.erase(it) : std::next(it);
+            for (auto it = join_buckets.begin(); it != join_buckets.end();) it = join_tokens(it->first, now) >= std::max(cfg.join_burst, 1) ? join_buckets.erase(it) : std::next(it);
             watch_marks();
         }
         tombs.erase(std::remove_if(tombs.begin(), tombs.end(), [&](const Tomb& t) { return now > t.until_us; }), tombs.end());
@@ -2071,7 +2215,9 @@ struct Server::Impl final : ScriptApi {
         for (int i = 0; i < cfg.max_players; ++i) {
             Client& c = clients[static_cast<size_t>(i)];
             if (!c.active) continue;
-            if (c.choked || (now > c.last_recv_us && now - c.last_recv_us > static_cast<uint64_t>(cfg.timeout_ms) * 1000)) { drop(i, true); continue; }
+            bool stuck = c.choked;
+            for (int lane = 0; lane < kLanes; ++lane) stuck |= !c.rel[lane].empty() && now - std::min(now, c.rel_wait_us[lane]) > 30'000'000; // it never acks
+            if (stuck || (now > c.last_recv_us && now - c.last_recv_us > static_cast<uint64_t>(cfg.timeout_ms) * 1000)) { drop(i, true); continue; }
             if (c.dead) {
                 if (now >= c.dead_until_us && !c.client_dead) revive(i, now);
             } else if (second && c.health < 100 && cfg.regen_per_s > 0 && now - std::min(now, c.last_hit_us) > static_cast<uint64_t>(std::max(cfg.regen_after_ms, 0)) * 1000) {
@@ -2102,6 +2248,10 @@ struct Server::Impl final : ScriptApi {
         }
         if (mission.state != MissionSt::None && mission.state != MissionSt::Running && now - mission.ended_us > 15'000'000)
             mission_set(mission.owner, MissionSt::None, 0, false, "", "", now, true); // its outcome has been shown long enough
+        // A player's mission its game has stopped speaking of is over (not while that game is on a loading screen).
+        if (mission.state == MissionSt::Running && mission.owner >= 0 && cfg.mission_quiet_s > 0 && !clients[static_cast<size_t>(mission.owner)].away &&
+            now - std::min(now, mission.heard_us) > static_cast<uint64_t>(cfg.mission_quiet_s) * 1'000'000)
+            mission_set(mission.owner, MissionSt::Over, mission.stage, false, mission.name, "no word from its game", now, true);
         uint64_t t_grid = now_us(), t_rep = 0, t_rest = 0;
         stats.phase_us[1] += t_grid - now;
         for (int i = 0; i < cfg.max_players; ++i) {
@@ -2146,6 +2296,7 @@ struct Server::Impl final : ScriptApi {
     }
 
     bool start() {
+        if (!cookie_ok) { start_error = "no random numbers from the system: cannot make the handshake's key"; return false; }
         if (!load_key()) { start_error = "cannot read or write the key file " + cfg.key_file; return false; }
         if (!cfg.world_file.empty()) {
             const World::Load got = world.load(cfg.world_file);
