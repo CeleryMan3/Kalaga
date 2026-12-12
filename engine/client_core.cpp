@@ -43,7 +43,14 @@ void ClientCore::set_var(const std::string& key, const std::string& value) {
     if (a.value != value) a = Ask{value, 0, 0};
 }
 
-void ClientCore::harm(uint16_t id, int amount, bool killed) {
+void ClientCore::send_use(int mark) {
+    if (state_ != St::Active || mark < 0 || mark >= kMaxMarks) return;
+    UseMsg m{token_, ++use_seq_, static_cast<uint16_t>(mark)};
+    uint8_t b[64];
+    for (int i = 0; i < 2; ++i) send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix); // twice: one press, one lost packet
+}
+
+void ClientCore::harm(uint16_t id, int amount, bool killed, Cause cause) {
     if (state_ != St::Active || !is_entity(id) || (amount <= 0 && !killed)) return;
     const Replica& r = replicas_[id];
     if (!r.valid) return;
@@ -52,7 +59,7 @@ void ClientCore::harm(uint16_t id, int amount, bool killed) {
     if (h.gen != r.gen) h = Harmed{r.gen, 0, 0, 0};
     if (h.total == kHarmKilled) return;
     h.total = killed ? kHarmKilled : static_cast<uint16_t>(h.total + std::min(amount, kHarmKilled - 1 - h.total));
-    h.tries = 0; h.sent_us = 0;
+    h.tries = 0; h.sent_us = 0; h.cause = cause;
     pending_harm_.insert(id);
 }
 
@@ -78,7 +85,7 @@ void ClientCore::update(uint64_t now) {
             Harmed& h = harmed_.at(id);
             if (h.sent_us && now - h.sent_us < 100'000) { ++it; continue; }
             h.sent_us = now;
-            HarmMsg m{token_, id, h.gen, h.total};
+            HarmMsg m{token_, id, h.gen, h.total, h.cause};
             uint8_t b[64];
             send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
             it = ++h.tries == 5 ? pending_harm_.erase(it) : std::next(it);
@@ -332,6 +339,17 @@ void ClientCore::clear_replica(uint16_t id, bool forget) {
     else replicas_.make(id) = Replica{};
 }
 
+// A player that is not shown any more and is still in the session: its name and its introduction stay.
+void ClientCore::hide_replica(uint16_t id) {
+    if (is_entity(id) || !replicas_[id].valid) return;
+    auto it = std::find(live_.begin(), live_.end(), id);
+    if (it != live_.end()) { *it = live_.back(); live_.pop_back(); }
+    Replica& r = replicas_.make(id);
+    Replica kept;
+    kept.joined = r.joined; kept.gen = r.gen; kept.intro_ctr = r.intro_ctr; kept.name = r.name;
+    r = kept;
+}
+
 void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
     ReliableMsg m;
     if (!decode(m, r)) return;
@@ -391,6 +409,15 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         if (on_mission_) on_mission_(mission_);
         return;
     }
+    if (m.kind == RelKind::Mark) {
+        MarkView k;
+        float x = 0, y = 0, z = 0, radius = 0;
+        k.kind = static_cast<MarkKind>(m.value); k.world = static_cast<uint8_t>(m.other); k.label = valid_value(m.name) ? m.name : std::string{};
+        if (k.kind == MarkKind::None || std::sscanf(m.text.c_str(), "%f %f %f %f", &x, &y, &z, &radius) != 4 || !world_pos({x, y, z}) || !std::isfinite(radius) || radius < 0) marks_.erase(m.player);
+        else { k.pos = {x, y, z}; k.radius = radius; marks_[m.player] = k; }
+        if (on_mark_) on_mark_(m.player);
+        return;
+    }
     if (m.kind == RelKind::Var) {
         if (!valid_name(m.name) || !valid_value(m.text)) return;
         if (vars_.size() >= 256 && !vars_.count(m.name)) return;
@@ -438,6 +465,12 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     if (have_health_ && life_ != h.life) player_detail_ = {};
     health_ = std::min<int>(h.health, 100); have_health_ = true; life_ = h.life;
     my_car_ = is_entity(h.car) ? h.car : kNoLink;
+    if (h.world != world_) { // another world: nothing that was shown is there
+        world_ = h.world;
+        const std::vector<uint16_t> shown = live_;
+        for (uint16_t id : shown) { if (is_entity(id)) clear_replica(id, true); else hide_replica(id); }
+        harmed_.clear(); pending_harm_.clear();
+    }
     // A car that stood and is now driven goes on under its id as its driver's car: nobody
     // is told it has gone, so what stood here under that id is dropped.
     auto driven = [this](uint16_t car) { if (is_entity(car) && replicas_[car].valid) clear_replica(car, true); };
@@ -465,6 +498,11 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         const EntityRecord& e = records[i];
         if (e.id == id_ || e.id == kNoLink) continue;
         const bool ent = is_entity(e.id);
+        if (!ent && (e.flags & kFlagGone)) { // a player who is not here any more (it went to another world): still in the session
+            const Replica& old = replicas_[e.id];
+            if (old.valid && old.gen == e.gen) hide_replica(e.id);
+            continue;
+        }
         if (ent && (e.flags & kFlagGone)) {
             const Replica& old = replicas_[e.id];
             if (old.valid && old.gen == e.gen) clear_replica(e.id, true);

@@ -420,6 +420,305 @@ struct Rig {
     ~Rig() { if (th.joinable()) { stop = true; th.join(); } }
 };
 
+// Protocol 10: a game that is not running (a loading screen), worlds, signals, what scripts
+// put in the world (marks, things), and whose harm to another game's ped is heard.
+static void test_away_worlds_marks() {
+    { // the wire
+        Detail d, back;
+        d.ped = kPedArmed; d.weapon = 7; d.move = 2 | kMoveEnter; d.ped2 = kPedAway | kPedSwim;
+        uint8_t b[64];
+        Writer w(b, sizeof b); put_detail(w, d);
+        Reader rd(b, w.size());
+        CHECK(w.size() == detail_size(d) && get_detail(rd, back) && back == d && !rd.left());
+        b[w.size() - 1] = kMoveEnter | kMoveExit; // getting in and out at once is nothing
+        Reader bad(b, w.size());
+        CHECK(!get_detail(bad, back));
+        UseMsg u{9, 3, 17}, ub;
+        size_t n = encode(u, 2, b, sizeof b);
+        Reader ru(b + kClientPrefix, n - kClientPrefix);
+        CHECK(decode(ub, ru) && ub.token == 9 && ub.seq == 3 && ub.mark == 17);
+        HarmMsg h{7, 2000, 5, 42, Cause::Vehicle}, hb;
+        n = encode(h, 3, b, sizeof b);
+        Reader rh(b + kClientPrefix, n - kClientPrefix);
+        CHECK(decode(hb, rh) && hb.cause == Cause::Vehicle && hb.total == 42);
+        b[n - 1] = 9;
+        Reader rh2(b + kClientPrefix, n - kClientPrefix);
+        CHECK(!decode(hb, rh2));
+        CHECK(signal_key("ev.warp") && !signal_key("event") && !signal_key("warp") && lane_of(RelKind::Mark) == kLaneSession);
+    }
+    const std::string wf = "/tmp/mp-test-p10-" + std::to_string(now_us()) + ".world";
+    Rig r(5000, [&](ServerConfig& c) {
+        c.world_file = wf; c.autosave_s = 5; c.authority_radius = 80;
+        c.script_text = R"(
+            on("start", function()
+                log("mark", mark_set(1, "area", 100, 0, 0, 4, "Gate"), mark_set(2, "use", 0, 50, 0, 3, "Door"), mark_set(3, "point", 5, 5, 5), mark_set(99, "point", 0, 0, 0), mark_set(4, "ring", 0, 0, 0))
+                car = thing_create("vehicle", 0x5555, 20, 40, 0, 1.5)
+                guard = thing_create("ped", "0xABCDEF0123", 22, 40, 0)
+                log("things", car ~= nil, guard ~= nil, thing_create("boat", 1, 0, 0, 0) == nil, thing_create("ped", "zz", 0, 0, 0) == nil, #things())
+            end)
+            on("reach", function(id, m) log("reach", player(id).name, m) end)
+            on("use", function(id, m) log("use", player(id).name, m) end)
+            on("harm", function(a, o, n, why) log("harm", n, why) end)
+            on("join", function(id) if player(id).name == "bad" then return false end end)
+            on("command", function(name, rest)
+                if name == "only" then log("only", mark_set(5, "point", 1, 2, 3, 1, "Yours", 0, tonumber(rest))) return true end
+                if name == "unmark" then mark_clear(1) return true end
+                if name == "gone" then log("removed", thing_remove(guard), thing_remove(guard), thing_remove(7)) return true end
+                if name == "where" then local p = player(tonumber(rest)) log("where", p.world, p.loading) return true end
+                if name == "signal" then log("signal", set_var("ev.cue", "go"), get_var("ev.cue")) return true end
+            end)
+        )";
+    });
+    Vec3 pos[2] = {{0, 0, 0}, {12, 0, 0}};
+    Meta meta[2];
+    uint8_t flags[2]{};
+    Detail detail[2];
+    OwnedEntity list[2][3];
+    int count[2] = {0, 0};
+    std::vector<std::pair<std::string, std::string>> vars[2];
+    int marked[2] = {0, 0}, damage = 0;
+    for (int i = 0; i < 2; ++i) {
+        r.c[i].core->set_var_hook([&vars, i](const std::string& k, const std::string& v) { vars[i].push_back({k, v}); });
+        r.c[i].core->set_mark_hook([&marked, i](int) { ++marked[i]; });
+    }
+    r.c[1].core->set_damage_hook([&](uint8_t, int d) { damage += d; });
+    uint64_t next_entities = 0;
+    auto run = [&](int ms) {
+        const uint64_t until = now_us() + static_cast<uint64_t>(ms) * 1000;
+        while (now_us() < until) {
+            const uint64_t now = now_us();
+            const bool share = now >= next_entities;
+            if (share) next_entities = now + 100'000;
+            for (int i = 0; i < 2; ++i) {
+                r.io(i);
+                r.c[i].core->send_state(now, pos[i], {}, 0, flags[i], meta[i], detail[i]);
+                if (share && !(flags[i] & kFlagAway)) r.c[i].core->send_entities(now, list[i], count[i]); // a game that is not running lists nothing
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    run(500);
+    ClientCore &a = *r.c[0].core, &b = *r.c[1].core;
+    CHECK(a.connected() && b.connected() && a.id() == 0 && b.id() == 1 && a.world() == 0);
+    CHECK(r.logged("mark true true true false false") == 1 && r.logged("things true true true true 2") == 1);
+
+    // --- marks and things are there for whoever joins ---
+    CHECK(a.marks().size() == 3 && b.marks().size() == 3 && marked[0] == 3);
+    CHECK(a.marks().count(1) && a.marks().at(1).kind == MarkKind::Area && a.marks().at(1).label == "Gate" && a.marks().at(1).radius == 4 && a.marks().at(1).pos.x == 100);
+    CHECK(a.marks().at(2).kind == MarkKind::Use && a.marks().at(3).kind == MarkKind::Point && a.marks().at(3).pos.z == 5);
+    uint16_t car = kNoLink, guard = kNoLink;
+    for (uint16_t id : a.live()) {
+        const Replica& rep = a.replicas()[id];
+        if (!is_entity(id) || !rep.has_meta || rep.meta.owner != kNoLink) continue;
+        if (rep.meta.kind == Kind::Vehicle && rep.meta.model == 0x5555) car = id;
+        if (rep.meta.kind == Kind::Ped && rep.meta.model == 0xABCDEF0123ull) guard = id;
+    }
+    CHECK(car != kNoLink && guard != kNoLink && is_parked(a.replicas()[car].meta) && !is_parked(a.replicas()[guard].meta) && !is_mission(a.replicas()[guard].meta));
+    CHECK(std::fabs(a.replicas()[car].sample.pos.y - 40) < 0.1f && std::fabs(a.replicas()[car].sample.heading - 1.5f) < 0.01f);
+    // Walking into the area is said once; the use key counts only inside its mark.
+    pos[0] = {99, 0, 0};
+    run(1300);
+    CHECK(r.logged("reach r0 1") == 1);
+    run(1200);
+    CHECK(r.logged("reach r0 1") == 1);
+    pos[0] = {0, 0, 0};
+    run(1200);
+    pos[0] = {101, 1, 0};
+    run(1200);
+    CHECK(r.logged("reach r0 1") == 2);
+    a.send_use(2);
+    run(200);
+    CHECK(r.logged("use r0") == 0);
+    pos[0] = {1, 51, 0};
+    run(2200); // (a jump this far is taken once in two seconds)
+    a.send_use(2); a.send_use(1);
+    run(300);
+    CHECK(r.logged("use r0 2") == 1 && r.logged("use r0 1") == 0);
+    // A mark for one player; a mark and a thing taken away.
+    r.server->command("only 1"); r.server->command("unmark"); r.server->command("gone");
+    run(400);
+    CHECK(r.logged("only true") == 1 && b.marks().count(5) && !a.marks().count(5) && !a.marks().count(1) && !b.marks().count(1));
+    CHECK(r.logged("removed true false false") == 1 && !a.replicas()[guard].valid && a.replicas()[car].valid);
+    // The script's car is driven off like any car that stands, under the id it had.
+    pos[0] = {20, 40, 0}; flags[0] = kFlagVehicle; meta[0].model2 = 0x5555; meta[0].car = car;
+    run(400);
+    CHECK(a.my_car() == car && r.seen0() && r.seen0()->meta.car == car && !b.replicas()[car].valid);
+    flags[0] = 0; meta[0] = {}; pos[0] = {0, 0, 0};
+    run(300);
+
+    // --- signals: told to who is here, not kept ---
+    r.server->command("signal");
+    a.set_var("ev.warp", "1 2 3 1 0 0"); // the host's
+    a.set_var("time", "12:00");
+    run(400);
+    auto had = [&](int who, const char* k, const char* v) { return std::count(vars[who].begin(), vars[who].end(), std::pair<std::string, std::string>{k, v}); };
+    CHECK(r.logged("signal true go") == 1 && had(0, "ev.cue", "go") == 1 && had(1, "ev.cue", "go") == 1 && had(1, "ev.warp", "1 2 3 1 0 0") == 1 && had(1, "time", "12:00") == 1);
+    r.server->command("vars");
+    run(100);
+    CHECK(r.logged("1 world variables") == 1);
+
+    // --- a game that is not running ---
+    // Player 1 lists a street thing (it is the authority of its own street once it is far
+    // away), a mission's actor and the car it left; then its game stops running frames.
+    pos[1] = {500, 0, 0};
+    run(600);
+    CHECK(b.authority());
+    auto own = [&](int at, int k, Kind kind, uint64_t model) {
+        OwnedEntity& e = list[1][at];
+        e = OwnedEntity{};
+        e.k = static_cast<uint8_t>(k); e.gen = 1; e.kind = kind; e.model = model; e.pos = {505.0f + static_cast<float>(at), 3, 0};
+    };
+    own(0, 0, Kind::Ped, 0x100); own(1, kMissionK0, Kind::Ped, 0x6000); own(2, kParkedK, Kind::Vehicle, 0x7000);
+    count[1] = 3;
+    pos[0] = {420, 0, 0}; // near enough to see, too far to share a street
+    run(600);
+    const Key street = entity_id(1, 0), actor = entity_id(1, kMissionK0), parked = entity_id(1, kParkedK);
+    CHECK(r.seen(0, street) && r.seen(0, actor) && r.seen(0, parked) && a.authority());
+    CHECK(a.replicas()[1].valid && !(a.replicas()[1].detail.ped2 & kPedAway));
+    detail[1].ped2 = kPedAway; // only the server may say so
+    run(200);
+    CHECK(!(a.replicas()[1].detail.ped2 & kPedAway));
+    detail[1] = {};
+    flags[1] = kFlagAway;
+    run(1600);
+    CHECK(!r.seen(0, street) && r.seen(0, actor) && r.seen(0, parked) && !b.authority());
+    CHECK(a.replicas()[1].valid && (a.replicas()[1].detail.ped2 & kPedAway));
+    r.server->command("where 1");
+    // It is not shot while it cannot move, and shoots nobody.
+    pos[0] = {490, 0, 0};
+    run(300);
+    a.send_fire(now_us(), pos[0], {1, 0, 0});
+    b.send_fire(now_us(), pos[1], {-1, 0, 0});
+    run(300);
+    CHECK(damage == 0 && b.health() == 100 && a.health() == 100 && r.logged("where 0 true") == 1);
+    // It runs again: the others see so, its street is its own again, and it can be hit.
+    flags[1] = 0;
+    run(700);
+    CHECK(!(a.replicas()[1].detail.ped2 & kPedAway) && r.seen(0, actor) && r.seen(0, parked));
+    a.send_fire(now_us(), pos[0], {1, 0, 0});
+    run(300);
+    CHECK(damage == 20 && b.health() == 80);
+    // One who was being shot at when its game stopped is not safe.
+    flags[1] = kFlagAway;
+    run(300);
+    a.send_fire(now_us(), pos[0], {1, 0, 0});
+    run(300);
+    CHECK(damage == 40);
+    flags[1] = 0;
+    run(300);
+
+    // --- whose harm is heard ---
+    const uint16_t their = sid_of(a, actor);
+    a.harm(their, 10, false, Cause::Unknown);
+    run(300);
+    CHECK(r.logged("harm ") == 0);
+    a.harm(their, 10, false, Cause::Melee); // 15 m off: not at arm's length (and the 10 refused before are not owed)
+    run(300);
+    CHECK(r.logged("harm ") == 0);
+    a.harm(their, 10, false, Cause::Vehicle); // not at a wheel
+    a.harm(their, 3, false, Cause::Blast);    // no explosion of its own
+    run(300);
+    CHECK(r.logged("harm ") == 0);
+    a.harm(their, 7, false, Cause::Bullet);   // it shot a moment ago
+    run(300);
+    CHECK(r.logged("harm 7 bullet") == 1);
+    pos[0] = {503, 3, 0};
+    run(2300); // the shot is long past
+    a.harm(their, 5, false, Cause::Bullet);
+    run(300);
+    CHECK(r.logged("harm 5") == 0);
+    a.harm(their, 4, false, Cause::Melee);
+    run(300);
+    CHECK(r.logged("harm 4 melee") == 1);
+    a.send_projectile(1, ShotKind::Flying, 0, 0x77, {505, 3, 0}, {1, 0, 0});
+    run(100);
+    a.send_projectile(1, ShotKind::Exploded, 2, 0x77, {506, 3, 0}, {});
+    run(100);
+    a.harm(their, 0, true, Cause::Blast);
+    run(300);
+    CHECK(r.logged("harm -1 blast") == 1);
+    pos[0] = {420, 0, 0};
+    run(6000); // (player 1 is whole again: the blast took some of its health too)
+
+    // --- worlds ---
+    r.server->command("world r1 5"); r.server->command("world r1 999"); r.server->command("world nobody 1");
+    run(500);
+    CHECK(r.logged("r1 (player 1) is in world 5") == 1 && r.logged("world WHO 0-255") == 2 && b.world() == 5 && a.world() == 0);
+    // Gone for those it left, and they for it, but still in the session; the car it left stays where it stands.
+    CHECK(!a.replicas()[1].valid && a.replicas()[1].joined && a.replicas()[1].name == "r1" && !b.replicas()[0].valid && b.replicas()[0].joined);
+    CHECK(!r.seen(0, actor) && b.live().empty());
+    uint16_t stood = kNoLink;
+    for (uint16_t id : a.live()) if (is_entity(id) && a.replicas()[id].meta.model == 0x7000 && a.replicas()[id].meta.owner == kNoLink) stood = id;
+    CHECK(stood != kNoLink);
+    count[1] = 2; // (it has no car in the new world)
+    run(700);
+    CHECK(!a.replicas()[1].valid && !r.seen(0, actor) && b.authority() && a.authority());
+    // No shot, no chat barrier: a bullet does not cross, a line of chat does.
+    pos[0] = {490, 0, 0};
+    run(300);
+    const int before = damage;
+    a.send_fire(now_us(), pos[0], {1, 0, 0});
+    std::vector<std::string> lines;
+    b.set_text_hook([&](const std::string& t) { lines.push_back(t); });
+    CHECK(a.send_chat("over here"));
+    run(400);
+    CHECK(damage == before && lines == std::vector<std::string>{"r0: over here"});
+    r.server->command("where 1");
+    // Together again in world 5: each sees the other, and what the other lists.
+    r.server->command("world 0 5");
+    run(700);
+    CHECK(a.world() == 5 && a.replicas()[1].valid && b.replicas()[0].valid && r.seen(0, actor) && !a.replicas()[stood].valid && r.logged("where 5 false") == 1);
+    a.send_fire(now_us(), pos[0], {1, 0, 0});
+    run(300);
+    CHECK(damage == before + 20);
+    // A mark is in a world too: the client is told which, and shows those of its own.
+    CHECK(a.marks().at(2).world == 0);
+
+    // --- the world file: saved on the minute with nobody changing a variable; the signal is not in it ---
+    run(5200);
+    {
+        std::ifstream in(wf);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 490.000") != std::string::npos && text.find("var time 12:00\n") != std::string::npos && text.find("ev.") == std::string::npos);
+        CHECK(text.size() > 6 && text.rfind("\nend 4\n") == text.size() - 7);
+    }
+    // A script turns a player away at the door; a late joiner is not told an old signal.
+    r.rejoin(1, "bad");
+    run(400);
+    CHECK(!r.c[1].core->connected() && r.c[1].core->closed() && r.c[1].core->bye() == Bye::Kicked);
+    r.rejoin(1, "late");
+    std::vector<std::string> keys;
+    r.c[1].core->set_var_hook([&](const std::string& k, const std::string&) { keys.push_back(k); });
+    run(500);
+    CHECK(r.c[1].core->connected() && keys == std::vector<std::string>{"time"} && r.c[1].core->marks().size() == 2 && r.c[1].core->world() == 0);
+    const ServerStats& st = r.finish();
+    CHECK(st.saves >= 2 && st.harms == 3 && st.harm_refused >= 4 && st.uses == 1 && st.kicks == 1);
+
+    // --- a world file that was cut short, one that is not ours, one that cannot be read ---
+    {
+        World w;
+        CHECK(w.load(wf) == World::Load::Ok && w.players.count("r0") && w.vars.count("time"));
+        std::ifstream in(wf);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        { std::ofstream out(wf, std::ios::trunc); out << text.substr(0, text.size() - 9); } // its last line and a little more are missing
+        World cut;
+        CHECK(cut.load(wf) == World::Load::Cut && cut.players.count("r0"));
+        std::ifstream kept(wf + ".cut");
+        CHECK(kept.good());
+        { std::ofstream out(wf, std::ios::trunc); out << "mpworld 1\nvar a b\n"; } // the older kind had no last line
+        World old;
+        CHECK(old.load(wf) == World::Load::Ok && old.vars.count("a"));
+        { std::ofstream out(wf, std::ios::trunc); out << "hello\n"; }
+        CHECK(World{}.load(wf) == World::Load::NotOurs && World{}.load(wf + ".nothing") == World::Load::None);
+        ServerConfig sc;
+        sc.bind = "127.0.0.1"; sc.port = 0; sc.world_file = "/proc/1/mem"; // there, and not to be read
+        Server s(sc);
+        CHECK(!s.start() && s.error().find("not") != std::string::npos);
+        std::remove(wf.c_str()); std::remove((wf + ".cut").c_str());
+    }
+}
+
 // One player's mission for everyone: its actors are heard from a player who is not the
 // street's authority, what another player's game does to them reaches the owner once, and
 // a dead one is seen dead.
@@ -479,15 +778,19 @@ static void test_missions() {
     CHECK(r.seen(lo, actor) && r.seen(lo, actor)->has_meta && r.seen(lo, actor)->meta.model == 0x6000 && r.seen(lo, actor)->meta.kind == Kind::Ped);
     CHECK(r.seen(lo, car) && r.seen(lo, car)->meta.model2 == 0x77 && r.seen(lo, second));
     // The other player's game hurts the actor twice, then a car (nothing), then kills the actor.
-    r.c[lo].core->harm(sid(actor), 30, false);
+    auto shoot = [&] { r.c[lo].core->send_fire(now_us(), pos[lo], {0, 0, 1}); }; // only what the server saw it do is heard
+    shoot();
+    r.c[lo].core->harm(sid(actor), 30, false, Cause::Bullet);
     run(700); // all five copies have gone out
     CHECK(got[hi].size() == 1 && got[hi][0].k == kMissionK0 && got[hi][0].gen == 3 && got[hi][0].attacker == lo_id && got[hi][0].amount == 30 && got[hi][0].hp == -1);
-    r.c[lo].core->harm(sid(actor), 12, false);
-    r.c[lo].core->harm(sid(car), 50, false);
+    shoot();
+    r.c[lo].core->harm(sid(actor), 12, false, Cause::Bullet);
+    r.c[lo].core->harm(sid(car), 50, false, Cause::Bullet);
     run(700);
     CHECK(got[hi].size() == 2 && got[hi][1].amount == 12);
-    r.c[lo].core->harm(sid(actor), 0, true);
-    r.c[lo].core->harm(sid(actor), 10, false); // nothing more after a kill
+    shoot();
+    r.c[lo].core->harm(sid(actor), 0, true, Cause::Bullet);
+    r.c[lo].core->harm(sid(actor), 10, false, Cause::Bullet); // nothing more after a kill
     run(700);
     CHECK(got[hi].size() == 3 && got[hi][2].amount == kHarmKill && got[lo].empty());
     // Its owner's game shows it dead: the others are told.
@@ -496,13 +799,15 @@ static void test_missions() {
     list[hi][2].flags = kFlagDead; // a car has no such state
     run(300);
     CHECK(r.seen(lo, actor) && (r.seen(lo, actor)->sample.flags & kFlagDead) && r.seen(lo, car) && !(r.seen(lo, car)->sample.flags & kFlagDead));
-    r.c[lo].core->harm(sid(second), 5, false);
+    shoot();
+    r.c[lo].core->harm(sid(second), 5, false, Cause::Bullet);
     run(300);
     CHECK(got[hi].size() == 4 && got[hi][3].k == kMissionK0 + 2 && got[hi][3].amount == 5);
     // From across the map nothing can be done to it.
     pos[lo] = {2000, 0, 0};
     run(400);
-    r.c[lo].core->harm(sid(second), 40, false);
+    shoot();
+    r.c[lo].core->harm(sid(second), 40, false, Cause::Bullet);
     run(700);
     CHECK(got[hi].size() == 4);
     const ServerStats& st = r.finish();
@@ -666,7 +971,7 @@ static void test_ids_health_mission() {
     const Key actor = entity_id(r.c[0].core->id(), kMissionK0);
     auto health = [&] { const Replica* p = r.seen(1, actor); return p && p->meta.look.known == kLookHealth ? static_cast<int>(p->meta.look.health) : -1; };
     CHECK(health() == 200);
-    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 50, false);
+    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 50, false, Cause::Melee);
     run(400);
     CHECK(health() == 150 && got.size() == 1 && got[0].k == kMissionK0 && got[0].amount == 50 && got[0].hp == 150);
     ped.look.health = 180; // its owner's game has not caught up: the count only goes down
@@ -675,11 +980,11 @@ static void test_ids_health_mission() {
     ped.look.health = 120; // hurt in its own game
     run(400);
     CHECK(health() == 120);
-    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 130, false);
+    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 130, false, Cause::Melee);
     run(400);
     CHECK(health() == 0 && r.seen(1, actor) && (r.seen(1, actor)->sample.flags & kFlagDead)); // dead for everyone at once
     CHECK(got.size() == 2 && got[1].amount == kHarmKill && got[1].hp == 0);
-    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 10, false); // nothing more can be done to it
+    r.c[1].core->harm(sid_of(*r.c[1].core, actor), 10, false, Cause::Melee); // nothing more can be done to it
     run(300);
     CHECK(got.size() == 2);
     count[0] = 0;
@@ -849,7 +1154,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 9);
+    CHECK(kProtocol == 10);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -1120,7 +1425,8 @@ static void test_sync2() {
     run(850);
     CHECK(r.seen0() && !(r.seen0()->sample.flags & kFlagDead) && r.seen0()->detail == Detail{});
     const auto theirs = entity_id(r.c[1].core->id(), kMissionK0);
-    r.c[0].core->harm(sid_of(*r.c[0].core, theirs), 25, false);
+    r.c[0].core->send_fire(now_us(), pos[0], {0, 0, 1});
+    r.c[0].core->harm(sid_of(*r.c[0].core, theirs), 25, false, Cause::Bullet);
     run(250);
     CHECK(victim_harms == std::vector<int>{25});
     r.c[0].core->disconnect();
@@ -1132,11 +1438,12 @@ static void test_sync2() {
     CHECK(r.seen0() && r.seen0()->name == "rejoined" && r.seen0()->detail == Detail{});
     CHECK(!r.seen(1, ped) && !r.seen(1, car));
     CHECK(r.c[0].core->id() == a && r.seen(0, theirs));
-    r.c[0].core->harm(sid_of(*r.c[0].core, theirs), 5, false);
+    r.c[0].core->send_fire(now_us(), pos[0], {0, 0, 1});
+    r.c[0].core->harm(sid_of(*r.c[0].core, theirs), 5, false, Cause::Bullet);
     run(250);
     CHECK((victim_harms == std::vector<int>{25, 5})); // totals belong to a session, not to a slot
     const ServerStats& st = r.finish();
-    CHECK(st.shots == 3 && st.hits == 2 && st.blasts == 1 && st.rate_limited >= 3 && st.violations >= 4); // one bullet, one blast
+    CHECK(st.shots == 5 && st.hits == 2 && st.blasts == 1 && st.rate_limited >= 3 && st.violations >= 4); // one bullet, one blast
     {
         Rig practice(5000, [](ServerConfig& sc) { sc.hit_damage = 0; });
         int hits = 0, damage_calls = 0;
@@ -1296,13 +1603,13 @@ static void test_harm_after_many_replicas() {
         Reader rd(plain + kClientPrefix, len - kClientPrefix);
         if (decode(latest, rd)) ++packets;
     };
-    for (int i = 0; i < 512; ++i) r.core.harm(id_at(i), 1, false);
+    for (int i = 0; i < 512; ++i) r.core.harm(id_at(i), 1, false, Cause::Melee);
     for (int retry = 0; retry < 5; ++retry) { r.core.update(r.now); r.now += 100'000; }
     CHECK(packets == 512 * 5);
-    r.core.harm(id_at(512), 3, false);
+    r.core.harm(id_at(512), 3, false, Cause::Melee);
     r.core.update(r.now);
     CHECK(packets == 512 * 5 + 1 && latest.id == id_at(512) && latest.total == 3);
-    r.core.harm(id_at(0), 2, false);
+    r.core.harm(id_at(0), 2, false, Cause::Melee);
     r.core.update(r.now);
     CHECK(packets == 512 * 5 + 2 && latest.id == id_at(0) && latest.total == 3);
 }
@@ -2034,7 +2341,7 @@ static void test_world() {
         r.hold({12, 34, 5}, {50, 0, 0}, {}, 200);
         CHECK(r.logged("saved to") == 1);
         std::string text = slurp(file);
-        CHECK(text.find("mpworld 1\n") == 0 && text.find("player r0 12.000 34.000 5.000 ") != std::string::npos && text.find("var weather abc\n") != std::string::npos);
+        CHECK(text.find("mpworld 2\n") == 0 && text.find("player r0 12.000 34.000 5.000 ") != std::string::npos && text.find("var weather abc\n") != std::string::npos);
         r.hold({-7, 8, 9}, {50, 0, 0}, {}, 200); // it moves on: the place saved when the server stops is the last one
         CHECK(r.finish().saves >= 2);
     }
@@ -2060,7 +2367,7 @@ static void test_world() {
     w.players["p"] = SavedPlayer{{1, 2, 3}, 0.5f, 80, 12.5, 99, std::string(64, 'c')};
     w.players["q"] = SavedPlayer{{4, 5, 6}, 0, 100, 1, 7, {}};
     const std::string wf = temp_dir() + "/w2";
-    CHECK(w.save(wf) && back.load(wf) && back.store == w.store && back.vars == w.vars && back.players.count("p") && back.players["p"].health == 80 && back.players["p"].last_seen == 99);
+    CHECK(w.save(wf) && back.load(wf) == World::Load::Ok && back.store == w.store && back.vars == w.vars && back.players.count("p") && back.players["p"].health == 80 && back.players["p"].last_seen == 99);
     CHECK(back.players["p"].owner == std::string(64, 'c') && back.players.count("q") && back.players["q"].owner.empty());
 }
 
@@ -2102,7 +2409,7 @@ static void test_identity() {
     const ServerStats& st = r.finish();
     CHECK(st.name_taken == 2);
     World back;
-    CHECK(back.load(wf) && back.players.count("keeper") && back.players["keeper"].owner.size() == 64);
+    CHECK(back.load(wf) == World::Load::Ok && back.players.count("keeper") && back.players["keeper"].owner.size() == 64);
 }
 
 // Lua scripts: events in, the server's functions out; a script cannot reach the file
@@ -2200,6 +2507,7 @@ int main() {
     test_missions();
     test_ids_health_mission();
     test_blast();
+    test_away_worlds_marks();
     test_mission_removals_under_budget();
     test_metadata_first_copy_lost();
     test_sync2_wire();

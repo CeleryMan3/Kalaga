@@ -35,6 +35,15 @@ struct MissionView {
     std::string name, goal;
 };
 
+// A place a server script shows (messages.hpp: RelKind::Mark).
+struct MarkView {
+    MarkKind kind = MarkKind::None;
+    uint8_t world = 0;
+    Vec3 pos;
+    float radius = 0;
+    std::string label;
+};
+
 // A player (index = its slot) or something a player owns (index = the id the server gave it, from kEntityBase up).
 struct Replica {
     bool valid = false;
@@ -92,6 +101,7 @@ public:
     // kHarmKill: killed. `hp`: its health as the server now keeps it (-1: the server was never told its health).
     using HarmFn = std::function<void(int k, uint8_t gen, uint16_t attacker, int amount, int hp)>;
     using MissionFn = std::function<void(const MissionView&)>;
+    using MarkFn = std::function<void(int mark)>; // it was set, changed or taken away: see marks()
 
     ClientCore(ClientConfig cfg, uint64_t nonce, SendFn send);
 
@@ -122,7 +132,10 @@ public:
     // This game hurt another player's ped (a street pedestrian, a mission's actor) it shows
     // as replica `id`: `amount` health, or killed. The server tells the owner, whose game
     // does it to the real one. Said five times over half a second; totals, so repeats are safe.
-    void harm(uint16_t id, int amount, bool killed);
+    // `cause`: what this player did (the server hears nothing else, and checks it saw as much).
+    void harm(uint16_t id, int amount, bool killed, Cause cause);
+    // The player pressed the use key inside mark `mark` (a MarkKind::Use in this world).
+    void send_use(int mark);
 
     bool connected() const { return state_ == St::Active; }
     bool rejected() const { return state_ == St::Rejected; }
@@ -144,6 +157,8 @@ public:
     uint16_t id() const { return id_; }
     uint16_t my_car() const { return my_car_; }             // the server's id for the car we drive or left (kNoLink: none)
     const MissionView& mission() const { return mission_; }
+    const std::map<int, MarkView>& marks() const { return marks_; }  // all of them: show those of world()
+    uint8_t world() const { return world_; }                // which of the server's worlds we are in
     // The id of what `owner` lists at its index `k`, if it is shown here (kNoLink: it is not).
     uint16_t find_owned(uint16_t owner, int k) const {
         auto it = owned_key_.find(static_cast<uint32_t>(owner) * kMaxOwned + static_cast<uint32_t>(k));
@@ -167,6 +182,7 @@ public:
     void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
     void set_mission_hook(MissionFn fn) { on_mission_ = std::move(fn); }
+    void set_mark_hook(MarkFn fn) { on_mark_ = std::move(fn); }
 
 private:
     enum class St { Hello, Connect, Active, Rejected, Closed };
@@ -178,6 +194,7 @@ private:
     // or every viewer on a slow line would see the others freeze between updates.
     float horizon() const { return cfg_.max_extrapolation_s + std::min(rtt_ms_ * 0.001f, 0.35f); }
     void clear_replica(uint16_t id, bool forget = false);
+    void hide_replica(uint16_t id);
 
     ClientConfig cfg_;
     uint64_t nonce_;
@@ -191,6 +208,10 @@ private:
     VarFn on_var_;
     HarmFn on_harm_;
     MissionFn on_mission_;
+    MarkFn on_mark_;
+    std::map<int, MarkView> marks_;
+    uint8_t world_ = 0;
+    uint32_t use_seq_ = 0;
     MissionView mission_;
     struct MissionOut { MissionMsg m; int tries = 0; uint64_t sent_us = 0; bool used = false; } mission_out_;
     uint16_t my_car_ = kNoLink;
@@ -211,7 +232,7 @@ private:
     uint32_t chat_seq_ = 0;
     uint64_t chat_sent_us_ = 0;
     int chat_tries_ = 0;
-    struct Harmed { uint8_t gen = 0; uint16_t total = 0; int tries = 0; uint64_t sent_us = 0; };
+    struct Harmed { uint8_t gen = 0; uint16_t total = 0; int tries = 0; uint64_t sent_us = 0; Cause cause = Cause::Unknown; };
     std::unordered_map<uint16_t, Harmed> harmed_; // by replica id: totals must survive leaving its area
     std::unordered_set<uint16_t> pending_harm_; // only ids that still need resends
     std::map<std::string, std::string> vars_;

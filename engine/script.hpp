@@ -3,23 +3,39 @@
 //
 //   Events                         handler arguments
 //   start, stop, second            -
-//   join, respawn                  player id
+//   join                           player id              (return false to turn the player away)
+//   respawn                        player id
 //   leave                          player id, name
 //   hit                            shooter id, victim id, the victim's health after
 //   death                          victim id, killer id (nil: not shot by a player)
 //   var                            player id, key, value   (return false to refuse the host's change)
 //   chat                           player id, text        (return false to refuse the line)
-//   harm                           attacker id, owner id, health taken (-1: killed)  (return false to refuse)
+//   harm                           attacker id, owner id, health taken (-1: killed), cause ("bullet", "blast", "vehicle", "melee")  (return false to refuse)
+//   reach                          player id, mark id     (the player walked into an "area" mark)
+//   use                            player id, mark id     (the player pressed the use key in a "use" mark)
 //   mission                        state ("running", "passed", "failed", "over", "none"), name, part, owner id (nil: a script's)
 //   command                        name, the rest of the line (return true when handled)
 //
 //   Functions
 //   log(...)                       a line in the server's log (print is the same)
-//   players() / player(id)         tables: id name ip x y z heading health dead in_vehicle host seconds ping
+//   players() / player(id)         tables: id name ip x y z heading health dead in_vehicle host seconds ping world loading
 //   kick(id) ban(id)               at the end of the tick
 //   set_health(id, n) kill(id)
 //   say(text) tell(id, text)       a line of text to everyone / one player
-//   set_var(key, value) get_var(key)   world variables, told to every client and saved
+//   set_var(key, value) get_var(key)   world variables, told to every client and saved. One whose name starts
+//                                  with "ev." is a signal: told to who is here now, gone in ten seconds, never saved
+//   set_world(id, n)               puts the player in world n (0..255; everyone starts in 0): it sees, and is seen
+//                                  by, only what is in the same world (an interior, an instance of a mission)
+//   mark_set(n, kind, x, y, z [, radius [, label [, world [, player]]]])
+//                                  mark n (0..63) is a place the players are shown: kind "point" (only shown),
+//                                  "area" (the `reach` event when a player walks in) or "use" (the `use` event
+//                                  when one presses the use key in it); for one player alone if `player` is given
+//   mark_clear(n)
+//   thing_create(kind, model, x, y, z [, heading [, world]])
+//                                  a "vehicle" or a "ped" that stands there for everyone; returns its id (nil:
+//                                  no room, or a bad argument). A vehicle can be driven off. model: the game's
+//                                  number for it, or its hex digits as text
+//   thing_remove(id) things()      things(): tables id kind model x y z heading world
 //   save(key, value) saved(key)    the script's own data, saved with the world (nil deletes)
 //   now()                          seconds since the server started
 //   mission_start(name, goal)      the session's mission, kept by the server and shown to every player: one at a
@@ -46,8 +62,17 @@ struct PlayerInfo {
     Vec3 pos;
     float heading = 0, ping_ms = 0;
     int health = 0;
-    bool dead = false, in_vehicle = false, host = false;
+    bool dead = false, in_vehicle = false, host = false, away = false;
+    int world = 0;
     double seconds = 0;
+};
+struct ThingInfo {
+    int id = 0;
+    std::string kind;
+    uint64_t model = 0;
+    Vec3 pos;
+    float heading = 0;
+    int world = 0;
 };
 struct MissionInfo {
     std::string state, name, goal;
@@ -71,6 +96,12 @@ public:
     virtual double script_now() = 0;
     virtual bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal) = 0; // state: start, stage, pass, fail
     virtual bool script_mission(MissionInfo& out) = 0;
+    virtual bool script_set_world(int id, int world) = 0;
+    virtual bool script_mark_set(int id, const std::string& kind, Vec3 pos, float radius, const std::string& label, int world, int player) = 0; // player < 0: everyone
+    virtual bool script_mark_clear(int id) = 0;
+    virtual int script_thing_create(const std::string& kind, uint64_t model, Vec3 pos, float heading, int world) = 0; // -1: refused
+    virtual bool script_thing_remove(int id) = 0;
+    virtual std::vector<ThingInfo> script_things() = 0;
 };
 
 struct ScriptArg {

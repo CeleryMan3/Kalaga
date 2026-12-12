@@ -72,7 +72,7 @@ struct Script::Impl {
         return 0;
     }
     static void push_player(lua_State* L, const PlayerInfo& p) {
-        lua_createtable(L, 0, 13);
+        lua_createtable(L, 0, 15);
         lua_pushinteger(L, p.id); lua_setfield(L, -2, "id");
         lua_pushlstring(L, p.name.data(), p.name.size()); lua_setfield(L, -2, "name");
         lua_pushlstring(L, p.ip.data(), p.ip.size()); lua_setfield(L, -2, "ip");
@@ -86,6 +86,8 @@ struct Script::Impl {
         lua_pushboolean(L, p.host); lua_setfield(L, -2, "host");
         lua_pushnumber(L, p.seconds); lua_setfield(L, -2, "seconds");
         lua_pushnumber(L, p.ping_ms); lua_setfield(L, -2, "ping");
+        lua_pushinteger(L, p.world); lua_setfield(L, -2, "world");
+        lua_pushboolean(L, p.away); lua_setfield(L, -2, "loading");
     }
     static int l_players(lua_State* L) {
         std::vector<PlayerInfo> all = self(L)->api.script_players();
@@ -150,6 +152,61 @@ struct Script::Impl {
         lua_pushboolean(L, m.cutscene); lua_setfield(L, -2, "cutscene");
         return 1;
     }
+    static Vec3 vec(lua_State* L, int i) {
+        return {static_cast<float>(luaL_checknumber(L, i)), static_cast<float>(luaL_checknumber(L, i + 1)), static_cast<float>(luaL_checknumber(L, i + 2))};
+    }
+    static int l_set_world(lua_State* L) {
+        lua_pushboolean(L, self(L)->api.script_set_world(static_cast<int>(luaL_checkinteger(L, 1)), static_cast<int>(luaL_checkinteger(L, 2))));
+        return 1;
+    }
+    // mark_set(id, kind, x, y, z [, radius [, label [, world [, player]]]])
+    static int l_mark_set(lua_State* L) {
+        const int id = static_cast<int>(luaL_checkinteger(L, 1));
+        const std::string kind = str(L, 2);
+        const Vec3 at = vec(L, 3);
+        const auto radius = static_cast<float>(luaL_optnumber(L, 6, 2.0));
+        const std::string label = lua_isnoneornil(L, 7) ? std::string{} : str(L, 7);
+        lua_pushboolean(L, self(L)->api.script_mark_set(id, kind, at, radius, label, static_cast<int>(luaL_optinteger(L, 8, 0)), static_cast<int>(luaL_optinteger(L, 9, -1))));
+        return 1;
+    }
+    static int l_mark_clear(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mark_clear(static_cast<int>(luaL_checkinteger(L, 1)))); return 1; }
+    // A model is the game's own 64-bit name for it: an integer, or its hex digits as text ("0x...").
+    static bool model(lua_State* L, int i, uint64_t& out) {
+        if (lua_isinteger(L, i)) { out = static_cast<uint64_t>(lua_tointeger(L, i)); return out != 0; }
+        if (lua_type(L, i) != LUA_TSTRING) return false;
+        const char* s = lua_tostring(L, i);
+        char* end = nullptr;
+        out = std::strtoull(s, &end, 16);
+        return end && end != s && !*end && out != 0;
+    }
+    // thing_create(kind, model, x, y, z [, heading [, world]]) -> id, or nil
+    static int l_thing_create(lua_State* L) {
+        uint64_t m = 0;
+        const std::string kind = str(L, 1);
+        if (!model(L, 2, m)) { lua_pushnil(L); return 1; }
+        const int id = self(L)->api.script_thing_create(kind, m, vec(L, 3), static_cast<float>(luaL_optnumber(L, 6, 0.0)), static_cast<int>(luaL_optinteger(L, 7, 0)));
+        if (id < 0) lua_pushnil(L); else lua_pushinteger(L, id);
+        return 1;
+    }
+    static int l_thing_remove(lua_State* L) { lua_pushboolean(L, self(L)->api.script_thing_remove(static_cast<int>(luaL_checkinteger(L, 1)))); return 1; }
+    static int l_things(lua_State* L) {
+        std::vector<ThingInfo> all = self(L)->api.script_things();
+        lua_createtable(L, static_cast<int>(all.size()), 0);
+        for (size_t i = 0; i < all.size(); ++i) {
+            const ThingInfo& t = all[i];
+            lua_createtable(L, 0, 8);
+            lua_pushinteger(L, t.id); lua_setfield(L, -2, "id");
+            lua_pushlstring(L, t.kind.data(), t.kind.size()); lua_setfield(L, -2, "kind");
+            lua_pushinteger(L, static_cast<lua_Integer>(t.model)); lua_setfield(L, -2, "model");
+            lua_pushnumber(L, t.pos.x); lua_setfield(L, -2, "x");
+            lua_pushnumber(L, t.pos.y); lua_setfield(L, -2, "y");
+            lua_pushnumber(L, t.pos.z); lua_setfield(L, -2, "z");
+            lua_pushnumber(L, t.heading); lua_setfield(L, -2, "heading");
+            lua_pushinteger(L, t.world); lua_setfield(L, -2, "world");
+            lua_rawseti(L, -2, static_cast<lua_Integer>(i) + 1);
+        }
+        return 1;
+    }
     static int l_traceback(lua_State* L) {
         const char* msg = lua_tostring(L, 1);
         luaL_traceback(L, L, msg ? msg : "(an error that is not text)", 1);
@@ -169,7 +226,9 @@ struct Script::Impl {
         static const luaL_Reg fns[] = {{"on", l_on}, {"log", l_log}, {"print", l_log}, {"players", l_players}, {"player", l_player}, {"kick", l_kick},
                                        {"ban", l_ban}, {"set_health", l_set_health}, {"kill", l_kill}, {"say", l_say}, {"tell", l_tell},
                                        {"set_var", l_set_var}, {"get_var", l_get_var}, {"save", l_save}, {"saved", l_saved}, {"now", l_now},
-                                       {"mission_start", l_mission_start}, {"mission_stage", l_mission_stage}, {"mission_end", l_mission_end}, {"mission", l_mission}};
+                                       {"mission_start", l_mission_start}, {"mission_stage", l_mission_stage}, {"mission_end", l_mission_end}, {"mission", l_mission},
+                                       {"set_world", l_set_world}, {"mark_set", l_mark_set}, {"mark_clear", l_mark_clear},
+                                       {"thing_create", l_thing_create}, {"thing_remove", l_thing_remove}, {"things", l_things}};
         for (const luaL_Reg& f : fns) { lua_pushcfunction(L, f.func); lua_setglobal(L, f.name); }
         lua_sethook(L, hook, LUA_MASKCOUNT, kHookEvery);
         return true;

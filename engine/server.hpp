@@ -30,6 +30,9 @@ struct ServerConfig {
     int max_street = 40;            // street things taken from one player (0..40); fewer on big servers: each is replicated to everyone near
     bool mission_entities = true;   // what a mission of a player's game made is taken from any player (indices 40..62), not only the street's authority
     float entity_reach = 400.0f;    // metres: how far from its owner a shared entity may be (its parked car: anywhere)
+    int away_hold_s = 120;          // seconds a player whose game is not running (a loading screen) keeps its mission's things and its parked car listed
+    bool away_safe = true;          // ...and is not hit, unless it was being shot at when it stopped
+    int autosave_s = 60;            // seconds between saves of the world while anyone is here
     int orphan_car_s = 600;         // seconds a car stays where it stands after its owner has left the server (0: it goes with its owner)
     // Health is the server's: a player starts with 100, a hit takes hit_damage (0: hits are
     // only reported), at 0 the player is dead for everyone until respawn_ms have passed and
@@ -61,6 +64,8 @@ struct ServerStats {
     uint64_t wrong_version = 0; // datagrams of another protocol version (answered with ours)
     uint64_t entity_msgs = 0, entity_records = 0;
     uint64_t deaths = 0, kicks = 0, refused_banned = 0, saves = 0, harms = 0;
+    uint64_t harm_refused = 0; // reports of harm to another game's ped that the reporter was not seen to do
+    uint64_t uses = 0;         // use-key presses in a mark, passed to the scripts
     uint64_t name_taken = 0; // Connects refused: the name's saved record belongs to another player's key
     int peak_players = 0, peak_entities = 0;
     // Where a tick's time goes, in microseconds summed over all ticks: packets in, the grid,
