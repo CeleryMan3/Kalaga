@@ -335,6 +335,8 @@ private:
         bool used = false;
         bool due(uint64_t now, uint64_t model, uint64_t car, uint8_t gen, const Detail& d, const VehicleLook& l);
     };
+    // The server has forgotten what we listed (another world, or the street is ours only now): told whole with the next list.
+    void say_owned_again() { for (DetailOut& d : owned_detail_) if (d.used) { d.tries = 3; d.sent_us = 0; } }
     DetailOut player_detail_, owned_detail_[kMaxOwned];
     std::string chat_text_;
     uint32_t chat_seq_ = 0;
@@ -379,6 +381,7 @@ private:
     struct ClockSample { int64_t rtt; int64_t offset; };
     ClockSample clock_[16] = {};
     int clock_n_ = 0;
+    uint64_t clock_at_ = 0; // the local time of the last sample: what a long frame left waiting counts as one
     int64_t offset_us_ = 0;
     bool clock_ready_ = false;
     float rtt_ms_ = 0;

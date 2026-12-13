@@ -34,11 +34,11 @@ class Cleaner:
 
     def clean(self, text):
         text = re.sub(r"(?im)^(\s*(?:password|server_key|identity|key)\s*=\s*).+$", r"\1<removed>", text)
-        text = re.sub(r"(?i)(--(?:password|identity)[ =]+)\S+", r"\1<removed>", text)
+        text = re.sub(r"(?i)(--(?:password|identity)[ =]+)(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)", r"\1<removed>", text)
         text = re.sub(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])", "<key>", text)
         text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "<e-mail>", text)
         text = re.sub(r"(?i)((?:/home/|/Users/|[A-Z]:\\+Users\\+|/media/|/run/user/))[^/\\\s\"':,]+", r"\1<user>", text)
-        text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]|\.\d)", self.address, text)
+        text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)", self.address, text)
         text = re.sub(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])", self.address, text)
         for w in self.words:
             text = re.sub(r"(?i)(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", "<user>", text)

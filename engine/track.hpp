@@ -51,7 +51,10 @@ public:
         if (extra) *extra = &a.extra;
         const bool more = lo < points_.size();
         if (ahead) *ahead = more;
-        if (!more) return true;
+        if (!more) { // the last there is: if nothing came after it for a while, it does not go on
+            if (t_us - a.s.t_us > 300'000) out.vel = {};
+            return true;
+        }
         const MotionSample& b = points_[lo].s;
         if (b.flags & 2 /* kFlagTeleport */) return true; // it jumps there: until then it is where it was
         const float u = static_cast<float>(t_us - a.s.t_us) / static_cast<float>(b.t_us - a.s.t_us);

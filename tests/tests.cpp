@@ -1167,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 15);
+    CHECK(kProtocol == 16);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -2015,8 +2015,8 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 15);
-    pkt[2] = 13; // the build before this one: its states are laid out differently, so it is told to update, not let in
+    static_assert(kProtocol == 16);
+    pkt[2] = 15; // the build before this one: its states are laid out differently, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     n = raw.recv(in, sizeof in, from);
@@ -4373,7 +4373,8 @@ static void test_signal_of_its_world() {
         g[guest].held = false;
         g.run(300);
         CHECK((order < 2) == (g.c(guest).world() == 1));
-        CHECK(order != 1 || heard == 0);
+        // (The very first of those packets may be the jump, sent again: then it is heard, before anything can have said that the world is another.)
+        CHECK(order != 1 || heard <= 1);
         CHECK(!g.c(guest).vars().count("ev.warp")); // what a game acts on, a frame later, is not there any more
         if (order == 2) continue;
         // In the same world again it hears the next one, and none of the old.
@@ -4540,6 +4541,120 @@ static void test_walls() {
     m.to.x = 1e9f; n = encode(m, b, sizeof b);
     Reader far(b, n);
     CHECK(parse_header(far, t) && !decode(mb, far));
+}
+
+// What the review of protocol 15 found, each as it was shown to go wrong.
+static int cars_standing(const ClientCore& c) {
+    int n = 0;
+    for (uint16_t id : c.live()) if (is_entity(id) && c.replicas()[id].has_meta && c.replicas()[id].meta.kind == Kind::Vehicle) ++n;
+    return n;
+}
+static OwnedEntity listed(int k, Kind kind, uint64_t model, Vec3 pos) {
+    OwnedEntity o;
+    o.k = static_cast<uint8_t>(k); o.gen = 1; o.kind = kind; o.model = model; o.pos = pos;
+    return o;
+}
+static void test_review15() {
+    auto relog = [](Party& g, int i) { // the same game, a new session from the same socket
+        auto& x = g[i];
+        ClientConfig cc;
+        cc.name = "p" + std::to_string(i);
+        x.core = std::make_unique<ClientCore>(cc, now_us(), [&x, a = g.sa](const uint8_t* d, size_t k) { x.sock.send(d, k, a); });
+    };
+    auto drives = [](Party::Player& x, uint64_t model) { x.flags = kFlagVehicle; x.meta.model = 1; x.meta.model2 = model; };
+    { // a new session of the same game does not leave a second copy of its car behind
+        Party g(2);
+        drives(g[0], 0x99); g[0].pos = {5, 5, 0};
+        g.run(400);
+        const uint16_t first = g.c(0).my_car();
+        CHECK(is_entity(first));
+        relog(g, 0);
+        g.run(700);
+        CHECK(g.c(0).my_car() == first && cars_standing(g.c(1)) == 0); // at its wheel
+        g[0].flags = 0; g[0].meta.model2 = 0; g[0].pos = {7, 5, 0}; g[0].list = {listed(kParkedK, Kind::Vehicle, 0x99, {5, 5, 0})};
+        g.run(400);
+        CHECK(cars_standing(g.c(1)) == 1);
+        for (int k = 0; k < 2; ++k) { relog(g, 0); g.run(600); CHECK(cars_standing(g.c(1)) == 1); } // parked
+    }
+    { // who came back to life and leaves whole is not dead when it returns
+        Party g(2, [](ServerConfig& c) { c.respawn_ms = 700; c.walls = false; c.hit_damage = 100; });
+        g[1].pos = {20, 0, 0};
+        g.run(300);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 100);
+        g.run(400, [&] { return g.c(1).dead(); });
+        CHECK(g.c(1).dead());
+        g.c(1).disconnect(); g.run(50); relog(g, 1); g.run(400, [&] { return g.c(1).dead(); });
+        CHECK(g.c(1).dead()); // leaving does not heal
+        g[1].flags = kFlagDead; g.run(200); g[1].flags = 0; g.run(1500, [&] { return !g.c(1).dead(); });
+        CHECK(!g.c(1).dead());
+        g.c(1).disconnect(); g.run(50); relog(g, 1); g.run(500);
+        CHECK(g.c(1).connected() && !g.c(1).dead() && g.c(1).health() == 100);
+    }
+    { // a car of the host's mission: a guest rides in it, and can take its wheel
+        Party g(2);
+        const int host = g.c(0).authority() ? 0 : 1, guest = 1 - host;
+        g[host].list = {listed(kMissionK0 + 1, Kind::Vehicle, 0x77, {4, 0, 0})};
+        g[guest].pos = {4, 1, 0};
+        g.run(500);
+        const uint16_t car = g.c(guest).find_owned(g.c(host).id(), kMissionK0 + 1);
+        CHECK(is_entity(car));
+        drives(g[guest], 0x77); g[guest].meta.car = car; g[guest].meta.seat = 1; g[guest].meta.room = 3;
+        g.run(300);
+        const Replica* r = g.seen(host, guest);
+        CHECK(r && r->meta.car == car && r->meta.seat == 1);
+        int given = -1;
+        g.c(host).set_given_hook([&](int k, uint8_t, uint16_t id, uint16_t) { if (id == car) given = k; });
+        g[guest].meta.seat = 0;
+        g.run(400);
+        r = g.seen(host, guest);
+        CHECK(g.c(guest).my_car() == car && r && r->meta.car == car && given == kMissionK0 + 1);
+        g.run(300); // the host's game goes on listing it for a moment: not heard
+        CHECK(cars_standing(g.c(guest)) == 0);
+    }
+    { // a shot from past the wall, by someone who stands still and says it is fast
+        const auto wall = [](const LookMsg& m) { return (m.from.x < 10) != (m.to.x < 10) ? Sight::Wall : Sight::Open; };
+        Party g(4, [](ServerConfig& c) { c.regen_per_s = 0; });
+        for (int i = 0; i < 4; ++i) g[i].has_game(wall);
+        g[0].pos = {0, 0, 0}; g[1].pos = {30, 0, 0}; g[2].pos = {15, 6, 0}; g[3].pos = {15, 9, 0};
+        g.run(400);
+        g[0].said = false;
+        for (int s = 0; s < 3; ++s) {
+            for (int k = 0; k < 10; ++k) { g.c(0).send_state(now_us(), g[0].pos, {170, 0, 0}, 0, 0, g[0].meta, {}); g.run(10); }
+            g.c(0).send_fire(now_us(), {s ? 25.0f : 4.0f, 0, 0}, {1, 0, 0}, 300);
+        }
+        g.run(500);
+        CHECK(g.c(1).health() == 100);
+        CHECK(g.finish().violations >= 2);
+    }
+    { // another world and back: what is done to a ped goes on being counted, and its health is known at once
+        Party g(2, [](ServerConfig& c) { c.hit_damage = 0; });
+        const int owner = g.c(0).authority() ? 0 : 1, other = 1 - owner;
+        OwnedEntity e = listed(kMissionK0 + 1, Kind::Ped, 0x50, {1, 1, 0});
+        e.has_detail = true; e.look.known = kLookHealth; e.look.health = 1000;
+        g[owner].list = {e};
+        g.run(600);
+        auto ped = [&] { return g.c(other).find_owned(g.c(owner).id(), kMissionK0 + 1); };
+        auto hp = [&] { const Replica* r = shown(g.c(other), ped()); return r ? static_cast<int>(r->meta.look.health) : -1; };
+        CHECK(hp() == 1000);
+        g.c(other).harm(ped(), 300, false, Cause::Melee);
+        g.run(700);
+        CHECK(hp() == 700);
+        const std::string who = "world p" + std::to_string(other);
+        g.server->command(who + " 5"); g.run(500);
+        g.server->command(who + " 0"); g.run(700);
+        CHECK(hp() == 700);
+        g.c(other).harm(ped(), 100, false, Cause::Melee);
+        g.run(700);
+        CHECK(hp() == 600);
+    }
+    { // a frame of a second leaves a heap of packets: their waiting is not the connection's
+        Party g(2);
+        g.run(1200);
+        const int64_t before = static_cast<int64_t>(g.c(1).server_time(1'000'000'000));
+        g[1].held = true; g.run(1000); g[1].held = false; g.run(60);
+        const int64_t after = static_cast<int64_t>(g.c(1).server_time(1'000'000'000));
+        CHECK(std::llabs(after - before) < 15'000);
+    }
 }
 
 // Someone on foot whose game runs at 20 uneven frames a second, and whose speed is worked out
@@ -4794,6 +4909,7 @@ int main() {
     test_walls();
     test_street_needs_a_game();
     test_walk_late();
+    test_review15();
     test_gait();
     test_engine_health();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());

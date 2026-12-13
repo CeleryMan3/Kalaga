@@ -80,7 +80,7 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 15;
+constexpr uint8_t kProtocol = 16;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
@@ -543,6 +543,7 @@ inline bool get_detail(Reader& r, Detail& d) {
 // What of a detail belongs to a ped, and what to a vehicle.
 inline bool ped_part(const Detail& d) { return d.ped || d.ped2 || d.move || d.yaw || d.pitch || d.weapon; }
 inline bool car_part(const Detail& d) { return d.known || d.on || d.open || d.tilt_pitch || d.tilt_roll || d.steer; }
+inline Detail car_only(Detail d) { d.ped = d.ped2 = d.move = d.yaw = 0; d.pitch = 0; d.weapon = 0; return d; } // a car goes on showing what it shows when its driver is dead
 inline size_t look_size(const VehicleLook& v) {
     return 1u + ((v.known & kLookPaint) ? 8u : 0u) + ((v.known & kLookHealth) ? 2u : 0u) + ((v.known & kLookBroken) ? 1u : 0u) +
            ((v.known & kLookTyres) ? 1u : 0u) + ((v.known & kLookWindows) ? 1u : 0u) + ((v.known & kLookEngine) ? 2u : 0u);
@@ -712,7 +713,7 @@ inline bool decode(ReliableMsg& m, Reader& r) {
         if (m.player >= kMaxMarks || m.value > static_cast<uint8_t>(MarkKind::Use) || m.other > 255) return false;
     } else if (m.kind == RelKind::Given) {
         m.hp = r.u16();
-        if (m.player >= kMissionK0 || !is_entity(m.other) || m.hp >= kEntityBase) return false;
+        if (m.player >= kParkedK || !is_entity(m.other) || m.hp >= kEntityBase) return false;
     } else if (m.kind == RelKind::ShotEnd) {
         if (m.player >= kEntityBase || m.other > 7) return false;
     }

@@ -93,6 +93,13 @@ int main(int argc, char** argv) {
             std::printf(core_p->bye() == Bye::Kicked ? "kicked by the server\n" : "banned by the server\n");
             return 1;
         }
+        // Someone else came with this name: to come back would throw them out, and they us, for ever.
+        if (core_p->closed() && core_p->bye() == Bye::Gone) {
+            static int gone = 0;
+            std::printf("another '%s' joined in our place (start each bot with a --name of its own)\n", name.c_str()); std::fflush(stdout);
+            if (++gone >= 3) return 1;
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+        }
         if (core_p->closed() || (core_p->connected() && now - core_p->last_recv_us() > 5'000'000)) {
             core_p = std::make_unique<ClientCore>(cc, (static_cast<uint64_t>(rd()) << 32) | rd(), send);
             placed = false; was = false;
@@ -115,7 +122,7 @@ int main(int argc, char** argv) {
         if (core.connected() && !follow.empty()) {
             const auto& reps = core.replicas();
             auto here = [&](uint16_t id) { return reps[id].valid && now - reps[id].updated_local_us < 10'000'000; };
-            if (followed != kNoLink && (!reps[followed].joined || reps[followed].gen != followed_gen)) { std::printf("'%s' left\n", follow.c_str()); std::fflush(stdout); followed = kNoLink; replay.reset(); }
+            if (followed != kNoLink && (!reps[followed].joined || reps[followed].gen != followed_gen)) { std::printf("'%s' left\n", follow.c_str()); std::fflush(stdout); followed = kNoLink; replay.reset(); core.set_record_hook({}); }
             if (followed == kNoLink)
                 for (uint16_t id : core.live())
                     if (!is_entity(id) && here(id) && (follow == "any" || reps[id].name == follow)) {
@@ -125,7 +132,7 @@ int main(int argc, char** argv) {
                         break;
                     }
             if (followed != kNoLink && reps[followed].valid && core.clock_ready()) replay.record(reps[followed], core.server_time(now));
-            if (!core.clock_ready() || !replay.step(now, core)) core.send_state(now, placed ? last : start, {}, 0, placed ? 0 : kFlagTeleport);
+            if (!core.clock_ready() || followed == kNoLink || !replay.step(now, core)) core.send_state(now, placed ? last : start, {}, 0, placed ? 0 : kFlagTeleport);
             else { last = replay.pos(); placed = true; }
             if (csv && now >= next_trace_us) {
                 next_trace_us = now + 100'000;

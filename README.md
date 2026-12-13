@@ -439,3 +439,21 @@ The plugin ran in the game with a replay bot as the other player. No native faul
 Seen once: the game itself froze for 30 seconds and was ended by its own watchdog, after the graphics driver reported a hang (NVIDIA Xid 109). The plugin was not in any of the stuck threads.
 
 Two real games have still never been connected to each other.
+
+## Added 2026-12-13 (protocol 16): no more shaking, and a review of everything
+
+Server, bots and plugin must all be protocol 16.
+
+- **Walkers shook.** They were drawn ahead of their newest sample, by a speed that a game's uneven frames make jump. With `walk_late=1` (the default in `vicemp.ini`) they are drawn 0.1 to 0.2 s late, on the way they really went; in the test the speed of what is drawn is off by 0.06 m/s instead of 0.25. A shot says which moment its target was drawn at, so aiming at what is seen hits. Cars are still drawn ahead. The log's status line says how evenly walkers move in the game.
+- **Standing, they hopped** 0.2 m: each game stands a ped on its own ground, and the plugin put it back to the other game's height again and again. It learns the difference now.
+- **One car, two players.** When two get in at once, the one the server did not hear first moves to a free seat (or gets out) after half a second, in its own game too. A new session of the same game gets the car it left back, not a second one. Cars that were somebody's go back to the game when nobody has them.
+- **A mission's cars** can be ridden in and taken by guests, like street cars.
+- **The host's jump** takes the others along only when its mission made it: not when it died, nor when it is another character.
+- **Walls.** Where a shot starts is checked against how fast the shooter really moved, and the line is asked from its head if it claims to start elsewhere. Answering does not use up a client's packets. Going to "loading" does not undo a hit on its way.
+- **Details.** A car whose driver dies goes on showing its wreck, fire and paint. A window a model does not have is not reported as broken. After a trip to another world, harm to a ped goes on being counted and what is listed is told whole at once.
+- **A long frame** no longer puts the client's clock off (63 ms after a second).
+- **A join** no longer runs a whole backlog of script events at once.
+- **Up to four things are made at a time** in the game, not one; the farthest of the street goes when there is no room for something nearer.
+- **`mp-bench`** fails when shots, street life or thrown things it was asked for do not work, and judges its own lateness by how late (3 ms at p99), not by how often.
+
+Seen in the real game with `probe=1`: a car kept to a moving place is 0.02 to 0.14 m off; peds get in and out; engine, lights, tyres, windows, torn doors and wrecks show as told. Not right yet: the second front door does not open, and an engine set to half its health burns.

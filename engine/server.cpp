@@ -267,7 +267,7 @@ struct Client {
     // Street cars of its game another player drove off in: those entries (index and generation)
     // are not heard again while its game goes on listing them (Given told it to let them go).
     struct Taken { bool on = false; uint8_t gen = 0; uint64_t seen_us = 0; };
-    Taken taken[kMissionK0]; // by index: each of them can have gone to someone
+    Taken taken[kParkedK]; // by index: each of them can have gone to someone
     // Per street index: the server time of the last hand-over of what it listed there. A list
     // sampled before it (a late packet) is not heard for that index: the epoch of the index.
     uint64_t k_not_before[kMaxOwned] = {};
@@ -343,6 +343,7 @@ struct Owned {
     uint8_t cgen = 0;
     uint16_t sid = kNoLink; // its id on the wire
     uint8_t world = 0;      // of what nobody owns; what a player owns is in that player's world
+    std::string of;         // of a car nobody owns: the player who left it here
     int hp = -1;            // a ped's health, in its game's own points: the server's to keep (-1: its owner has not said)
     uint64_t seen_us = 0, born_us = 0, until_us = 0; // until_us: a car nobody owns is kept until then
     Body b;
@@ -420,7 +421,7 @@ struct Server::Impl final : ScriptApi {
     } mission;
     std::vector<Tomb> tombs;                                // entities removed in the last half second
     std::vector<WorldTomb> world_tombs;
-    struct Signal { std::string value; uint64_t until_us = 0; };
+    struct Signal { std::string value; uint64_t until_us = 0; bool game = false; }; // game: a player's game said it
     std::map<std::string, Signal> signals;                  // messages.hpp: signal_key
     struct Mark {
         MarkKind kind = MarkKind::None;
@@ -678,7 +679,7 @@ struct Server::Impl final : ScriptApi {
     void remove_owned(int slot, int k, uint64_t now) { remove_at(static_cast<size_t>(slot) * kMaxOwned + static_cast<size_t>(k), now); }
     // A car that stays when its owner has gone: the server keeps it where it stands, under
     // the id it had, until someone drives off in it or its time is up.
-    void orphan(uint16_t sid, const Body& from, uint64_t model, uint64_t now, uint8_t in_world) {
+    void orphan(uint16_t sid, const Body& from, uint64_t model, uint64_t now, uint8_t in_world, const std::string& of = {}) {
         if (!is_entity(sid)) return;
         if (cfg.orphan_car_s <= 0 || !model) { tombs.push_back({sid, static_cast<uint8_t>(sid_gen[sid] & 7), now + 500'000}); free_sid(sid); return; }
         size_t at = orphan0(), oldest = orphan0();
@@ -696,9 +697,22 @@ struct Server::Impl final : ScriptApi {
         e.b.detail = from.detail; e.b.detail.ped = e.b.detail.ped2 = e.b.detail.yaw = 0; e.b.detail.pitch = 0; e.b.detail.weapon = 0;
         e.b.detail.on &= static_cast<uint8_t>(~(kCarEngine | kCarHorn | kCarSiren));
         e.b.meta.kind = Kind::Vehicle; e.b.meta.model = model; e.b.meta.k = kParkedK; e.b.meta.look = from.meta.look;
+        e.of = of;
         e.b.meta_ver = ++meta_clock;
         by_sid[sid] = static_cast<int32_t>(at);
         entity_count++;
+    }
+    // Back in the same game after a lost connection: the car it lists (or drives) is the one that was kept for it.
+    uint16_t back_to(const Client& c, uint64_t model, Vec3 pos, uint64_t now) {
+        for (size_t i = orphan0(); i < thing0(); ++i) {
+            Owned& e = owned[i];
+            if (!e.active || e.of != c.name || e.b.meta.model != model || e.world != c.world) continue;
+            if (!near(e.b.pos, pos, 10.0f) && now - c.joined_us > 10'000'000) continue;
+            const uint16_t sid = e.sid;
+            remove_at(i, now, true);
+            return sid;
+        }
+        return kNoLink;
     }
     // street_only: what the street's authority alone may list; its mission's things and its parked car stay.
     void remove_all_owned(int slot, uint64_t now, bool street_only = false) {
@@ -900,9 +914,10 @@ struct Server::Impl final : ScriptApi {
         const bool from_client = from >= 0;
         if (!valid_name(key) || !valid_value(value)) return false;
         if (signal_key(key)) { // told to who is here now, kept a moment, never saved
-            // (A client's game may hold 8 names at a time; the rest are the scripts' and the admin's.)
-            if (!signals.count(key) && signals.size() >= (from_client ? 8u : 24u)) return false;
-            signals[key] = {value, now_us() + 10'000'000};
+            // (The clients' games may hold 8 names at a time, the scripts and the admin 16.)
+            const auto theirs = std::count_if(signals.begin(), signals.end(), [](const auto& s) { return s.second.game; });
+            if (!signals.count(key) && (from_client ? theirs >= 8 : static_cast<int>(signals.size()) - theirs >= 16)) return false;
+            signals[key] = {value, now_us() + 10'000'000, from_client};
             // What a game signals is of the world it is in: a jump there moves nobody elsewhere.
             // Each is told whose it is (player: that one's generation, other: its slot + 1) and of
             // which of its own stays in that world (value: its epoch): one that arrives after
@@ -965,8 +980,10 @@ struct Server::Impl final : ScriptApi {
     // The car it has just got out of, which its game has not listed yet: it stays where it stood.
     void let_left_car_stand(Client& c, uint64_t now) {
         if (c.left_sid == kNoLink) return;
-        orphan(c.left_sid, c.left_body, c.left_model, now, c.left_world);
+        orphan(c.left_sid, c.left_body, c.left_model, now, c.left_world, c.name);
         c.left_sid = kNoLink;
+        // Its game will list it yet: not heard, or it would stand twice.
+        c.parked_taken = true; c.parked_taken_gen = kAnyGen; c.parked_taken_model = c.left_model; c.parked_taken_until_us = now + 3'000'000;
     }
     // Is this token this session's, whatever its epoch; and is it of the world the player is in now?
     static bool mine(const Client& c, uint32_t token) { return ((token ^ c.token) & 0xFFFFFFu) == 0; }
@@ -1213,8 +1230,7 @@ struct Server::Impl final : ScriptApi {
         c.dead = true; c.health = 0; c.died = c.client_dead; c.knows_us = 0;
         c.dead_until_us = now + static_cast<uint64_t>(std::max(cfg.respawn_ms, 0)) * 1000;
         c.b.flags |= kFlagDead;
-        c.b.detail = {};
-        if (c.b.meta.look.known) { c.b.meta.look = {}; c.b.meta_ver++; }
+        if (c.b.flags & kFlagVehicle) c.b.detail = car_only(c.b.detail); else { c.b.detail = {}; if (c.b.meta.look.known) { c.b.meta.look = {}; c.b.meta_ver++; } }
         stats.deaths++;
         later("death", {slot, killer >= 0 ? ScriptArg(killer) : ScriptArg()});
     }
@@ -1526,15 +1542,16 @@ struct Server::Impl final : ScriptApi {
             const uint16_t sid = left.sid;
             const Body was = left.b;
             remove_at(static_cast<size_t>(slot) * kMaxOwned + kParkedK, now, stayed); // its id goes on with the car, or it is gone
-            if (stayed) orphan(sid, was, was.meta.model, now, c.world);
+            if (stayed) orphan(sid, was, was.meta.model, now, c.world, c.name);
         }
         if (stayed) let_left_car_stand(c, now); // it got out a moment ago: its game had no time to list the car
         if (c.car_sid != kNoLink) {
-            if (stayed) orphan(c.car_sid, c.b, c.car_model, now, c.place_world);
+            if (stayed) orphan(c.car_sid, c.b, c.car_model, now, c.place_world, c.name);
             else { tombs.push_back({c.car_sid, static_cast<uint8_t>(sid_gen[c.car_sid] & 7), now + 500'000}); free_sid(c.car_sid); }
             c.car_sid = kNoLink;
         }
-        if (const std::string hk = hurt_key(c); (c.dead || c.health < 100) && !hk.empty()) recent_hurt[hk] = {c.dead ? 0 : c.health, now + 60'000'000};
+        if (const std::string hk = hurt_key(c); !hk.empty() && !c.dead && c.health >= 100) recent_hurt.erase(hk);
+        else if (!hk.empty()) recent_hurt[hk] = {c.dead ? 0 : c.health, now + 60'000'000};
         for (Mark& m : marks) if (m.kind != MarkKind::None && m.only == slot) forget_mark(m); // what was shown to it alone
         if (c.left_sid != kNoLink) { free_sid(c.left_sid); c.left_sid = kNoLink; }
         remove_all_owned(slot, now);
@@ -1646,9 +1663,13 @@ struct Server::Impl final : ScriptApi {
                 if (here >= cfg.max_per_ip) { refuse(Refusal::TooMany); return; }
             }
             if (same_player >= 0) drop(same_player, true, Bye::Gone);
-            for (int i = 0; i < cfg.max_players; ++i) if (!clients[static_cast<size_t>(i)].active) { slot = i; break; }
-            if (slot < 0) { refuse(Refusal::Full); return; }
-            while (leaves_queued > 0) tell_one(); // whoever had this place before has left for the scripts too
+            bool untold = false;
+            for (int i = 0; i < cfg.max_players && slot < 0; ++i) {
+                if (clients[static_cast<size_t>(i)].active) continue;
+                if (leaves_queued > 0 && std::any_of(events.begin(), events.end(), [&](const Event& e) { return std::string_view(e.name) == "leave" && e.args[0].i == i; })) { untold = true; continue; }
+                slot = i;
+            }
+            if (slot < 0) { if (!untold) refuse(Refusal::Full); return; } // (it asks again in a moment)
             Client& c = clients[static_cast<size_t>(slot)];
             c = Client{};
             c.active = true; c.addr = from; c.nonce = m.nonce; c.name = m.name; c.ident = ident;
@@ -1736,7 +1757,10 @@ struct Server::Impl final : ScriptApi {
         // Fired from where the shooter is: its newest state, give or take how far it moves in a
         // packet's time (the moment it saw, above, is for its targets: it was moving since).
         Vec3 from;
-        const float slack = 5.0f + c.b.vel.length() * 0.15f;
+        // (How fast that is, is taken from where it has been, not from what it says.)
+        Vec3 was;
+        const float moved = position_at(c, now > 250'000 ? now - 250'000 : 0, was) ? (c.b.pos - was).length() * 4.0f : 0.0f;
+        const float slack = 5.0f + std::min(moved, c.b.vel.length()) * 0.15f;
         if ((m.origin - c.b.pos).length2() > slack * slack && (!position_at(c, t, from) || (m.origin - from).length2() > 25.0f)) { stats.violations++; return; }
         stats.shots++;
         c.shot_us = now;
@@ -1772,7 +1796,7 @@ struct Server::Impl final : ScriptApi {
         if (best < 0) return;
         // (To half a metre short of the body: it may lean on a wall.)
         const float near_m = range * best_s - 0.5f;
-        strike(best, slot, cfg.hit_damage, false, m.origin, m.origin + dir * std::max(near_m, 0.0f), now);
+        strike(best, slot, cfg.hit_damage, false, (m.origin - c.b.pos).length2() > 4.0f ? c.b.pos + Vec3{0, 0, 0.6f} : m.origin, m.origin + dir * std::max(near_m, 0.0f), now);
     }
 
     // ---- walls --------------------------------------------------------------------
@@ -1847,7 +1871,6 @@ struct Server::Impl final : ScriptApi {
     void on_saw(Client& c, int slot, Reader& r, uint64_t now) {
         SawMsg m;
         if (!decode(m, r) || !mine(c, m.token)) { stats.bad_packets++; return; }
-        if (!within_rate(c, now)) return;
         for (size_t i = 0; i < doubts.size(); ++i) {
             Doubt& d = doubts[i];
             if (d.id != m.id) continue;
@@ -1867,7 +1890,7 @@ struct Server::Impl final : ScriptApi {
         const Client& c = clients[static_cast<size_t>(d.slot)];
         const Client& v = clients[static_cast<size_t>(d.victim)];
         // (Meanwhile either may have left, or the one who was hit died, or moved to another world.)
-        if (!c.active || c.token != d.slot_token || !v.active || v.token != d.victim_token || v.life != d.life || v.epoch != d.epoch || v.dead || v.transit || shielded(v, now)) return true;
+        if (!c.active || c.token != d.slot_token || !v.active || v.token != d.victim_token || v.life != d.life || v.epoch != d.epoch || v.dead || v.transit) return true;
         stats.hits++;
         hurt(d.victim, d.slot, d.amount, now);
         return true;
@@ -2246,7 +2269,8 @@ struct Server::Impl final : ScriptApi {
     // A client's new posture or car switches can change at most ten times a second.
     // Paint, breakage and health are descriptions; change them at most four times a second.
     static void take_details(Body& b, const Detail& d, VehicleLook look, Meta& meta, bool have, bool new_car, bool dead, uint64_t now) {
-        if (dead) { b.detail = {}; meta.look = {}; return; }
+        if (dead && !meta.model2) { b.detail = {}; meta.look = {}; return; }
+        if (dead) { b.detail = car_only(have ? d : b.detail); meta.look = have && look.known ? look : b.meta.look; return; }
         if (new_car) {
             b.detail.known = b.detail.on = b.detail.open = 0;
             b.detail.tilt_pitch = b.detail.tilt_roll = 0; b.detail.steer = 0;
@@ -2266,18 +2290,20 @@ struct Server::Impl final : ScriptApi {
         c.left_sid = c.car_sid; c.left_model = c.car_model; c.left_body = c.b; c.left_world = c.place_world; c.left_until_us = now + 5'000'000;
         c.car_sid = kNoLink; c.car_model = 0;
     }
-    // The car a passenger says it is in, if it can be: of a player at the wheel, or one that stands.
+    // The car a passenger says it is in, if it can be: of a player at the wheel, or one that stands, or of some game's street or mission.
     uint16_t ride_in(const Client& c, int slot, uint16_t said, uint64_t model, Vec3 pos) const {
         if (!is_entity(said)) return kNoLink;
         const int32_t at = by_sid[said];
         if (at <= -2) {
             const int d = -(at + 2);
             const Client& driver = clients[static_cast<size_t>(d)];
-            return d != slot && driver.active && driver.car_sid == said && driver.car_model == model && !driver.transit && driver.world == c.world && near(driver.b.pos, pos, 30.0f) ? said : kNoLink;
+            if (d == slot || !driver.active) return kNoLink;
+            if (driver.left_sid == said) return driver.left_model == model && driver.left_world == c.world && near(driver.left_body.pos, pos, 30.0f) ? said : kNoLink;
+            return driver.car_sid == said && driver.car_model == model && !driver.transit && driver.world == c.world && near(driver.b.pos, pos, 30.0f) ? said : kNoLink;
         }
         if (at < 0) return kNoLink;
         const Owned& e = owned[static_cast<size_t>(at)];
-        return k_at(static_cast<size_t>(at)) == kParkedK && e.b.meta.model == model && world_at(static_cast<size_t>(at)) == c.world && near(e.b.pos, pos, 30.0f) ? said : kNoLink;
+        return e.active && e.b.meta.kind == Kind::Vehicle && e.b.meta.model == model && world_at(static_cast<size_t>(at)) == c.world && near(e.b.pos, pos, 30.0f) ? said : kNoLink;
     }
     // The car a player on foot says it is getting into: anyone's, if it is close by. Its game
     // does not know the ids of its own street: those it says by their index.
@@ -2357,8 +2383,8 @@ struct Server::Impl final : ScriptApi {
                     if (os != slot) { o.parked_taken = true; o.parked_taken_gen = kAnyGen; o.parked_taken_model = model; o.parked_taken_until_us = now + 3'000'000; }
                     c.car_sid = said;
                 }
-            } else if (at >= 0 && k_at(static_cast<size_t>(at)) < kMissionK0 && owner_at(static_cast<size_t>(at)) >= 0) {
-                // A street car of some game, shown here: this player took it (pulled its driver out,
+            } else if (at >= 0 && k_at(static_cast<size_t>(at)) < kParkedK && owner_at(static_cast<size_t>(at)) >= 0) {
+                // A street car of some game (or its mission's), shown here: this player took it (pulled its driver out,
                 // or got into one that stood). It goes on as this player's car, under its id.
                 const size_t ix = static_cast<size_t>(at);
                 const Owned& e = owned[ix];
@@ -2371,6 +2397,7 @@ struct Server::Impl final : ScriptApi {
                 if (e.active && e.b.meta.kind == Kind::Vehicle && e.b.meta.model == model && (os == slot || (world_at(static_cast<size_t>(at)) == c.world && near(e.b.pos, m.pos, 30.0f) && may_take(said, slot, now)))) {
                     if (os >= 0 && os != slot) { Client& o = clients[static_cast<size_t>(os)]; o.parked_taken = true; o.parked_taken_gen = e.cgen; }
                     if (os != slot) { handed_to(said, slot, now); stats.car_handovers++; }
+                    if (os == slot) c.k_not_before[kParkedK] = now;
                     remove_at(static_cast<size_t>(at), now, true); // nobody is told it is gone: it goes on as this player's car
                     c.car_sid = said;
                 }
@@ -2394,7 +2421,8 @@ struct Server::Impl final : ScriptApi {
             // An explicit claim is for that car only. A refused claim can be repeated, without
             // making another car on every packet. Only a new car of its own game needs an id.
             if ((said != kNoLink && !gone) || c.dead || (m.flags & kFlagDead)) return;
-            c.car_sid = alloc_sid();
+            if (said == kNoLink) c.car_sid = back_to(c, model, m.pos, now);
+            if (c.car_sid == kNoLink) c.car_sid = alloc_sid();
         }
         if (c.car_sid == kNoLink) return;
         by_sid[c.car_sid] = held_by(slot);
@@ -2558,7 +2586,7 @@ struct Server::Impl final : ScriptApi {
                 if (c.parked_taken) { if (in.gen == c.parked_taken_gen) continue; c.parked_taken = false; }
             }
             if (m.sample_time < c.k_not_before[in.k]) { stats.stale_owner++; continue; } // from before that index changed hands
-            if (!parked && !actor) { // a street car another player drove off in: its old entry is not heard
+            if (!parked) { // a street or mission car another player drove off in: its old entry is not heard
                 Client::Taken& t = c.taken[in.k];
                 if (t.on && t.gen == in.gen) { t.seen_us = now; continue; }
                 t.on = false; // the index is something else now
@@ -2568,7 +2596,8 @@ struct Server::Impl final : ScriptApi {
             if (fresh) {
                 // The car a player has just stepped out of keeps the id it had while driven.
                 const bool same_car = parked && c.left_sid != kNoLink && c.left_model == in.model;
-                const uint16_t sid = same_car ? c.left_sid : alloc_sid();
+                const uint16_t back = parked && !same_car ? back_to(c, in.model, in.pos, now) : kNoLink;
+                const uint16_t sid = same_car ? c.left_sid : back != kNoLink ? back : alloc_sid();
                 if (sid == kNoLink) continue;
                 if (same_car) c.left_sid = kNoLink;
                 if (e.active) remove_at(idx, now);

@@ -102,6 +102,7 @@ struct SimClient {
     uint64_t next_fire_us = 0, next_npc_us = 0, next_extra_us = 0;
     uint64_t shots = 0, hits = 0;
     unsigned throws = 0;
+    uint64_t ends_seen = 0; // --busy: things of others it was told went off
     std::vector<Agent> npcs;
     std::vector<uint8_t> npc_gen;
     // --carjack: the car this client's street offers, and the one this player is taking.
@@ -243,6 +244,7 @@ int main(int argc, char** argv) {
             raw->out.push({t + static_cast<uint64_t>(raw->up_us + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(d, d + n)});
         });
         raw->core->set_hit_hook([raw](uint16_t shooter, uint16_t) { if (shooter == raw->core->id()) raw->hits++; });
+        raw->core->set_shot_hook([raw](const Shot& x, uint64_t) { if (x.kind == ShotKind::Exploded && x.shooter != raw->core->id()) raw->ends_seen++; });
         raw->was_connected = false;
     };
     if (a.carjack) a.npcs = std::min(a.npcs, kMissionK0 - 1);
@@ -256,6 +258,7 @@ int main(int argc, char** argv) {
     Hist rejoin(0.001, 10000);                          // seconds from asking to join again to being in
     Hist clock_err(0.00001, 10000);                     // seconds: a client's idea of server time against the truth
     Hist handover(0.001, 5000);                         // seconds from getting into a street car to the server giving it
+    Hist late_by(0.0001, 5000);                         // seconds each step of this generator came late, while measuring
     double clock_sum = 0;                               // and which way it is off, seconds
     uint64_t corrections = 0, handover_failed = 0;      // players drawn over half a metre from where their next sample put them
     uint64_t handover_beaten = 0;                       // two reached for one car and the other got it: as it should be
@@ -326,11 +329,13 @@ int main(int argc, char** argv) {
         if (now >= end) break;
         if (now < next_step) { std::this_thread::sleep_for(std::chrono::microseconds(next_step - now)); now = now_us(); }
         if (now - next_step > 1000) late_steps++;
+        if (measuring) late_by.add(static_cast<double>(now - std::min(now, next_step)) * 1e-6);
         steps++;
         next_step += step_us;
         if (now > next_step + 20 * step_us) { // a stall: the steps it jumped over are late steps too, not one
             const uint64_t skipped = (now - next_step) / step_us;
             late_steps += skipped; steps += skipped;
+            if (measuring) for (uint64_t i = 0; i < skipped; ++i) late_by.add(static_cast<double>(skipped - i) * static_cast<double>(step_us) * 1e-6);
             next_step = now;
         }
         if (!measuring && now >= measuring_from) rss_start = rss_mb();
@@ -373,7 +378,13 @@ int main(int argc, char** argv) {
                     n.speed += std::clamp(n.cruise - n.speed, -8.0f * ndt, 8.0f * ndt);
                     n.pos = n.pos + n.vel() * ndt;
                 }
-            if (now < c.connect_at_us) continue;
+            auto flush = [&] {
+                while (!c.out.empty() && c.out.top().at <= now) {
+                    c.sock.send(c.out.top().data.data(), c.out.top().data.size(), server_addr);
+                    c.out.pop();
+                }
+            };
+            if (now < c.connect_at_us) { flush(); continue; } // (it has left: its goodbye still goes out)
             uint64_t local = c.local(now);
             c.core->update(local);
             Addr from;
@@ -494,10 +505,7 @@ int main(int argc, char** argv) {
                 c.was_connected = true; // counted once
                 rejoin_failed++;
             }
-            while (!c.out.empty() && c.out.top().at <= now) {
-                c.sock.send(c.out.top().data.data(), c.out.top().data.size(), server_addr);
-                c.out.pop();
-            }
+            flush();
         }
 
         if (measuring) { // what a client draws against the truth right now: each about 60 times a second, a sixteenth of them every step (all in one step would make that step late)
@@ -627,7 +635,7 @@ int main(int argc, char** argv) {
         std::printf("leave and rejoin    %llu times, back in after ms p50 %.0f  p99 %.0f, %llu not back within 5 s\n", static_cast<unsigned long long>(churns),
                     rejoin.pct(0.5) * 1e3, rejoin.pct(0.99) * 1e3, static_cast<unsigned long long>(rejoin_failed));
     std::printf("memory              %.1f MB at the start of the measurement, %.1f MB at the end (%+.1f MB), server and all clients\n", rss_start, rss_end, rss_end - rss_start);
-    std::printf("load generator      %.2f%% of steps late\n", late_pct);
+    std::printf("load generator      %.2f%% of steps over 1 ms late; while measuring %.1f ms late at p99, %.1f ms at p99.9\n", late_pct, late_by.pct(0.99) * 1e3, late_by.pct(0.999) * 1e3);
     const double coverage = pairs ? 100.0 * static_cast<double>(pairs - stale_pairs - missing_pairs) / static_cast<double>(pairs) : 0.0;
     std::printf("coverage            %.2f%% of %llu in-range looks drawn fresh; %llu stale (no update for 1 s), %llu not shown at all\n", coverage,
                 static_cast<unsigned long long>(pairs), static_cast<unsigned long long>(stale_pairs), static_cast<unsigned long long>(missing_pairs));
@@ -650,11 +658,20 @@ int main(int argc, char** argv) {
     bool walkers = false, drivers = false;
     for (const Agent& g : agents) (g.driver ? drivers : walkers) = true;
     constexpr uint64_t kMinSamples = 200;
-    bool gen_ok = a.clients >= 2 && late_pct < 1.0 && connected + rejoining == a.clients && rejoin_failed == 0;
+    // What counts is how late, not how often: a step a few ms late makes what is measured that much
+    // older, and no more; the numbers mean something as long as that is small against the round trip.
+    bool gen_ok = a.clients >= 2 && late_by.n && late_by.pct(0.99) <= 0.003 && late_by.pct(0.999) <= 0.010 && connected + rejoining == a.clients && rejoin_failed == 0;
     bool tick_ok = !server || (!ticks.empty() && tp(0.99) <= 8.0 && over_pct <= 1.0);
     bool cover_ok = pairs >= kMinSamples && coverage >= 99.0;
     bool walk_ok = !walkers || (err_walk.n >= kMinSamples && err_walk.pct(0.95) <= 0.15);
     bool drive_ok = !drivers || (err_drive.n >= kMinSamples && err_drive.pct(0.95) <= 0.50);
+    // What was asked for must have happened: shots judged and most of them hits, other games' street seen, thrown things heard of.
+    const double hit_pct = shots_sent ? 100.0 * static_cast<double>(shot_hits) / static_cast<double>(shots_sent) : 0.0;
+    uint64_t ends_seen = 0;
+    for (const auto& c : clients) ends_seen += c->ends_seen;
+    const bool shots_ok = a.shooters_pct <= 0 || (shots_sent >= 20 && hit_pct >= 80.0);
+    const bool street_ok = a.npcs <= 0 || (err_npc.n >= kMinSamples && err_npc.pct(0.95) <= 0.30);
+    const bool busy_ok = !a.busy || ends_seen > 0;
     bool hand_ok = true;
     if (a.carjack) { // none tried is not "none failed"
         const uint64_t tried = handover.n + handover_failed;
@@ -664,7 +681,9 @@ int main(int argc, char** argv) {
                     hand_ok ? "pass" : "FAIL", tried < 20 ? " (too few players near each other: --scenario crowd, more clients, or longer)" : "");
     }
     std::printf("targets: generator %s, tick p99<=8ms %s, coverage>=99%% %s, on-foot p95<=15cm %s, driving p95<=50cm %s\n", gen_ok ? "ok" : "INVALID RUN",
-                tick_ok ? "pass" : "FAIL", cover_ok ? "pass" : "FAIL", walk_ok ? (walkers ? "pass" : "n/a") : "FAIL", drive_ok ? (drivers ? "pass" : "n/a") : "FAIL");
+                !server ? "n/a" : tick_ok ? "pass" : "FAIL", cover_ok ? "pass" : "FAIL", walk_ok ? (walkers ? "pass" : "n/a") : "FAIL", drive_ok ? (drivers ? "pass" : "n/a") : "FAIL");
+    std::printf("targets: shots hit>=80%% %s, street p95<=30cm %s, thrown things heard of %s\n", a.shooters_pct <= 0 ? "n/a" : shots_ok ? "pass" : "FAIL", a.npcs <= 0 ? "n/a" : street_ok ? "pass" : "FAIL",
+                !a.busy ? "n/a" : busy_ok ? "pass" : "FAIL");
 
     if (!a.out.empty()) {
         if (FILE* f = std::fopen(a.out.c_str(), "w")) {
@@ -684,5 +703,5 @@ int main(int argc, char** argv) {
         }
     }
     // 3: the load generator fell behind, the numbers mean nothing. 4: they mean something and a target was missed.
-    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok && hand_ok ? 0 : 4;
+    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok && hand_ok && shots_ok && street_ok && busy_ok ? 0 : 4;
 }

@@ -648,7 +648,7 @@ Entity car_by_sid(uint16_t sid) {
     if (!mp::is_entity(sid)) return {};
     if (sid == g_own.sid && g_own.e.valid()) return g_own.e;
     if (sid == g_core->my_car() && g_last_car.valid()) return g_last_car; // ours, in its first second
-    if (auto it = g_puppets.find(sid); it != g_puppets.end() && it->second.stands) return it->second.body;
+    if (auto it = g_puppets.find(sid); it != g_puppets.end() && (it->second.stands || g_core->replicas()[sid].meta.kind == mp::Kind::Vehicle)) return it->second.body;
     for (const auto& [id, pu] : g_puppets) if (!mp::is_entity(id) && pu.car_sid == sid) return pu.car;
     return {};
 }
@@ -2464,10 +2464,10 @@ void frame() {
         auto street_car = [&](uint16_t id) {
             if (id >= cars.size() || !cars[id].valid || !cars[id].has_meta) return false;
             const mp::Meta& m = cars[id].meta;
-            return m.kind == mp::Kind::Vehicle && m.owner != mp::kNoLink && !mp::is_mission(m) && !mp::is_parked(m);
+            return m.kind == mp::Kind::Vehicle && m.owner != mp::kNoLink && !mp::is_parked(m); // (of its mission too)
         };
         for (const auto& [id, pu] : g_puppets) {
-            if (mp::is_entity(id) ? pu.body == my_car && (pu.stands || (at_wheel && street_car(id))) : pu.car == my_car) { (mp::is_entity(id) ? held : host) = id; break; }
+            if (mp::is_entity(id) ? pu.body == my_car && (pu.stands || street_car(id)) : pu.car == my_car) { (mp::is_entity(id) ? held : host) = id; break; }
         }
         if (auto it = std::find_if(g_loose.begin(), g_loose.end(), [&](const auto& l) { return l.second.e == my_car; }); it != g_loose.end()) {
             if (at_wheel) held = it->first; // let go a moment ago, and we are at its wheel: ours, once the server agrees
@@ -2587,7 +2587,7 @@ void frame() {
             meta.car = seat >= -1 && seat <= 14 ? sid_of(native::GET_VEHICLE_PED_IS_ENTERING(me)) : mp::kNoLink;
             if (meta.car != mp::kNoLink) meta.seat = static_cast<uint8_t>(seat + 1);
         }
-        if (g_cfg.vehicles && g_cfg.vehicle_details && !me_dead && my_car.valid() && meta.seat == 0 &&
+        if (g_cfg.vehicles && g_cfg.vehicle_details && my_car.valid() && meta.seat == 0 &&
             native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me) {
             if (my_car != g_sample_car || now >= g_next_car_detail_us) {
                 g_car_detail = {}; g_car_look = {};

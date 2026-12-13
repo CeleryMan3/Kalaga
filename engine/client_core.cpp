@@ -729,6 +729,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         if (!decode(records[i], r) || static_cast<uint64_t>(records[i].age_ms) * 1000 > h.server_time) return;
     if (r.left()) return;
     last_snap_seq_ = h.seq;
+    if ((h.you & kYouAuthority) && !authority_) say_owned_again();
     authority_ = (h.you & kYouAuthority) != 0;
     host_ = (h.you & kYouHost) != 0;
     if (have_health_ && life_ != h.life) player_detail_ = {};
@@ -744,7 +745,8 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         if (using_.tries) { const int mark = using_.m.mark; using_.tries = 0; if (on_use_) on_use_(mark, UseEnd::NotNow); }
         const std::vector<uint16_t> shown = live_;
         for (uint16_t id : shown) { if (is_entity(id)) clear_replica(id, true); else hide_replica(id); }
-        harmed_.clear(); pending_harm_.clear();
+        pending_harm_.clear(); // (harmed_ stays: ids are the whole session's, and the server goes on counting from our last sum)
+        say_owned_again();
         drop_signals(kNoLink);
         std::erase_if(asks_, [](const auto& a) { return signal_key(a.first); }); // what we signalled and nobody took was of there too
     }
@@ -768,12 +770,15 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         int64_t rtt = static_cast<int64_t>(now - h.echo_client_time) - static_cast<int64_t>(h.hold_us);
         if (rtt >= 0) {
             int64_t off = static_cast<int64_t>(h.server_time) + rtt / 2 - static_cast<int64_t>(now);
+            const bool again = clock_n_ && now == clock_at_;
+            if (again) --clock_n_;
+            clock_at_ = now;
             clock_[clock_n_++ % 16] = {rtt, off};
             int n = std::min(clock_n_, 16);
             ClockSample best = clock_[0];
             for (int i = 1; i < n; ++i) if (clock_[i].rtt < best.rtt) best = clock_[i];
             if (!clock_ready_) { offset_us_ = best.offset; clock_ready_ = true; }
-            else offset_us_ += (best.offset - offset_us_) / 8; // slew: time never jumps
+            else if (!again) offset_us_ += (best.offset - offset_us_) / 8; // slew: time never jumps
             rtt_ms_ = rtt_ms_ == 0 ? static_cast<float>(rtt) / 1000.0f : rtt_ms_ * 0.9f + static_cast<float>(rtt) / 10000.0f;
         }
     }
@@ -830,7 +835,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         if (e.has_meta) { rep.meta = e.meta; rep.has_meta = true; }
         if (!ent && e.has_meta && (e.flags & kFlagVehicle) && e.meta.seat == 0) driven(e.meta.car);
         if (e.has_detail) rep.detail = e.detail;
-        if (e.flags & kFlagDead) rep.detail = {};
+        if (e.flags & kFlagDead) rep.detail = car_only(rep.detail);
         if (!(e.flags & kFlagVehicle)) {
             rep.detail.known = rep.detail.on = rep.detail.open = 0; rep.detail.tilt_pitch = rep.detail.tilt_roll = 0; rep.detail.steer = 0;
             if (rep.meta.kind != Kind::Ped) rep.meta.look = {}; // (a ped's look is its health)
