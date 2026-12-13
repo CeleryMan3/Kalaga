@@ -171,4 +171,17 @@ inline Fate fate(bool can_see, uint64_t blast_us /* when one was first seen ther
 // How far from the last place it was seen at it may have gone off: it flew on until the frame it went.
 inline float blast_reach(float speed, float since_s) { return std::clamp(3.0f + speed * since_s, 4.0f, 12.0f); }
 
+// How a ped that moves at `speed` m/s walks: 1 walks, 2 runs, 3 sprints; `was` how it does now
+// (so it does not change back and forth on the line between two), `said` its own game's word (0:
+// none). This game has nothing in between: told 1.5 it walks, 2.5 it sprints (measured in game
+// 2026-12-13: 1.7, 5.5 and 6.4 m/s).
+inline int gait(float speed, int was, int said) {
+    if (!(speed >= 0.3f)) return 0;
+    if (said) return said;
+    if (was <= 0) return speed > 6.2f ? 3 : speed > 2.9f ? 2 : speed > 0.6f ? 1 : 0;
+    if (was == 1) return speed > 2.9f ? 2 : 1;
+    if (was == 2) return speed > 6.2f ? 3 : speed < 2.3f ? 1 : 2;
+    return speed < 5.4f ? 2 : 3;
+}
+
 } // namespace vmp

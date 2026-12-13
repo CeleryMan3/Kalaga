@@ -64,6 +64,7 @@ struct Settings {
     bool time_scale = true, harden_puppets = true, check_models = true;
     float frame_budget_ms = 4.0f;
     bool trace = false;
+    bool probe = false;
     float street_radius = 90.0f;
 } g_cfg;
 
@@ -102,7 +103,7 @@ struct Thrown {
     uint8_t pid = 0;
     uint32_t weapon = 0;
     mp::Vec3 pos, vel, sent;
-    uint64_t at_us = 0, sent_us = 0;
+    uint64_t from_us = 0, at_us = 0, sent_us = 0;
     uint64_t gone_us = 0, blast_us = 0; // when it was gone; when an explosion was first seen where it is (0: none)
 };
 std::array<Thrown, 8> g_thrown;
@@ -124,6 +125,8 @@ struct Can {
     bool wreck = false, fire = false, wreck_show = false, steer = false;
     // protocol 14
     bool boarding = false, engine = false;
+    // protocol 15
+    bool visible = false, ray = false;
 } g_can;
 EngineUnit g_engine_unit;
 uint32_t g_natives_seen = 0;    // natives_generation() when g_can was last filled in
@@ -131,6 +134,8 @@ bool g_loading_disbelieved = false; // the game's "loading" answer made no sense
 bool g_kinds_trusted = false;   // the game's ped/vehicle model answers made sense for our own model
 // What a frame of ours costs, smoothed, and how far out another game's street is shown:
 // drawn in when frames cost more than frame_budget_ms, let out again when they cost less.
+float g_draw_ms = 0; // the names and lines drawn over the picture, apart from the rest
+uint32_t g_frames = 0; // since the last status line
 float g_frame_ms = 0, g_frame_max_ms = 0, g_show_radius = 400.0f;
 uint64_t g_next_budget_us = 0, g_next_away_us = 0, g_blast_us = 0, g_bullet_us = 0;
 mp::Vec3 g_blast_pos;
@@ -167,6 +172,7 @@ struct Puppet {
     uint16_t board_sid = mp::kNoLink; // players on foot: the car they were last seen getting into
     uint64_t enter_us = 0, leave_us = 0; // when it was sent walking into, or out of, a car (as the game animates it)
     float task_heading = 0;
+    uint64_t seen_us = 0; // when it was last checked that the game draws it
     float off = 0; // how far it has been from where it should be, summed: past a point it is put there outright
     int steer = -128; // a car: the wheel angle last set (degrees; -128 none yet)
 };
@@ -352,7 +358,8 @@ void load_settings() {
                   "# harden_puppets: the peds shown for other players do not flee.\nharden_puppets=1\n"
                   "# check_models: a model the game does not know is not asked for.\ncheck_models=1\n"
                   "# frame_budget_ms: when this plugin's part of a frame costs more, another game's street is shown less far out.\nframe_budget_ms=4\n"
-                  "# trace: write vicemp-trace.csv: five times a second, where each player and thing near you should be, where it is,\n# its seat, and why it is not there yet. For finding faults; it grows by some MB an hour and stops at 100 MB.\ntrace=0\n", f);
+                  "# trace: write vicemp-trace.csv: five times a second, where each player and thing near you should be, where it is,\n# its seat, and why it is not there yet. For finding faults; it grows by some MB an hour and stops at 100 MB.\ntrace=0\n"
+                  "# probe: once, a minute of measuring with a ped in front of you (how it walks, what a ray hits), into vicemp.log.\nprobe=0\n", f);
             fclose(f);
         }
         return;
@@ -409,6 +416,7 @@ void load_settings() {
         else if (k == "check_models") g_cfg.check_models = v != "0";
         else if (k == "frame_budget_ms") g_cfg.frame_budget_ms = std::clamp(static_cast<float>(atof(v.c_str())), 0.5f, 50.0f);
         else if (k == "trace") g_cfg.trace = v == "1";
+        else if (k == "probe") g_cfg.probe = v == "1";
         else if (k == "use_key" && !v.empty()) {
             const int key = v.size() == 1 ? toupper(static_cast<unsigned char>(v[0])) : static_cast<int>(strtol(v.c_str(), nullptr, 0));
             if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || (key >= VK_F1 && key <= VK_F12)) g_cfg.use_key = key;
@@ -791,7 +799,6 @@ void spawn_finish(uint64_t now) {
     g_spawning = -1;
     release_model(g_spawning_model); // made (or refused): what was made holds its model itself
     if (st < 0) { g_spawn_retry_us = now + 1'000'000; if (id >= 0) spawn_failed(static_cast<uint16_t>(id), g_spawning_model, now); return; }
-    proven(g_spawning_part == Part::Car || (g_spawning_part == Part::Body && id >= 0 && makes_vehicle(static_cast<uint16_t>(id), Part::Body)) ? mp::kAbleCars : mp::kAblePeds);
     if (id >= 0) g_spawn_fail.erase(static_cast<uint16_t>(id));
     const auto key = static_cast<uint16_t>(id);
     auto it = id >= 0 ? g_puppets.find(key) : g_puppets.end();
@@ -819,6 +826,7 @@ void spawn_finish(uint64_t now) {
     // (A ped the server keeps, put there by a script, is nobody's to hurt.)
     const bool npc = g_cfg.npc_damage && g_spawning_part == Part::Body && owned && r.meta.kind == mp::Kind::Ped && r.meta.owner != mp::kNoLink;
     if (!npc) native::SET_ENTITY_INVINCIBLE(e, 1);
+    if (g_can.visible) native::SET_ENTITY_VISIBLE(e, true);
     if (g_cfg.harden_puppets && g_can.flee && (g_spawning_part == Part::Driver || (g_spawning_part == Part::Body && !vehicle))) native::SET_PED_FLEE_ATTRIBUTES(e, 0, false); // a ped: it stays where its own game has it
     if (g_spawning_part == Part::Car) { delete_entity(pu.car); pu.car = e; pu.car_model = g_spawning_model; pu.seated = false; pu.details_car = {}; pu.tilted = false; native::SET_VEHICLE_ENGINE_ON(e); }
     else if (g_spawning_part == Part::Driver) { delete_entity(pu.driver); pu.driver = e; native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_INTO_VEHICLE(e, pu.body, -1); }
@@ -838,10 +846,24 @@ void spawn_finish(uint64_t now) {
     }
 }
 
-// A ped on foot: placed where the replica is drawn each frame, and, while it moves, kept on a
-// walk task aimed far ahead so the game plays its gait (a ped that is only placed slides on its
-// idle pose). The task is given again when the gait or the direction changes, or after 0.7 s.
 mp::Vec3 vec(Vector3 v);
+// The game makes things undrawn, and may hide one again: looked at once a second. Only what is
+// drawn is said to work (mp::kAbleNames).
+void keep_drawn(Puppet& pu, bool is_car, uint64_t now) {
+    if (!g_can.visible || now - pu.seen_us < 1'000'000) return;
+    const bool first = !pu.seen_us;
+    pu.seen_us = now;
+    auto drawn = [&](Entity e, uint32_t able) {
+        if (!e.valid() || e == g_my_car || !native::DOES_ENTITY_EXIST(e)) return;
+        if (native::IS_ENTITY_VISIBLE(e)) { if (able) proven(able); return; }
+        native::SET_ENTITY_VISIBLE(e, true);
+        static int said = 0;
+        if (!first && said < 20) { said++; log("the game had hidden a thing of another player's: shown again"); }
+    };
+    drawn(pu.body, is_car ? mp::kAbleCars : mp::kAblePeds);
+    drawn(pu.car, mp::kAbleCars);
+    drawn(pu.driver, 0);
+}
 // Steers `e` towards `at` by its velocity and leaves the game's physics running; false when
 // it is too far off for that (or has been a little off for too long) and must be put there.
 bool steer(Entity e, Puppet& pu, mp::Vec3 at, mp::Vec3 v, float gain, float most, const mp::Replica& r) {
@@ -856,18 +878,15 @@ bool steer(Entity e, Puppet& pu, mp::Vec3 at, mp::Vec3 v, float gain, float most
     return true;
 }
 
+// A ped on foot is put where it should be every frame, with its tasks kept, and is on a walk task
+// aimed far ahead, so the game plays its gait: measured in game (probe.hpp), that keeps it within
+// some centimetres at the right gait, where steering it by the walk alone leaves it up to 4 m off
+// (the animation is what moves a ped here, and knows three speeds; a velocity does nothing). The
+// task is given again when the gait or the direction changes, or after 0.7 s.
 void drive_on_foot(Puppet& pu, const mp::Replica& r, mp::Vec3 at, float heading, uint64_t now, bool fresh) {
-    mp::Vec3 v = fresh ? r.sample.vel : mp::Vec3{};
-    float speed = std::sqrt(v.x * v.x + v.y * v.y);
-    int pace = pu.pace;
-    const int said = g_cfg.gait ? r.detail.move & mp::kMoveGait : 0; // its own game's word for how it moves
-    if (!g_cfg.walk) pace = 0;
-    else if (speed < 0.3f) pace = 0;
-    else if (said) pace = said;
-    else if (pace == 0) pace = speed > 0.6f ? 1 : 0;
-    else if (pace == 1) pace = speed > 2.9f ? 2 : 1;
-    else if (pace == 2) pace = speed > 6.2f ? 3 : speed < 2.3f ? 1 : 2;
-    else pace = speed < 5.4f ? 2 : 3;
+    const mp::Vec3 v = fresh ? r.sample.vel : mp::Vec3{};
+    const float speed = std::sqrt(v.x * v.x + v.y * v.y);
+    const int pace = g_cfg.walk ? gait(speed, pu.pace, g_cfg.gait ? r.detail.move & mp::kMoveGait : 0) : 0;
     if (pace == 0) {
         if (pu.pace != 0) native::CLEAR_PED_TASKS(pu.body);
         // Standing where it should: left alone, so the game plays its idle and it does not twitch.
@@ -878,19 +897,16 @@ void drive_on_foot(Puppet& pu, const mp::Replica& r, mp::Vec3 at, float heading,
         }
         if (!there || std::fabs(mp::wrap_angle(native::GET_ENTITY_HEADING(pu.body) - heading)) > 0.05f) native::SET_ENTITY_HEADING(pu.body, heading);
     } else {
-        float along = heading_along(v.x, v.y);
+        const float along = heading_along(v.x, v.y);
         if (pace != pu.pace || now - pu.task_us > 700'000 || std::fabs(mp::wrap_angle(along - pu.task_heading)) > 0.25f) {
-            native::TASK_GO_STRAIGHT_TO_COORD(pu.body, at.x + v.x / speed * 25.0f, at.y + v.y / speed * 25.0f, at.z, static_cast<float>(pace), 20000);
+            native::GoStraight g{};
+            g.x = at.x + v.x / speed * 25.0f; g.y = at.y + v.y / speed * 25.0f; g.z = at.z;
+            g.blend = static_cast<float>(pace); g.timeout_ms = 20000; g.heading = along;
+            native::TASK_GO_STRAIGHT_TO_COORD(pu.body, g);
             pu.task_us = now; pu.task_heading = along;
         }
-        if (g_cfg.smooth_peds && fresh && steer(pu.body, pu, at, v, 5.0f, 3.0f, r)) {
-            const float turn = mp::wrap_angle(heading - native::GET_ENTITY_HEADING(pu.body)); // eased: half the way each frame
-            if (std::fabs(turn) > 0.02f) native::SET_ENTITY_HEADING(pu.body, heading - turn * 0.5f);
-        } else {
-            native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at), true); // keeps the task
-            native::SET_ENTITY_VELOCITY(pu.body, v3(v));
-            native::SET_ENTITY_HEADING(pu.body, heading);
-        }
+        native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at), true); // keeps the task
+        native::SET_ENTITY_HEADING(pu.body, heading);
     }
     pu.pace = pace;
 }
@@ -928,9 +944,10 @@ void place_vehicle(Entity car, const mp::Replica& r, mp::Vec3 at, float heading,
 mp::Vec3 vec(Vector3 v) { return {v.x, v.y, v.z}; }
 
 // How far a bullet from `from` along `dir` gets before the world stops it, as far as this
-// game can tell: the line of sight from the shooter to points along the ray, halved nine
-// times (to about half a metre in 300). 0: this build has no such query.
-float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
+// game can tell: a ray against the map and what is on it (cars, peds, things; not plants and water).
+// Without rays, the line of sight from the shooter to points along the way, halved nine times
+// (to about half a metre in 300). 0: this build has neither.
+float sight_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
     if (!g_can_los_coord) return 0;
     const float far_m = 300.0f;
     if (native::CLEAR_LOS(me, v3(from + dir * far_m))) return far_m;
@@ -940,6 +957,33 @@ float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
         if (native::CLEAR_LOS(me, v3(from + dir * mid))) open = mid; else shut = mid;
     }
     return std::max(shut, 0.5f);
+}
+constexpr int kRayMap = 1, kRayBullet = 31; // what a ray asks about: the map alone, which is the same in every game; all that stops a bullet
+float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
+    if (g_can.ray) {
+        bool hit = false;
+        Vector3 at{};
+        if (native::RAY(v3(from), v3(from + dir * 300.0f), kRayBullet, me, hit, at)) {
+            const float d = hit ? (vec(at) - from).length() : 300.0f;
+            if (std::isfinite(d)) return std::clamp(d, 0.5f, 300.0f);
+        }
+    }
+    return sight_reach(me, from, dir);
+}
+
+// What the server asks of us (mp::LookMsg): is a wall of the map between two points? Someone who
+// stands is hidden only if head, middle and feet are.
+mp::Sight look(Entity me, const mp::LookMsg& m) {
+    if (!g_can.ray) return mp::Sight::Unknown;
+    for (float up : {0.0f, 0.6f, -0.6f}) {
+        bool hit = false;
+        Vector3 at{};
+        if (!native::RAY(v3(m.from), v3(m.to + mp::Vec3{0, 0, up}), kRayMap, me, hit, at)) return mp::Sight::Unknown;
+        if (!hit) { proven(mp::kAbleRays); return mp::Sight::Open; }
+        if (!m.body) break;
+    }
+    proven(mp::kAbleRays);
+    return mp::Sight::Wall;
 }
 
 mp::Vec3 aim_direction(Entity ped, bool local) {
@@ -1384,6 +1428,8 @@ void do_effects(uint64_t now) {
 // so the place it is last seen at is the place it went off at. That it is gone does not say that
 // it went off (a grenade can sink or be cleared away): the game is asked whether something
 // explodes there.
+mp::Vec3 g_late_pos;
+uint64_t g_late_us = 0;
 void watch_thrown(Entity me, uint64_t now) {
     const Entity latest = native::GET_PROJECTILE_LAUNCHED_BY_PED(me);
     if (latest.valid() && native::DOES_ENTITY_EXIST(latest)) {
@@ -1396,7 +1442,7 @@ void watch_thrown(Entity me, uint64_t now) {
         if (!known && place) {
             if (++g_next_pid == 0) ++g_next_pid;
             *place = Thrown{};
-            place->e = latest; place->pid = g_next_pid; place->weapon = native::GET_CURRENT_PED_WEAPON(me);
+            place->from_us = now; place->e = latest; place->pid = g_next_pid; place->weapon = native::GET_CURRENT_PED_WEAPON(me);
         }
     }
     for (Thrown& t : g_thrown) {
@@ -1420,9 +1466,15 @@ void watch_thrown(Entity me, uint64_t now) {
         if (end == Fate::Watch) continue;
         if (end == Fate::Exploded) { g_blast_us = now; g_blast_pos = t.pos; } // what it hurts in the next moments, it hurt
         static int said = 0;
-        if (said < 20) { said++; log("a thing we threw %s", end == Fate::Exploded ? "went off" : end == Fate::Ended ? "is gone, and did not go off" : "is gone: whether it went off is not known"); }
+        if (said < 20) { said++; log("a thing we threw %s", end == Fate::Exploded ? "went off" : end == Fate::Ended ? "is gone, and did not go off" : "is gone: whether it went off is not known");
+            log("  it was seen for %.1f s, last %.0f ms before it went, at %.1f m/s, %.1f m from us", static_cast<float>(t.at_us - t.from_us) * 1e-6f, static_cast<float>(t.gone_us - t.at_us) * 1e-3f, t.vel.length(), (t.pos - vec(native::GET_ENTITY_COORDS(me))).length()); }
+        if (end == Fate::Ended && g_cfg.trace) { g_late_pos = t.pos; g_late_us = now; } // (does one come later than we look?)
         g_core->send_projectile(t.pid, end == Fate::Exploded ? mp::ShotKind::Exploded : end == Fate::Ended ? mp::ShotKind::Ended : mp::ShotKind::Lost, 0, t.weapon, t.pos, {});
         t = Thrown{};
+    }
+    if (g_late_us && g_can.blast) {
+        if (native::IS_EXPLOSION_IN_SPHERE(-1, v3(g_late_pos), 25.0f)) { log("  an explosion there after all, %.0f ms later (within 25 m)", static_cast<float>(now - g_late_us) * 1e-3f); g_late_us = 0; }
+        else if (now - g_late_us > 5'000'000) { log("  no explosion within 25 m of there in 5 s"); g_late_us = 0; }
     }
     if (now < g_next_projectile_us) return;
     for (size_t i = 0; i < g_thrown.size(); ++i) {
@@ -1592,7 +1644,9 @@ void new_session(uint64_t now) {
     for (Mine& m : g_mine) m = Mine{};
 }
 
+bool is_probe(Entity e);
 bool is_ours(Entity e) {
+    if (is_probe(e)) return true;
     for (const auto& [id, pu] : g_puppets)
         if (e == pu.body || e == pu.car || e == pu.driver) return true;
     for (const auto& [sid, l] : g_loose)
@@ -1835,16 +1889,16 @@ mp::Ready readiness() {
     put(q.on, kAbleCars | kAbleSeats | kAbleEnterExit | kAbleSteering, s.vehicles);
     put(q.on, kAbleWalk, s.walk); put(q.on, kAblePostures, s.ped_states);
     put(q.on, kAbleCarDetails | kAbleWrecks, s.vehicle_details);
-    put(q.on, kAbleShots, s.shots); put(q.on, kAbleSight, s.shots); put(q.on, kAbleBullets, s.real_bullets); put(q.on, kAbleExplosions, s.explosions); put(q.on, kAbleThrown, s.visible_shots);
+    put(q.on, kAbleShots, s.shots); put(q.on, kAbleSight, s.shots); put(q.on, kAbleRays, true); put(q.on, kAbleBullets, s.real_bullets); put(q.on, kAbleExplosions, s.explosions); put(q.on, kAbleThrown, s.visible_shots);
     put(q.on, kAbleChat, s.chat); put(q.on, kAbleControls, s.chat && s.chat_focus); put(q.on, kAbleTags, s.name_tags);
     put(q.on, kAbleStreet, s.street); put(q.on, kAbleMissions, s.missions); put(q.on, kAbleWorld, s.world);
 
     const bool entities = has({native::kEntityExists, native::kDeleteEntity, 0x6C660BB25792A0F9ull, 0x53E25C7ADC65CCAEull});
-    put(q.can, kAblePeds, can_spawn(false) && entities); put(q.can, kAbleCars, can_spawn(true) && entities);
+    put(q.can, kAblePeds, can_spawn(false) && entities && g_can.visible); put(q.can, kAbleCars, can_spawn(true) && entities && g_can.visible);
     put(q.can, kAbleSeats, has({0x61E3F9C208A4F29Dull})); put(q.can, kAbleEnterExit, g_can.enter && g_can.leave);
-    put(q.can, kAbleWalk, has({0xB0E190742894A84Bull})); put(q.can, kAblePostures, g_can.jump && g_can.climb && g_can.fall && g_can.task_jump && g_can.task_climb);
+    put(q.can, kAbleWalk, has({native::kGoStraight})); put(q.can, kAblePostures, g_can.jump && g_can.climb && g_can.fall && g_can.task_jump && g_can.task_climb);
     put(q.can, kAbleCarDetails, g_can.tyres && g_can.windows); put(q.can, kAbleSteering, g_can.steer); put(q.can, kAbleWrecks, g_can.wreck && g_can.fire && g_can.wreck_show);
-    put(q.can, kAbleShots, has({0x32F80E5ECB9E97D7ull})); put(q.can, kAbleSight, g_can_los || g_can_los_coord); put(q.can, kAbleBullets, g_can.bullet); put(q.can, kAbleExplosions, g_can.explode);
+    put(q.can, kAbleShots, has({0x32F80E5ECB9E97D7ull})); put(q.can, kAbleSight, g_can_los || g_can_los_coord); put(q.can, kAbleRays, g_can.ray); put(q.can, kAbleBullets, g_can.bullet); put(q.can, kAbleExplosions, g_can.explode);
     put(q.can, kAbleThrown, g_can_track_projectile); put(q.can, kAbleChat, true); put(q.can, kAbleControls, g_can.control); put(q.can, kAbleTags, g_can_project);
     put(q.can, kAbleStreet, g_can.parked && g_can.ambient); put(q.can, kAbleMissions, has({0xB24B442EEC7E6F09ull})); put(q.can, kAbleWorld, has({0x01F6A4A5A6E8B0E5ull}));
     put(q.can, kAbleLoading, g_can.loading || g_can.switching || g_can.faded);
@@ -1905,6 +1959,7 @@ void probe_natives() {
     g_can.steer = native_exists(native::kSteerBias);
     g_can.boarding = native_exists(native::kCarEntering) && native_exists(native::kSeatEntering);
     g_can.engine = native_exists(native::kEngineHealth) && native_exists(native::kSetEngineHealth);
+    g_can.visible = native_exists(native::kVisible) && native_exists(native::kSetVisible); g_can.ray = native_exists(native::kRay) && native_exists(native::kRayResult);
     g_can.enter = native_exists(native::kEnterVehicle); g_can.leave = native_exists(native::kLeaveVehicle);
     g_can.player_dead = native_exists(native::kPlayerDead) && native_exists(native::kPlayerIndex);
     g_can.teleport = native_exists(native::kTeleportActive); g_can.faded = native_exists(native::kScreenFadedOut);
@@ -1913,6 +1968,7 @@ void probe_natives() {
 // Everything this plugin changed in the game, put back: the controls, the weather, the mission
 // flag, trains, boats and police, what it made for the others. (Not the connection.) Each is a
 // step of its own, what the player needs most first: one that faults does not stop the rest.
+void delete_probe();
 void undo_controls() { // given back even in a cutscene: nobody is left to do it later
     if (g_control_off && g_can.control)
         for (int i = 0, before; i < 3; ++i) { // (the one thing the player cannot do without: asked again if it faults)
@@ -1939,6 +1995,7 @@ void undo_world() {
     }
 }
 void undo_puppets() {
+    delete_probe();
     if (g_spawning >= 0) g_spawning = -2; // a creation still running: what comes out is deleted
     while (!g_puppets.empty()) remove_puppet(g_puppets.begin()->first);
     for (auto& [sid, l] : g_loose) delete_entity(l.e); // (not the car we sit in: delete_entity leaves it)
@@ -2006,6 +2063,8 @@ DWORD WINAPI keepalive(LPVOID) {
     }
     return 0;
 }
+
+#include "probe.hpp"
 
 // Where everything shown should be against where this game has it. The sums go to the status
 // line; with trace=1 each one is a line of vicemp-trace.csv, stamped with the server's clock, so
@@ -2551,6 +2610,7 @@ void frame() {
         }
         if (!pu.body.valid()) { want(id, Part::Body, model, at, h, now); continue; }
         (ent ? street : players)++;
+        keep_drawn(pu, is_car, now);
         if (is_car) {
             if (!(pu.body == my_car)) apply_vehicle(pu, pu.body, r, now);
             if (parked && pu.body == my_car) continue; // we sit in it: it is not pulled back to where it stood
@@ -2769,10 +2829,15 @@ void frame() {
         }
         g_use_down = down;
     }
+    g_core->answer_looks(now, 12, [&](const mp::LookMsg& m) { return look(me, m); });
     if (now >= g_next_ready_us) report_ready(now);
     trace_puppets(pos, now);
+    if (g_cfg.probe) probe_frame(me, pos, now);
     const uint64_t worked_us = mp::now_us() - now; // before the drawing: its cost is the screen's size, not the street's
+    const uint64_t drawing_us = mp::now_us();
     draw_scene(me, pos, now);
+    g_draw_ms += (static_cast<float>(mp::now_us() - drawing_us) * 1e-3f - g_draw_ms) * 0.05f;
+    ++g_frames;
     // What all this cost the game's frame, smoothed. Over the budget: street life is shown
     // less far; well under it: further again.
     {
@@ -2788,6 +2853,9 @@ void frame() {
         }
     }
     if (now - g_last_status_us > 10'000'000) {
+        const double secs = g_last_status_us ? static_cast<double>(now - g_last_status_us) * 1e-6 : 0.0;
+        if (secs > 0 && secs < 30) log("status: %.1f frames a second; names over the picture %.2f ms of a frame, and %.2f ms on a thread of their own", g_frames / secs, static_cast<double>(g_draw_ms), g_overlay.show_us() * 1e-3);
+        g_frames = 0;
         g_last_status_us = now;
         log("status: our part of a frame %.2f ms (worst %.1f), street life shown to %.0f m, %d spawns set aside, world %u%s", static_cast<double>(g_frame_ms), static_cast<double>(g_frame_max_ms),
             static_cast<double>(g_show_radius), spawn_stalled(), g_core->world(), away ? ", away" : "");

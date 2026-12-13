@@ -1167,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 14);
+    CHECK(kProtocol == 15);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -2015,7 +2015,7 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 14);
+    static_assert(kProtocol == 15);
     pkt[2] = 13; // the build before this one: its states are laid out differently, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -3556,6 +3556,14 @@ struct Party {
         bool said = true, held = false;
         std::vector<std::vector<uint8_t>> waiting;
         std::vector<Shot> shots;
+        std::function<Sight(const LookMsg&)> eyes; // what its game says of walls (none: it is asked in vain)
+        int looked = 0;
+        void has_game(std::function<Sight(const LookMsg&)> e) {
+            Ready q;
+            q.kind = ClientKind::Game; q.build = 1; q.on = q.can = kAbleAll;
+            core->report_ready(q);
+            eyes = std::move(e);
+        }
     };
     ServerConfig sc;
     std::unique_ptr<Server> server;
@@ -3601,6 +3609,7 @@ struct Party {
                 for (int k; (k = x->sock.recv(buf, sizeof buf, from)) >= 0;) x->waiting.emplace_back(buf, buf + k);
                 if (!x->held) { for (const auto& b : x->waiting) x->core->on_packet(b.data(), b.size(), now); x->waiting.clear(); }
                 x->core->update(now);
+                if (x->eyes) x->core->answer_looks(now, 12, [&](const LookMsg& m) { ++x->looked; return x->eyes(m); });
                 if (!x->said) continue;
                 x->core->send_state(now, x->pos, {}, 0, x->flags, x->meta, x->detail);
                 if (lists && !(x->flags & kFlagAway)) x->core->send_entities(now, x->list.data(), static_cast<int>(x->list.size()));
@@ -4446,6 +4455,110 @@ static void test_harm_waits_for_room() {
     CHECK(g.finish().harm_held > 0);
 }
 
+// How a ped walks: its own game's word, or its speed, without wavering between two.
+static void test_gait() {
+    CHECK(vmp::gait(0, 2, 2) == 0 && vmp::gait(0.1f, 1, 0) == 0 && vmp::gait(1.7f, 0, 0) == 1 && vmp::gait(5.5f, 0, 0) == 2 && vmp::gait(6.5f, 0, 0) == 3);
+    CHECK(vmp::gait(5.5f, 1, 1) == 1 && vmp::gait(1.7f, 0, 3) == 3); // as it is said
+    CHECK(vmp::gait(2.6f, 1, 0) == 1 && vmp::gait(2.6f, 2, 0) == 2 && vmp::gait(5.8f, 2, 0) == 2 && vmp::gait(5.8f, 3, 0) == 3);
+    CHECK(vmp::gait(std::nanf(""), 1, 0) == 0);
+}
+
+// A wall between two players is known to the games of others near them: they are asked.
+static void test_walls() {
+    const auto wall = [](const LookMsg&) { return Sight::Wall; };
+    const auto open = [](const LookMsg&) { return Sight::Open; };
+    const auto unknown = [](const LookMsg&) { return Sight::Unknown; };
+    {
+        Party g(5, [](ServerConfig& c) { c.regen_per_s = 0; });
+        for (int i = 0; i < 5; ++i) g[i].has_game(wall);
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0};
+        for (int i = 2; i < 5; ++i) g[i].pos = {5, static_cast<float>(i) * 3, 0};
+        g.run(400);
+        LookMsg last;
+        g[2].eyes = [&](const LookMsg& m) { last = m; return Sight::Wall; };
+        const auto shoot = [&](int ms = 250) { const int had = g.c(1).health(); g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 300); g.run(ms); return had - g.c(1).health(); };
+        CHECK(shoot() == 0 && g[2].looked == 1 && g[3].looked == 1 && g[4].looked == 1); // all say: a wall
+        CHECK(g[0].looked == 0 && g[1].looked == 0); // those with a side are not asked
+        CHECK(!last.body && near_to(last.from, {0, 0, 0}) && last.to.x > 8.5f && last.to.x < 9.6f);
+        g[3].eyes = open;
+        CHECK(shoot() == 0); // two against one
+        g[4].eyes = open;
+        CHECK(shoot() == 20);
+        g[3].eyes = unknown; g[4].eyes = unknown; // their map is not loaded there: the one who knows decides
+        CHECK(shoot() == 0);
+        g[2].eyes = unknown;
+        CHECK(shoot() == 20);
+        g[2].eyes = wall; g[3].eyes = wall; g[4].eyes = wall;
+        for (int i = 2; i < 5; ++i) g[i].looked = 0;
+        for (int i = 2; i < 5; ++i) { // the first thing said after it was asked is lost, and the answer with it
+            ClientCore& c = g.c(i);
+            g[i].eyes = [&c](const LookMsg&) { c.lose_next(3); return Sight::Wall; };
+        }
+        CHECK(shoot(400) == 0 && g[2].looked == 1 && g[3].looked == 1 && g[4].looked == 1); // asked again, it says the same without looking twice
+        for (int i = 2; i < 5; ++i) g[i].eyes = {};
+        CHECK(shoot(60) == 0 && shoot(600) == 40); // no answer: after a moment the shooter is believed (the first shot's too)
+        for (int i = 2; i < 5; ++i) { g[i].pos = {5, 500, 0}; g[i].flags = kFlagTeleport; }
+        g.run(100);
+        for (int i = 2; i < 5; ++i) g[i].flags = 0;
+        for (int i = 2; i < 5; ++i) { g[i].looked = 0; g[i].eyes = wall; }
+        g.run(300);
+        CHECK(shoot() == 20 && g[2].looked == 0); // nobody near enough to know
+        const ServerStats& st = g.finish();
+        CHECK(st.walls_asked == 8 && st.walls_stopped == 4 && st.walls_unseen == 3 && st.hits == 5);
+    }
+    { // a blast: with nobody else there, the thrower's own game is asked
+        Party g(2, [](ServerConfig& c) { c.regen_per_s = 0; });
+        g[0].has_game(wall); g[1].has_game(open);
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0};
+        g.run(400);
+        const auto blast = [&](uint8_t pid) {
+            const int had = g.c(1).health();
+            g.c(0).send_projectile(pid, ShotKind::Flying, 0, 0x77, {7, 0, 0}, {1, 0, 0}); g.run(100);
+            g.c(0).send_projectile(pid, ShotKind::Exploded, 0, 0x77, {9, 0, 0}, {}); g.run(500);
+            return had - g.c(1).health();
+        };
+        bool body = false;
+        g[0].eyes = [&](const LookMsg& m) { body = m.body; return Sight::Wall; };
+        CHECK(blast(1) == 0 && body && g[0].looked == 1 && g[1].looked == 0);
+        g[0].eyes = open;
+        CHECK(blast(2) > 30);
+    }
+    { // a server that does not ask
+        Party g(3, [](ServerConfig& c) { c.walls = false; });
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0}; g[2].pos = {5, 5, 0};
+        g[2].has_game(wall);
+        g.run(400);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 300);
+        g.run(250);
+        CHECK(g.c(1).health() == 80 && g[2].looked == 0);
+    }
+    LookMsg m{7, {1, 2, 3}, {4, 5, 6}, true}, mb;
+    uint8_t b[64];
+    size_t n = encode(m, b, sizeof b);
+    Reader r(b, n); Msg t{};
+    CHECK(parse_header(r, t) && t == Msg::Look && decode(mb, r) && mb.id == 7 && mb.body && near_to(mb.from, m.from) && near_to(mb.to, m.to));
+    m.to.x = 1e9f; n = encode(m, b, sizeof b);
+    Reader far(b, n);
+    CHECK(parse_header(far, t) && !decode(mb, far));
+}
+
+// A client without a game has no street to show: a game near it has it, whoever came first.
+static void test_street_needs_a_game() {
+    Party g(2);
+    Ready bot;
+    bot.kind = ClientKind::Headless;
+    g.run(300);
+    const int first = g.c(0).id() < g.c(1).id() ? 0 : 1, second = 1 - first;
+    CHECK(g.c(first).authority() && !g.c(second).authority());
+    g.c(first).report_ready(bot);
+    g[second].has_game({});
+    g.run(700);
+    CHECK(!g.c(first).authority() && g.c(second).authority());
+    g[first].pos = {600, 0, 0}; g[first].flags = kFlagTeleport;
+    g.run(700);
+    CHECK(g.c(first).authority() && g.c(second).authority()); // alone there, it keeps what it had: bots can fill a street for a test
+}
+
 // Getting into a car is shown from its first step: which car, which seat.
 static void test_boarding() {
     Party g(2);
@@ -4585,6 +4698,9 @@ int main() {
     test_seats_of_the_car();
     test_harm_waits_for_room();
     test_boarding();
+    test_walls();
+    test_street_needs_a_game();
+    test_gait();
     test_engine_health();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

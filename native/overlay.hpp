@@ -53,6 +53,7 @@ public:
             if (bitmap_) DeleteObject(bitmap_);
             bitmap_ = next;
             width_ = r.right; height_ = r.bottom;
+            used_ = {}; // (a new bitmap is black)
             SetBkMode(dc_, TRANSPARENT);
             SelectObject(dc_, GetStockObject(DEFAULT_GUI_FONT));
         }
@@ -71,6 +72,10 @@ public:
         TextOutW(dc_, px + 1, py + 1, line.data(), n);
         SetTextColor(dc_, RGB(255, 255, 255));
         TextOutW(dc_, px, py, line.data(), n);
+        SIZE is{};
+        GetTextExtentPoint32W(dc_, line.data(), n, &is);
+        const int left = center ? px - is.cx / 2 : px;
+        touch(left - 2, py - 1, left + is.cx + 3, py + is.cy + 2);
     }
 
     void line(float x, float y, float to_x, float to_y, COLORREF colour) {
@@ -78,14 +83,21 @@ public:
         SelectObject(dc_, GetStockObject(DC_PEN));
         SetDCPenColor(dc_, colour);
         const float w = static_cast<float>(width_), h = static_cast<float>(height_);
-        MoveToEx(dc_, static_cast<int>(x * w), static_cast<int>(y * h), nullptr);
-        LineTo(dc_, static_cast<int>(to_x * w), static_cast<int>(to_y * h));
+        const int x0 = static_cast<int>(x * w), y0 = static_cast<int>(y * h), x1 = static_cast<int>(to_x * w), y1 = static_cast<int>(to_y * h);
+        MoveToEx(dc_, x0, y0, nullptr);
+        LineTo(dc_, x1, y1);
+        touch(std::min(x0, x1) - 1, std::min(y0, y1) - 1, std::max(x0, x1) + 2, std::max(y0, y1) + 2);
     }
 
     void end() {
         if (!locked_) return;
         const bool drawn = drawn_;
-        show_at_ = at_; show_size_ = SIZE{width_, height_};
+        // Only the part that was drawn on is shown: the whole screen at every frame cost more
+        // than everything else this plugin does.
+        RECT part = used_;
+        part.left = std::clamp<LONG>(part.left, 0, width_ - 1); part.top = std::clamp<LONG>(part.top, 0, height_ - 1);
+        part.right = std::clamp<LONG>(part.right, part.left + 1, width_); part.bottom = std::clamp<LONG>(part.bottom, part.top + 1, height_);
+        if (drawn) { from_ = POINT{part.left, part.top}; show_at_ = POINT{at_.x + part.left, at_.y + part.top}; show_size_ = SIZE{part.right - part.left, part.bottom - part.top}; }
         unlock();
         if (!drawn) { hide(); return; }
         drawn_at_.store(GetTickCount64());
@@ -95,13 +107,22 @@ public:
 
     // A frame that stopped half-way (it faulted): what it drew is not shown, the bitmap is free again.
     void cancel() { unlock(); }
+    uint32_t show_us() const { return show_us_.load(); } // what showing the last picture took, on its own thread
 
     void hide() { if (thread_ && shown_.load()) { want_.store(2); SetEvent(wake_); } }
 
 private:
     void start_drawing() {
-        if (!drawn_) PatBlt(dc_, 0, 0, width_, height_, BLACKNESS);
+        if (!drawn_) { // what the last picture left is wiped
+            if (used_.right > used_.left) PatBlt(dc_, used_.left, used_.top, used_.right - used_.left, used_.bottom - used_.top, BLACKNESS);
+            used_ = {};
+        }
         drawn_ = true;
+    }
+    void touch(int l, int t, int r, int b) {
+        if (used_.right <= used_.left) { used_ = RECT{l, t, r, b}; return; }
+        used_.left = std::min<LONG>(used_.left, l); used_.top = std::min<LONG>(used_.top, t);
+        used_.right = std::max<LONG>(used_.right, r); used_.bottom = std::max<LONG>(used_.bottom, b);
     }
     void unlock() { if (locked_) { locked_ = false; mu_.unlock(); } }
 
@@ -120,8 +141,12 @@ private:
                 bool ok;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    POINT source{};
+                    POINT source = from_;
+                    LARGE_INTEGER f, t0, t1;
+                    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
                     ok = dc_ && UpdateLayeredWindow(window_, nullptr, &show_at_, &show_size_, dc_, &source, RGB(0, 0, 0), nullptr, ULW_COLORKEY);
+                    QueryPerformanceCounter(&t1);
+                    show_us_.store(static_cast<uint32_t>((t1.QuadPart - t0.QuadPart) * 1'000'000 / f.QuadPart));
                 }
                 if (ok && !shown_.load()) {
                     SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -146,7 +171,8 @@ private:
     std::atomic<int> want_{0}; // 1: show what was drawn, 2: hide
     std::atomic<bool> shown_{false};
     std::atomic<uint64_t> drawn_at_{0}; // when the frame thread last finished a picture (GetTickCount64)
-    POINT show_at_{};
+    std::atomic<uint32_t> show_us_{0};
+    POINT show_at_{}, from_{};
     SIZE show_size_{};
     bool locked_ = false;
 
@@ -156,6 +182,7 @@ private:
     POINT at_{};
     int width_ = 0, height_ = 0;
     bool drawn_ = false;
+    RECT used_{}; // the part of the bitmap the last picture is on
 };
 
 } // namespace vmp

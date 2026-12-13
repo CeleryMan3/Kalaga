@@ -166,6 +166,11 @@ public:
     // use hook. False: not sent (no such mark, or the press before it has no answer yet).
     bool send_use(int mark);
 
+    // The server asks this game whether a wall stands between two points (messages.hpp: LookMsg).
+    // Once a frame: `look` says what is seen, for at most `most` of them; the answers go out.
+    // (Not a hook: packets also come in while the game runs no frames, and cannot be asked.)
+    void answer_looks(uint64_t local_now_us, int most, const std::function<Sight(const LookMsg&)>& look);
+
     bool connected() const { return state_ == St::Active; }
     bool rejected() const { return state_ == St::Rejected; }
     Refusal refusal() const { return refusal_; }            // once rejected(): why,
@@ -231,6 +236,8 @@ private:
     void on_snapshot(Reader& r, uint64_t now, uint64_t ctr);
     void on_reliable(Reader& r, uint64_t ctr);
     void on_answer(Reader& r);
+    void on_look(Reader& r, uint64_t now);
+    void send_saw(uint32_t id, Sight saw);
     uint32_t tok() const { return wire_token(token_, epoch_); } // what our messages carry
     void drop_signals(uint16_t from);
     bool over_a_second_old(const std::string& stamp) const;     // a combat event's `name`: when it happened
@@ -278,6 +285,10 @@ private:
     struct Using { UseMsg m; int tries = 0; uint64_t sent_us = 0; } using_; // tries: left to go (0: nothing is asked)
     struct Ending { ProjectileMsg m; int tries = 0; uint64_t sent_us = 0; };
     std::vector<Ending> endings_; // projectiles that ended, the server not having answered yet
+    struct Asked { LookMsg m; uint64_t us = 0; };
+    std::vector<Asked> looks_;                   // asked, and not looked at yet
+    struct Seen { uint32_t id = 0; Sight saw = Sight::Unknown; } seen_[32]; // the last answers: a question said again gets the same one
+    uint32_t seen_n_ = 0;
     ReadyMsg ready_;
     int ready_tries_ = 0;
     uint64_t ready_sent_us_ = 0;

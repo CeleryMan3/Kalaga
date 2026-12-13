@@ -4,11 +4,12 @@
 //                  [--open-port] [--check-router] [--close-port]
 //                  [--world FILE] [--ban-file FILE] [--script FILE.lua]... [--hit-damage N] [--respawn-ms N] [--max-street N]
 //                  [--blast-damage N] [--blast-radius METRES] [--car-minutes N]
-//                  [--host-grace S] [--script-ms N]
+//                  [--host-grace S] [--script-ms N] [--walls 0|1]
 // --max-street: how many street pedestrians and vehicles one player's game may share (40; about 24 for a full 100-player server).
 // --car-minutes: how long a car stays where it stands after its owner has left the server (10; 0: it goes with its owner).
 // --kbps: the most one player is sent (the default suits a full server; 67 is the least that works at 60 Hz).
 // --host-grace: how many seconds a host may be away (a loading screen) before another takes over (20).
+// --walls 0: do not ask other players' games whether a wall stopped a shot or a blast (1: asked).
 // --script-ms: how long scripts may run in one tick (4); what is left over waits for the next.
 // --open-port asks the home router to forward the port (NAT-PMP or UPnP) for as long as the
 // server runs, and prints the address friends connect to. --check-router only looks.
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
         else if (arg("--blast-radius")) good = real(0, 100, cfg.blast_radius);
         else if (arg("--respawn-ms")) good = whole(0, 600'000, cfg.respawn_ms);
         else if (arg("--host-grace")) good = whole(0, 3600, cfg.host_grace_s);
+        else if (arg("--walls")) { int on = 1; good = whole(0, 1, on); cfg.walls = on != 0; }
         else if (arg("--script-ms")) good = whole(1, 100, cfg.script_budget_ms);
         else if (arg("--max-street")) good = whole(0, 1000, cfg.max_street);
         else if (arg("--car-minutes")) { long m = 0; good = whole(0, 24 * 60, m); cfg.orphan_car_s = static_cast<int>(m) * 60; }

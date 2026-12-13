@@ -175,11 +175,38 @@ inline void TASK_LEAVE_VEHICLE(Entity ped, Entity car) { invoke<void>(kLeaveVehi
 constexpr uint64_t kPlayerDead = 0x98670C68D163C034ull, kTeleportActive = 0x787C014AF7A11514ull, kScreenFadedOut = 0x20D007B80AB8D37Full;
 inline bool IS_PLAYER_TELEPORT_ACTIVE() { return flag(kTeleportActive); }
 inline bool IS_SCREEN_FADED_OUT() { return flag(kScreenFadedOut); }
-// Walking: the only way this build animates a ped's legs is a task that moves it.
-// blend: 1 walks, 2 runs, 3 sprints.
-inline void TASK_GO_STRAIGHT_TO_COORD(Entity ped, float x, float y, float z, float blend, int time_ms) {
-    invoke<void>(0xB0E190742894A84Bull, ped, x, y, z, blend, time_ms, 0, 0, 0.5f, 0.5f, 0);
+// Walking: the only way this build animates a ped's legs is a task that moves it, and while it is
+// on its feet that animation is also what moves it (a velocity it is given is overwritten in the
+// next frame). blend: 1 walks, 2 runs, 3 sprints.
+// The ped is followed by ONE struct of 80 bytes passed by value, its fields packed (VISE's audit
+// of 1.0.2.1), not by a cell for each argument: given so, the timeout was read as 0, and the game
+// drops a task with no time without a word (seen in game 2026-12-13: nobody walked).
+constexpr uint64_t kGoStraight = 0xB0E190742894A84Bull;
+#pragma pack(push, 4)
+struct GoStraight {
+    float x, y, z, pad0;
+    float blend;
+    int32_t timeout_ms;     // -1 or more than 0
+    uint8_t stop_at_end, pad1[3];
+    float slide;            // within this of the place it slides onto it
+    float heading;          // to face at the end, radians
+    uint64_t look_at[2];    // an entity; none
+    uint8_t pad2[12];
+    float look[4];
+};
+#pragma pack(pop)
+static_assert(sizeof(GoStraight) == 0x50);
+inline void TASK_GO_STRAIGHT_TO_COORD(Entity ped, const GoStraight& to) {
+    uint64_t cells[12];
+    std::memcpy(cells, &ped, 16);
+    std::memcpy(cells + 2, &to, sizeof to);
+    call(kGoStraight, cells, 12);
 }
+// What this game makes is not drawn until a script shows it (Kerosene; here 2026-12-13: a test
+// player walked beside ours for minutes, and nobody saw it).
+constexpr uint64_t kVisible = 0x805BFB3500369134ull, kSetVisible = 0x37B27ED0E86B4B03ull;
+inline bool IS_ENTITY_VISIBLE(Entity e) { return flag(kVisible, e); }
+inline void SET_ENTITY_VISIBLE(Entity e, bool on) { invoke<void>(kSetVisible, e, on ? 1 : 0); }
 inline void CLEAR_PED_TASKS(Entity ped) { invoke<void>(0xE9500D321E10C3EDull, ped, 0, 0); }
 inline void SET_PED_KEEP_TASK(Entity ped, int on) { invoke<void>(0xF043FD1068E2C789ull, ped, on); }
 // Vehicles.
@@ -235,6 +262,19 @@ inline bool WORLD_TO_SCREEN(Vector3 at, float& x, float& y) {
 constexpr uint64_t kLosEntity = 0xD2DC5E5303200848ull, kLosCoord = 0x394591B3F36240B7ull;
 inline bool CLEAR_LOS(Entity from, Entity to) { return flag(kLosEntity, from, to, 0, 0); }
 inline bool CLEAR_LOS(Entity from, Vector3 to) { return flag(kLosCoord, from, to, 0, 0); }
+// What a straight line through the world hits first, answered at once. Checked in game by
+// Kerosene (its impact effects): status 2 when there is an answer; `flags` what counts (1: the
+// map), -1 everything; 7: through glass and what only blocks sight.
+constexpr uint64_t kRay = 0x5CE1AA79C886F927ull, kRayResult = 0xAEF704E212175383ull;
+inline bool RAY(Vector3 from, Vector3 to, int flags, Entity ignore, bool& hit, Vector3& at) {
+    const int h = invoke<int>(kRay, from, to, flags, ignore, 7);
+    alignas(16) uint64_t struck[2] = {}, end[2] = {}, normal[2] = {}, what[2] = {};
+    const auto p = [](uint64_t* x) { return reinterpret_cast<uint64_t>(x); };
+    if (invoke<uint32_t>(kRayResult, h, p(struck), p(end), p(normal), p(what), 0) != 2) return false;
+    hit = (struck[0] & 0xFF) != 0;
+    std::memcpy(&at, end, sizeof at);
+    return true;
+}
 // Vehicle details. Inferred from ViceHook and the 1.0.2.1 vehicle handler audit.
 // Body health is 0..1 in this game; the headlight group is the low beams.
 inline bool ENGINE_RUNNING(Entity v) { return flag(0xD33613CFE552CF8Aull, v); }

@@ -55,6 +55,10 @@ struct ServerConfig {
     // to nothing at blast_radius metres (0: explosions are only shown).
     int blast_damage = 60;
     float blast_radius = 6.0f;
+    // Before a shot or a blast costs health, the games of up to three others who stand within
+    // witness_m of it are asked whether a wall is in the way. (The server has no map.)
+    bool walls = true;
+    float witness_m = 120.0f;
     int respawn_ms = 5000;
     int regen_per_s = 2;
     int regen_after_ms = 10000;
@@ -86,6 +90,7 @@ struct ServerStats {
     uint64_t interest_early = 0; // looks at something beyond the radius because it is closing in
     uint64_t save_tick_us = 0;  // what handing the last save to the saver cost the tick
     uint64_t seats_contested = 0; // states of a passenger in a seat another one has
+    uint64_t walls_asked = 0, walls_stopped = 0, walls_unseen = 0; // hits others' games were asked about; those a wall stopped; those nobody answered for in time
     uint64_t harm_held = 0; // harm that waited for room in its owner's queue
     uint64_t harm_merged = 0, car_handovers = 0, vars_refused = 0; // harm reports folded into one per ped per tick; street cars taken over; host variables refused
     uint64_t stale_epoch = 0;  // messages of a world their sender had been moved out of

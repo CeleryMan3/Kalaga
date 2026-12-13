@@ -60,6 +60,10 @@
 // which seat, it is getting into. A variable a game signals says whose it is and of which world.
 // A vehicle's engine health travels beside its body's.
 //
+// Protocol 15: the server has no map, the games have. Before a shot or a blast costs a player
+// health, it asks the games of others who stand there whether a wall is in the way: S->C Look,
+// C->S Saw.
+//
 // Sealed client messages carry the player's slot in clear after the header, so the
 // server finds the session by slot, not by address: a client whose address changes
 // (a NAT rebinding, Wi-Fi to mobile) just carries on.
@@ -76,15 +80,15 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 14;
+constexpr uint8_t kProtocol = 15;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
 constexpr size_t kMaxText = 120; // a line of text from the server, or a world variable's value
 constexpr size_t kHelloSize = 64; // padded so the Challenge reply is never larger than the request
 
-enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission, Use, Ready, Answer };
-constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Answer);
+enum class Msg : uint8_t { Hello = 1, Challenge, Connect, Welcome, State, Snapshot, Reliable, Disconnect, Reject, Fire, Entities, PathCheck, PathReply, SetVar, Harm, Shots, Chat, Projectile, Mission, Use, Ready, Answer, Look, Saw };
+constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Saw);
 // Hit: `other` shot `player`, whose health is now `value`. Text: a line for the player to read.
 // Var: the world variable `name` is now `text` (the time of day, the weather, whatever a script keeps).
 // Harm (to the owner only): the ped at the owner's index `player` was hurt in another player's game
@@ -340,15 +344,21 @@ struct UseMsg { uint32_t token = 0, seq = 0; uint16_t mark = 0, gen = 0; };
 // 1: not taken) that this client said as number `seq`.
 enum class Answered : uint8_t { Use = 1, Projectile = 2 };
 struct AnswerMsg { Answered what = Answered::Use; uint32_t seq = 0; uint8_t result = 0; };
+// S->C Look: is there a wall between `from` and `to`, in this client's game? `body`: `to` is the
+// middle of someone standing: a wall only if it hides the head and the feet too. Said again until
+// the Saw with its number comes, or until it is too late; the same number gets the same answer.
+struct LookMsg { uint32_t id = 0; Vec3 from, to; bool body = false; };
+enum class Sight : uint8_t { Unknown = 0, Open = 1, Wall = 2 };
+struct SawMsg { uint32_t token = 0, id = 0; Sight saw = Sight::Unknown; };
 // What a client's game can do (Ready). A bit each, named by kAbleNames.
 enum : uint32_t {
     kAblePeds = 1u << 0, kAbleCars = 1u << 1, kAbleSeats = 1u << 2, kAbleEnterExit = 1u << 3, kAbleWalk = 1u << 4, kAblePostures = 1u << 5,
     kAbleCarDetails = 1u << 6, kAbleSteering = 1u << 7, kAbleWrecks = 1u << 8, kAbleShots = 1u << 9, kAbleBullets = 1u << 10, kAbleExplosions = 1u << 11,
     kAbleThrown = 1u << 12, kAbleSight = 1u << 13, kAbleChat = 1u << 14, kAbleControls = 1u << 15, kAbleTags = 1u << 16, kAbleStreet = 1u << 17,
-    kAbleMissions = 1u << 18, kAbleWorld = 1u << 19, kAbleLoading = 1u << 20,
+    kAbleMissions = 1u << 18, kAbleWorld = 1u << 19, kAbleLoading = 1u << 20, kAbleRays = 1u << 21,
 };
 constexpr const char* kAbleNames[] = {"players", "cars", "seats", "enter-exit", "walk", "postures", "car-details", "steering", "wrecks", "shots", "bullets",
-                                      "explosions", "thrown", "sight", "chat", "controls", "tags", "street", "missions", "world", "loading"};
+                                      "explosions", "thrown", "sight", "chat", "controls", "tags", "street", "missions", "world", "loading", "rays"};
 constexpr int kAbleCount = static_cast<int>(sizeof kAbleNames / sizeof *kAbleNames);
 constexpr uint32_t kAbleAll = (1u << kAbleCount) - 1;
 inline std::string able_text(uint32_t bits) {
@@ -846,6 +856,18 @@ inline bool decode(AnswerMsg& m, Reader& r) {
     const uint8_t what = r.u8(); m.what = static_cast<Answered>(what); m.seq = r.u32(); m.result = r.u8();
     return r.ok() && !r.left() && m.seq && (what == 1 ? m.result <= static_cast<uint8_t>(UseEnd::Refused) : what == 2 && m.result <= 1);
 }
+inline size_t encode(const LookMsg& m, uint8_t* b, size_t cap) {
+    Writer w(b, cap); begin(w, Msg::Look); w.u32(m.id);
+    w.f32(m.from.x); w.f32(m.from.y); w.f32(m.from.z); w.f32(m.to.x); w.f32(m.to.y); w.f32(m.to.z); w.u8(m.body);
+    return w.size();
+}
+inline bool decode(LookMsg& m, Reader& r) {
+    m.id = r.u32(); m.from.x = r.f32(); m.from.y = r.f32(); m.from.z = r.f32(); m.to.x = r.f32(); m.to.y = r.f32(); m.to.z = r.f32();
+    const uint8_t body = r.u8(); m.body = body != 0;
+    return r.ok() && !r.left() && m.id && body <= 1 && world_pos(m.from) && world_pos(m.to);
+}
+inline size_t encode(const SawMsg& m, uint16_t slot, uint8_t* b, size_t cap) { Writer w(b, cap); begin_client(w, Msg::Saw, slot); w.u32(m.token); w.u32(m.id); w.u8(static_cast<uint8_t>(m.saw)); return w.size(); }
+inline bool decode(SawMsg& m, Reader& r) { m.token = r.u32(); m.id = r.u32(); const uint8_t saw = r.u8(); m.saw = static_cast<Sight>(saw); return r.ok() && !r.left() && m.id && saw <= 2; }
 
 inline bool valid_mission(const MissionMsg& m) {
     return m.seq && (m.state & 7) <= static_cast<uint8_t>(MissionSt::Over) && !(m.state & ~(7 | kMissionCut)) &&

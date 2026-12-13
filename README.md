@@ -175,7 +175,7 @@ Server, bots and plugin must be from this build. Release and ASan + UBSan: 608 c
 - **Slow ticks after a join: fixed.** A client used to drop every reliable message that came before its turn, so after a join the server resent 16 messages to every client every 100 ms for seconds, and those ticks took 10 to 15 ms. The client now keeps up to 32 early ones and applies them in order. 100 players, 12 street things each: tick p99 4.5 ms (was 13.4), p50 3.2 ms.
 - **Cheaper replication.** Each viewer's entity records are in a flat table instead of a node map, the grid carries positions so out-of-range things cost one read, and street life is looked at on every third tick (it is sent 20 times a second at most).
 - **One outbound budget per player.** Reliable messages go first with at most half a tick's budget, the snapshot gets what is left, tracers are shed first (`shed_shots`).
-- **Shots and walls.** `Fire` carries how far the bullet went in the shooter's own game before the world stopped it (the plugin halves the line of sight along the ray nine times); the server ends the ray there plus one metre. The server has no map, so this stops honest clients shooting through walls; a modified client can still claim a clear line.
+- **Shots and walls.** `Fire` carries how far the bullet went in the shooter's own game before the world stopped it (the plugin halves the line of sight along the ray nine times); the server ends the ray there plus one metre. The server has no map, so this stops honest clients shooting through walls; a modified client can still claim a clear line. (Since protocol 15 a ray does it, and others are asked: see there.)
 - **Hit shapes by posture.** Standing, behind cover (lower half), on the ground (low and wide), in a seat (what shows above the door).
 - **Chat is answered.** Every `Chat` gets a reliable `ChatResult` (sent, too fast, refused by a script); the client retries for two seconds until it comes and the plugin shows why a line was not sent. An ack of a reliable message that was never sent is a violation.
 - **Saved places belong to a key.** A client may have its own Ed25519 key (`vicemp.id` beside the DLL, made on the first run; `mp-bot --identity HEX`). It signs the handshake; the world file keeps the key with the name, and the same name without that key is refused (`name_taken`). Names saved before this have no key until one is used with them.
@@ -362,7 +362,7 @@ Server, bots and plugin must all be protocol 12.
 - **Traces.** `trace=1` in `vicemp.ini` writes `vicemp-trace.csv`: where each player and thing near you should be, where it is, its car and seat, and why it is not there yet, on the server's clock. The log's status line has the average and the worst distance either way.
 - **`tools/bundle_logs.py`** packs logs into one local file without passwords, keys, addresses, e-mail addresses or home folders. Names and chat stay in.
 
-Not done: walls. The server has no map, so it believes the shooter's game about what stopped a bullet, and a wall does not shield from a blast. That needs the game's collision geometry on the server.
+Not done: walls. The server has no map, so it believes the shooter's game about what stopped a bullet, and a wall does not shield from a blast. That needs the game's collision geometry on the server. (Done another way in protocol 15.)
 
 ## Added 2026-12-13 (protocol 13): endings that are answered, world changes, saves
 
@@ -401,7 +401,7 @@ drawn 124 cm off (p95) instead of 12. Shots still hit what they were aimed at (9
 the server goes back to what the shooter saw. No exchange of packets between two machines can measure
 that difference, so this is a limit, not a bug.
 
-Not done: walls (see above). Two real games have never been connected to each other yet.
+Two real games have never been connected to each other yet.
 
 ## Added 2026-12-13 (protocol 14): a review's findings
 
@@ -412,5 +412,29 @@ Server, bots and plugin must all be protocol 14. Each of the first four has a te
 - **Seats are the car's.** A passenger's game says how many the car has, and the server gives out none past that. Who is too many is told so and stands; a viewer's game no longer puts them in the last seat, on top of whoever has it.
 - **Harm waits for room.** When the owner's combat queue is full, what was done to its peds is kept and added up until there is room, so a mission never goes on with a ped that is dead for everyone else.
 - **Getting into a car is shown from the first step**: the player says which car and which seat it is going for, also one of its own street, and the others' games walk it there.
-- **Engine health** travels beside the body's, through hand-overs too, and a rise counts as a repair. This game's unit for it is not known (0 to 1, or 0 to 1000), so the plugin reads it off whole cars first and neither says nor sets anything until it knows. Unverified in the game, like the boarding natives.
+- **Engine health** travels beside the body's, through hand-overs too, and a rise counts as a repair. This game's unit for it is not known (0 to 1, or 0 to 1000), so the plugin reads it off whole cars first and neither says nor sets anything until it knows. (Seen in the game since: it is 0 to 1.)
 - **`mp-bench --carjack` has to prove something**: 20 tries at least, 99% given, 95% of them within 250 ms and a round trip. Two players who reach for one car are counted apart: one of them gets it.
+
+## Added 2026-12-13 (protocol 15): the first runs in the real game, and walls
+
+Server, bots and plugin must all be protocol 15.
+
+The plugin ran in the game with a replay bot as the other player. No native faulted and none was missing. What no test outside the game could have shown:
+
+- **Nobody could see anybody.** This game does not draw what it makes until a script shows it. The plugin now does, and looks once a second that it is still so. `ready` says "players" and "cars" work only when the game itself says they are drawn.
+- **Nobody walked.** The walk task takes one packed struct in this build, not a cell per argument: given so, its timeout was 0 and the game dropped it without a word. Puppets stood still and jumped 3 m at a time. Velocity does nothing to a ped on its feet either; its animation is what moves it. A puppet is now put in its place each frame with its walk task kept: 6 to 16 cm off, at the right gait.
+- **Bullets stopped 5 m away.** The line-of-sight native the plugin measured a bullet's reach with says "blocked" at 5 m in the open, and at bushes. A ray through the world does it now (one call, about 20 microseconds).
+- **The names over the picture** were shown through a window the size of the screen, sent anew each frame. Now only the part with something on it is; the status line says what it costs, and how many frames a second the game runs.
+- **An empty street.** A client without a game (a bot) could be put in charge of a street. Games come first now.
+- **`probe=1`** in `vicemp.ini` measures these in the game: how a ped walks for what it is told, how closely it keeps to a moving place, what rays hit. Half a minute, once, into `vicemp.log`.
+
+**Walls.** The server still has no map, but the games have. Before a shot or a blast costs a player health, the server asks the games of up to three others within 120 m whether a wall of the map is in the way (`Look`, `Saw`); neither the shooter nor the victim is asked. If most of those who answer see a wall, it did not happen.
+
+- It costs a round trip and a frame before the hit counts, 150 to 400 ms at most. `--walls 0` switches it off.
+- For a blast with nobody else there, the thrower's own game is asked, so an honest player's grenade does not go through a wall.
+- With only the two of them there, a bullet is still judged by the shooter's game alone. A modified client can claim a clear line then, and a friend of the victim who stands alone beside it can claim a wall.
+- Only the map counts: not cars, not plants. Someone standing is hidden from a blast only if head, middle and feet are.
+
+Seen once: the game itself froze for 30 seconds and was ended by its own watchdog, after the graphics driver reported a hang (NVIDIA Xid 109). The plugin was not in any of the stuck threads.
+
+Two real games have still never been connected to each other.

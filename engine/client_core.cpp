@@ -113,6 +113,31 @@ void ClientCore::on_answer(Reader& r) {
     if (on_use_) on_use_(mark, static_cast<UseEnd>(a.result));
 }
 
+void ClientCore::on_look(Reader& r, uint64_t now) {
+    LookMsg m;
+    if (!decode(m, r)) return;
+    for (const Seen& s : seen_) if (s.id == m.id) { send_saw(s.id, s.saw); return; }
+    for (const Asked& a : looks_) if (a.m.id == m.id) return;
+    if (looks_.size() < 64) looks_.push_back({m, now});
+}
+
+void ClientCore::send_saw(uint32_t id, Sight saw) {
+    uint8_t b[32];
+    send_sealed(b, encode(SawMsg{tok(), id, saw}, id_, b, sizeof b), kClientPrefix);
+}
+
+void ClientCore::answer_looks(uint64_t now, int most, const std::function<Sight(const LookMsg&)>& look) {
+    std::erase_if(looks_, [&](const Asked& a) { return since(now, a.us) > 500'000; }); // the server has decided without us
+    if (state_ != St::Active) { looks_.clear(); return; }
+    const size_t n = std::min(looks_.size(), static_cast<size_t>(std::max(most, 0)));
+    for (size_t i = 0; i < n; ++i) {
+        const Seen s{looks_[i].m.id, look(looks_[i].m)};
+        seen_[seen_n_++ % std::size(seen_)] = s;
+        send_saw(s.id, s.saw);
+    }
+    looks_.erase(looks_.begin(), looks_.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
 void ClientCore::harm(uint16_t id, int amount, bool killed, Cause cause) {
     if (state_ != St::Active || !is_entity(id) || (amount <= 0 && !killed)) return;
     const Replica& r = replicas_[id];
@@ -408,6 +433,7 @@ void ClientCore::on_packet(const uint8_t* data, size_t len, uint64_t now) {
         break;
     }
     case Msg::Answer: if (state_ == St::Active) on_answer(r); break;
+    case Msg::Look: if (state_ == St::Active) on_look(r, now); break;
     case Msg::Snapshot: if (state_ == St::Active) on_snapshot(r, now, ctr); break;
     case Msg::Shots: {
         ShotsMsg m;
