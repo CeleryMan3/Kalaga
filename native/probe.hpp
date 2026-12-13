@@ -1,4 +1,4 @@
-// probe=1 in vicemp.ini: one minute of measuring, in the game, what no test outside it can say:
+// probe=1 in vicemp.ini: two minutes of measuring, in the game, what no test outside it can say:
 // how fast a ped of ours walks for what it is told, how closely it keeps to a place that moves
 // (walking as other players' do), and what a ray through the world says. Every
 // line goes to vicemp.log as "probe: ...". It needs the player on foot, in the open, standing
@@ -16,19 +16,20 @@ constexpr ProbeStep kProbe[] = {
     {"at 1.5 m/s", 1, 1.5f, 0, 4}, {"at 4.5 m/s", 1, 4.5f, 0, 4}, {"at 6.5 m/s", 1, 6.5f, 0, 4}, {"in a circle at 1.5 m/s", 1, 1.5f, 2.5f, 4}, {"in a circle at 4 m/s", 1, 4.0f, 4.0f, 4},
 };
 struct Probe {
-    int phase = 0; // 0 waits for its moment, 1 its ped is being made, 2 a step, 3 done
+    int phase = 0; // 0 waits for its moment, 1 its ped is being made, 2 a step, 3 done, 4 a car is being made, 5 a step with the car
     uint64_t since_us = 0, last_us = 0;
     size_t step = 0;
     bool begun = false;
     SpawnTask task;
     uint64_t model = 0;
-    Puppet pu;
+    Puppet pu, car; // its ped; its car (as the body of a street car)
+    mp::Replica shown; // what the car is told to look like
     mp::Vec3 start, dir, was, from;
     float lane = 0, path = 0, off_sum = 0, off_worst = 0, jump_worst = 0, best = 0;
     int n = 0, walking = 0, running = 0, sprinting = 0;
 } g_probe;
-bool is_probe(Entity e) { return g_probe.pu.body.valid() && e == g_probe.pu.body; }
-void delete_probe() { delete_entity(g_probe.pu.body); if (g_probe.phase) g_probe.phase = 3; }
+bool is_probe(Entity e) { return (g_probe.pu.body.valid() && e == g_probe.pu.body) || (g_probe.car.body.valid() && e == g_probe.car.body); }
+void delete_probe() { delete_entity(g_probe.pu.body); delete_entity(g_probe.car.body); if (g_probe.phase) g_probe.phase = 3; }
 
 // The world around the player: what a ray hits first with several sets of flags, against what
 // the line of sight says, and what each costs. Returns the longest clear way, for the lane.
@@ -93,9 +94,143 @@ void probe_place(const ProbeStep& s, float t, mp::Vec3& at, mp::Vec3& v) {
     v = p.dir * (back ? -s.a : s.a);
 }
 
+// The same for a car: how closely it keeps to a place that moves, a ped getting in and out of
+// it, and whether what it is told to look like is what the game then says it looks like.
+struct CarStep { const char* name; int how; float a, b, seconds; }; // how 0: kept to a moving place (its speed, its circle); 1: the ped gets in; 2: out; 3: put in as a passenger; 4: kCarLooks[a]
+struct CarLook {
+    const char* name;
+    void (*ask)(mp::Replica&);
+    bool (*is)(const mp::Detail&, const mp::VehicleLook&);
+};
+const CarLook kCarLooks[] = {
+    {"engine on", [](mp::Replica& r) { r.detail.on |= mp::kCarEngine; }, [](const mp::Detail& d, const mp::VehicleLook&) { return (d.on & mp::kCarEngine) != 0; }},
+    {"headlights on", [](mp::Replica& r) { r.detail.on |= mp::kCarLights; }, [](const mp::Detail& d, const mp::VehicleLook&) { return (d.on & mp::kCarLights) != 0; }},
+    {"headlights off", [](mp::Replica& r) { r.detail.on &= static_cast<uint8_t>(~mp::kCarLights); }, [](const mp::Detail& d, const mp::VehicleLook&) { return !(d.on & mp::kCarLights); }},
+    {"front doors open", [](mp::Replica& r) { r.detail.open |= 3; }, [](const mp::Detail& d, const mp::VehicleLook&) { return (d.open & 3) == 3; }},
+    {"front doors shut", [](mp::Replica& r) { r.detail.open &= static_cast<uint8_t>(~3); }, [](const mp::Detail& d, const mp::VehicleLook&) { return !(d.open & 3); }},
+    {"body at 60%", [](mp::Replica& r) { r.meta.look.health = 600; }, [](const mp::Detail&, const mp::VehicleLook& l) { return l.health >= 580 && l.health <= 620; }},
+    {"engine at 50%", [](mp::Replica& r) { r.meta.look.engine = 500; }, [](const mp::Detail&, const mp::VehicleLook& l) { return l.engine >= 480 && l.engine <= 520; }},
+    {"a window out", [](mp::Replica& r) { r.meta.look.windows |= 1; }, [](const mp::Detail&, const mp::VehicleLook& l) { return (l.windows & 1) != 0; }},
+    {"a tyre burst", [](mp::Replica& r) { r.meta.look.tyres |= 1; }, [](const mp::Detail&, const mp::VehicleLook& l) { return (l.tyres & 1) != 0; }},
+    {"a door torn off", [](mp::Replica& r) { r.meta.look.broken |= 1; }, [](const mp::Detail&, const mp::VehicleLook& l) { return (l.broken & 1) != 0; }},
+    {"all repaired", [](mp::Replica& r) { r.meta.look.broken = r.meta.look.tyres = r.meta.look.windows = 0; r.meta.look.health = r.meta.look.engine = 1000; },
+     [](const mp::Detail&, const mp::VehicleLook& l) { return !l.broken && !l.tyres && !l.windows && l.health >= 980 && l.engine >= 980; }},
+    {"a wreck", [](mp::Replica& r) { r.detail.known |= mp::kCarWrecked; r.detail.on |= mp::kCarWrecked; }, [](const mp::Detail& d, const mp::VehicleLook& l) { return (d.on & mp::kCarWrecked) || (l.health == 0 && l.engine == 0 && !(d.on & mp::kCarEngine)); }},
+};
+constexpr CarStep kCarSteps[] = {
+    {"at 4 m/s", 0, 4, 0, 5}, {"at 10 m/s", 0, 10, 0, 5}, {"in a circle at 4 m/s", 0, 4, 6, 6},
+    {"", 1, 0, 0, 7}, {"", 2, 0, 0, 5}, {"", 3, 0, 0, 2}, {"", 2, 0, 0, 5},
+    {"", 4, 0, 0, 1.5f}, {"", 4, 1, 0, 1.5f}, {"", 4, 2, 0, 1.5f}, {"", 4, 3, 0, 2}, {"", 4, 4, 0, 2}, {"", 4, 5, 0, 1.5f}, {"", 4, 6, 0, 1.5f}, {"", 4, 7, 0, 1.5f}, {"", 4, 8, 0, 1.5f},
+    {"", 4, 9, 0, 1.5f}, {"", 4, 10, 0, 2}, {"", 4, 11, 0, 2},
+};
+void probe_car(Entity me, uint64_t now) {
+    Probe& p = g_probe;
+    const auto over = [&](const char* why) { log("probe: %s", why); delete_probe(); };
+    const float way = heading_along(p.dir.x, p.dir.y);
+    if (p.phase == 2) { // its walking is done: a car like one that is about
+        Entity found[8];
+        const int n = nearby(native::kNearbyVehicles, me, found, 8);
+        uint64_t model = 0;
+        for (int i = 0; i < n && !model; ++i) if (found[i].valid() && native::DOES_ENTITY_EXIST(found[i]) && !is_ours(found[i])) model = native::GET_ENTITY_MODEL(found[i]);
+        if (!model) { if (now - p.since_us > 30'000'000) over("no car about to make another like it: done without one"); return; }
+        if (!model_ready(model, now)) return;
+        if (g_spawning != -1) return;
+        if (!spawn_vehicle_begin(model, v3(p.start + mp::Vec3{0, 0, 0.3f}), way, p.task)) return over("the game made no car: done");
+        native::SET_ENTITY_COORDS_NO_OFFSET(p.pu.body, v3(p.start - p.dir * 3.0f));
+        p.phase = 4; p.since_us = now;
+        return;
+    }
+    if (p.phase == 4) {
+        g_spawn_retry_us = now + 500'000;
+        Entity e;
+        const int st = spawn_poll(p.task, e);
+        if (st == 0) return;
+        if (st < 0) return over("the game made no car: done");
+        native::SET_ENTITY_AS_MISSION_ENTITY(e);
+        log("probe: a car, as it is made: the game says it is %s; seats %d", !g_can.visible ? "(cannot tell)" : native::IS_ENTITY_VISIBLE(e) ? "drawn" : "not drawn", g_can.passengers ? native::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(e) + 1 : -1);
+        if (g_can.visible) native::SET_ENTITY_VISIBLE(e, true);
+        native::SET_VEHICLE_ENGINE_ON(e);
+        p.car = Puppet{}; p.car.body = e;
+        p.phase = 5; p.step = 0; p.since_us = 0;
+        return;
+    }
+    const Entity car = p.car.body;
+    if (!native::DOES_ENTITY_EXIST(car) || !native::DOES_ENTITY_EXIST(p.pu.body)) return over("its car or its ped is gone: done");
+    if (p.step >= std::size(kCarSteps)) return over("done");
+    const CarStep& s = kCarSteps[p.step];
+    if (!p.since_us) {
+        p.since_us = p.last_us = now; p.begun = false;
+        p.path = p.off_sum = p.off_worst = p.jump_worst = 0; p.n = 0;
+        if (s.how == 0) {
+            native::SET_ENTITY_COORDS_NO_OFFSET(car, v3(p.start + mp::Vec3{0, 0, 0.3f})); native::SET_ENTITY_HEADING(car, way);
+            native::SET_ENTITY_COORDS_NO_OFFSET(p.pu.body, v3(p.start - p.dir * 4.0f));
+        } else if (s.how == 1) { // beside the driver's door
+            native::SET_ENTITY_VELOCITY(car, {});
+            const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(car)), f = vec(native::GET_ENTITY_FORWARD_VECTOR(car));
+            native::CLEAR_PED_TASKS(p.pu.body);
+            native::SET_ENTITY_COORDS_NO_OFFSET(p.pu.body, v3(at + mp::Vec3{-f.y * 3.5f, f.x * 3.5f, 0.3f}));
+        }
+        return;
+    }
+    if (now - p.since_us < 700'000) return;
+    const float t = static_cast<float>(now - p.since_us - 700'000) * 1e-6f;
+    if (s.how == 0) {
+        const mp::Vec3 have = vec(native::GET_ENTITY_COORDS(car));
+        ProbeStep as{s.name, 1, s.a, s.b, s.seconds};
+        mp::Replica r;
+        mp::Vec3 at;
+        probe_place(as, t, at, r.sample.vel);
+        at.z = have.z;
+        if (t > 1.0f) {
+            const float dx = at.x - have.x, dy = at.y - have.y, off = std::sqrt(dx * dx + dy * dy);
+            p.off_sum += off; p.off_worst = std::max(p.off_worst, off);
+            if (p.n++) p.path += (have - p.was).length();
+        }
+        p.was = have;
+        place_vehicle(car, r, at, heading_along(r.sample.vel.x, r.sample.vel.y), true, &p.car);
+        if (t < s.seconds) return;
+        if (p.n > 1) log("probe: a car kept to a place %s: off by %.2f m on average, %.2f at worst; moved %.2f m/s (%d frames)", s.name, p.off_sum / static_cast<float>(p.n), p.off_worst, p.path / (t - 1.0f), p.n);
+    } else if (s.how == 4) {
+        const CarLook& l = kCarLooks[static_cast<size_t>(s.a)];
+        mp::Detail d;
+        mp::VehicleLook look;
+        if (!p.begun) {
+            p.begun = true;
+            if (s.a == 0) { // from what it is
+                read_vehicle(car, {}, d, look);
+                p.shown = {}; p.shown.detail = d; p.shown.meta.look = look;
+                p.shown.detail.known &= static_cast<decltype(d.known)>(~mp::kCarHorn);
+                log("probe: the car says: known %02x on %02x open %02x; body %u engine %u of 1000", d.known, d.on, d.open, look.health, look.engine);
+            }
+            l.ask(p.shown);
+        }
+        apply_vehicle(p.car, car, p.shown, now);
+        if (t < s.seconds) return;
+        read_vehicle(car, {}, d, look);
+        log("probe: a car told: %s: %s (on %02x open %02x; body %u engine %u; broken %02x tyres %02x windows %02x)", l.name, l.is(d, look) ? "so it is" : "NOT SO", d.on, d.open, look.health, look.engine, look.broken, look.tyres, look.windows);
+    } else {
+        const bool in = native::IS_PED_IN_ANY_VEHICLE(p.pu.body) && native::GET_VEHICLE_PED_IS_USING(p.pu.body) == car;
+        if (!p.begun) {
+            p.begun = true;
+            if (s.how == 1) native::TASK_ENTER_VEHICLE(p.pu.body, car, 6000, -1, 2.0f);
+            else if (s.how == 2) native::TASK_LEAVE_VEHICLE(p.pu.body, car);
+            else native::SET_PED_INTO_VEHICLE(p.pu.body, car, 0);
+            return;
+        }
+        const bool there = s.how == 2 ? !in : in;
+        if (!there && t < s.seconds) return;
+        const int seat = in ? native::GET_SEAT_PED_IS_USING(p.pu.body) : -9;
+        if (there && s.how != 2 && t < 0.5f) return; // (its seat is read a moment later)
+        log("probe: its ped %s: %s after %.1f s (seat %d)", s.how == 1 ? "walks to the car and gets in" : s.how == 2 ? "gets out" : "is put in as a passenger", there ? "done" : "NOT DONE", t, seat);
+        if (s.how == 2 && !there) { native::CLEAR_PED_TASKS(p.pu.body); const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(car)); native::SET_ENTITY_COORDS_NO_OFFSET(p.pu.body, v3(at + mp::Vec3{3, 0, 0.5f})); }
+    }
+    ++p.step; p.since_us = 0;
+}
+
 void probe_frame(Entity me, mp::Vec3 here, uint64_t now) {
     Probe& p = g_probe;
     if (p.phase == 3) return;
+    if (p.phase >= 4) { probe_car(me, now); return; }
     if (p.phase == 0) {
         const bool ready = !native::IS_PED_IN_ANY_VEHICLE(me) && (here - p.was).length2() < 0.01f;
         p.was = here;
@@ -108,7 +243,7 @@ void probe_frame(Entity me, mp::Vec3 here, uint64_t now) {
         p.model = native::GET_ENTITY_MODEL(me);
         native::REQUEST_MODEL(p.model);
         if (!spawn_ped_begin(p.model, v3(p.start), heading_along(p.dir.x, p.dir.y), p.task)) { log("probe: the game made no ped"); p.phase = 3; return; }
-        log("probe: a ped walks %.1f m and back, in front of you, for about a minute: leave it room", p.lane);
+        log("probe: a ped walks %.1f m and back, in front of you, for half a minute, then a car drives there: leave them room", p.lane);
         p.phase = 1; p.since_us = now;
         return;
     }
@@ -129,7 +264,7 @@ void probe_frame(Entity me, mp::Vec3 here, uint64_t now) {
         return;
     }
     if (!native::DOES_ENTITY_EXIST(p.pu.body)) { log("probe: its ped is gone"); p.pu.body = {}; p.phase = 3; return; }
-    if (p.step >= std::size(kProbe)) { log("probe: done"); delete_entity(p.pu.body); p.phase = 3; return; }
+    if (p.step >= std::size(kProbe)) { if (!p.since_us) p.since_us = now; probe_car(me, now); return; }
     const ProbeStep& s = kProbe[p.step];
     const float way = heading_along(p.dir.x, p.dir.y);
     if (!p.since_us) { // back to the start, and still for a moment

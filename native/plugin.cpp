@@ -359,7 +359,7 @@ void load_settings() {
                   "# check_models: a model the game does not know is not asked for.\ncheck_models=1\n"
                   "# frame_budget_ms: when this plugin's part of a frame costs more, another game's street is shown less far out.\nframe_budget_ms=4\n"
                   "# trace: write vicemp-trace.csv: five times a second, where each player and thing near you should be, where it is,\n# its seat, and why it is not there yet. For finding faults; it grows by some MB an hour and stops at 100 MB.\ntrace=0\n"
-                  "# probe: once, a minute of measuring with a ped in front of you (how it walks, what a ray hits), into vicemp.log.\nprobe=0\n", f);
+                  "# probe: once, two minutes of measuring with a ped and a car in front of you (how they move, what a ray hits), into vicemp.log.\nprobe=0\n", f);
             fclose(f);
         }
         return;
@@ -1406,7 +1406,7 @@ void do_effects(uint64_t now) {
     for (const auto& [s, heard] : g_effects) {
         if (heard + 300'000 < now) continue;
         if (++done > 8) break; // a burst of them is cut short, not spread over the next frames
-        if (s.kind == mp::ShotKind::Exploded) { native::ADD_EXPLOSION(v3(s.origin), s.aux >= 1 && s.aux <= 82 ? s.aux : 2, 0.0f); continue; }
+        if (s.kind == mp::ShotKind::Exploded) { native::ADD_EXPLOSION(v3(s.origin), s.aux >= 1 && s.aux <= 67 ? s.aux : 2, 0.0f); continue; }
         if (g_can.weapon_valid) {
             if (weapons.size() > 512) weapons.clear();
             auto w = weapons.find(s.weapon);
