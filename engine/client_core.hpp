@@ -262,6 +262,7 @@ private:
     enum class St { Hello, Connect, Active, Rejected, Closed };
     void on_snapshot(Reader& r, uint64_t now, uint64_t ctr);
     void on_reliable(Reader& r, uint64_t ctr);
+    void take_reliable(ReliableMsg& m, uint64_t ctr);
     void on_answer(Reader& r);
     void on_look(Reader& r, uint64_t now);
     void send_saw(uint32_t id, Sight saw);

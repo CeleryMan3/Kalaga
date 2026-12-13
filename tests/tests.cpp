@@ -4984,6 +4984,29 @@ static void test_review17() {
         g.c(0).report_ready(q); g[0].list.clear(); g[1].pos = {3, 0, 0}; g[1].flags = kFlagTeleport; g.run(60); g[1].flags = 0; g.run(700);
         CHECK(g.c(0).authority() != g.c(1).authority() && g.c(0).street_elsewhere() == g.c(1).authority() && g.c(1).street_elsewhere() == g.c(0).authority()); // a game that shares fills it, whatever it lists just now
     }
+    { // a crowd's worth of news at once: several events share a packet, and each is heard once, in order
+        Party g(8, [](ServerConfig& c) { c.walls = false; c.hit_damage = 0; c.blast_damage = 0; });
+        std::vector<int> heard;
+        g.c(7).set_shot_hook([&](const Shot& x, uint64_t) { if (x.kind == ShotKind::Exploded) heard.push_back(x.shooter * 1000 + x.pid); });
+        g.run(400);
+        for (int i = 0; i < 7; ++i) for (uint8_t k = 1; k <= 4; ++k) {
+            g.c(i).launch_projectile(k, g[i].pos);
+            g.c(i).send_projectile(k, ShotKind::Exploded, 3, 0x77, g[i].pos + Vec3{1, 0, 0}, {});
+        }
+        g.run(500);
+        CHECK(heard.size() == 28);
+        std::sort(heard.begin(), heard.end());
+        CHECK(std::unique(heard.begin(), heard.end()) == heard.end());
+        uint8_t b[512]; // the wire: two in one packet, then what is none
+        Writer w(b, sizeof b);
+        put_reliable(w, 1, RelKind::Text, 0, "", 0, 0, "one", 0, 0, 0);
+        put_reliable(w, 2, RelKind::Hit, 3, "", 4, 80, "", 20, 5, 0);
+        ReliableMsg m;
+        Reader r(b, w.size());
+        CHECK(decode_next(m, r) && m.id == 1 && m.text == "one" && decode_next(m, r) && m.id == 2 && m.kind == RelKind::Hit && m.damage == 20 && m.life == 5 && !r.left());
+        Reader cut(b, w.size() - 1);
+        CHECK(decode_next(m, cut) && !decode_next(m, cut));
+    }
     { // a hit nobody was asked about is counted, by why
         Party g(3, [](ServerConfig& c) { c.hit_damage = 0; });
         g[1].pos = {10, 0, 0}; g[2].pos = {5, 5, 0};

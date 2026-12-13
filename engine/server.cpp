@@ -3289,24 +3289,33 @@ struct Server::Impl final : ScriptApi {
             const uint64_t r0 = now_us();
             c.tick_bytes = std::exchange(c.ask_bytes, 0);
             const size_t budget = tick_budget();
+            uint8_t many[kMaxDatagram];
+            size_t many_n = 0;
+            const auto send_many = [&] { if (many_n) send_sealed(c, many, many_n); many_n = 0; };
             // The reliable lanes first, in their order (session, combat, chat): what is not acked
             // is sent again every 100 ms, a few at a time, with at most half the tick's budget so
             // the snapshot still goes. Chat waits for a tick that has a quarter of it to spare.
             for (int lane = 0; lane < kLanes; ++lane) {
                 RelQueue& q = c.rel[lane];
                 if (q.empty() || now <= c.rel_sent_us[lane] || now - c.rel_sent_us[lane] <= 100'000) continue;
-                if (lane == kLaneChat && c.tick_bytes > budget / 4) continue;
+                if (lane == kLaneChat && c.tick_bytes + many_n > budget / 4) continue;
                 if (lane != kLaneSession) shed_expired(c, lane, now);
                 if (q.empty()) continue;
                 c.rel_sent_us[lane] = now;
                 for (size_t k = 0; k < std::min<size_t>(16, q.size()); ++k) {
-                    if ((k || lane) && c.tick_bytes > budget / 2) break;
+                    if ((k || lane) && c.tick_bytes + many_n > budget / 2) break;
                     RelOut& m = q.at(k);
                     m.sent = true;
-                    send_sealed(c, buf, encode_reliable(m.id, m.kind, m.player, {m.name, m.name_len}, m.other, m.value,
-                                                       {m.text, m.text_len}, m.damage, m.life, m.hp, buf, sizeof buf));
+                    uint8_t one[kMaxText + kMaxName + 64];
+                    Writer w(one, sizeof one);
+                    put_reliable(w, m.id, m.kind, m.player, {m.name, m.name_len}, m.other, m.value, {m.text, m.text_len}, m.damage, m.life, m.hp);
+                    if (many_n + w.size() + kSealOverhead > sizeof many) send_many();
+                    if (!many_n) { Writer head(many, sizeof many); begin(head, Msg::Reliable); many_n = head.size(); }
+                    std::memcpy(many + many_n, one, w.size());
+                    many_n += w.size();
                 }
             }
+            send_many();
             const uint64_t r1 = now_us();
             replicate(i, now);
             const uint64_t r2 = now_us();

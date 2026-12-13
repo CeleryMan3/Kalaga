@@ -492,4 +492,8 @@ Server, bots and plugin must all be protocol 18. Each of these has a test that s
 
 A projectile's own "I have exploded" would be better than looking for an explosion where it was last seen. No native of this build is known that says it.
 
-Tests: 21,559 checks, release and ASan + UBSan, 0 failed. Not run in the real game yet.
+- **Several events share a packet.** What must arrive (hits, explosions, who joins) went out one to a packet: fifty explosions at once in a crowd of 100 were 5,000 of them in one tick.
+
+Tests: 21,572 checks, release and ASan + UBSan, 0 failed. Not run in the real game yet. Not met at the time of
+writing: the tick's 8 ms at p99 with 100 players in one crowd, half of them shooting and throwing (16 ms before
+events shared packets; not measured on a quiet machine since).

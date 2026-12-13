@@ -596,7 +596,10 @@ void ClientCore::hide_replica(uint16_t id) {
 
 void ClientCore::on_reliable(Reader& r, uint64_t ctr) {
     ReliableMsg m;
-    if (!decode(m, r)) return;
+    while (r.left() && state_ == St::Active && decode_next(m, r)) take_reliable(m, ctr);
+}
+
+void ClientCore::take_reliable(ReliableMsg& m, uint64_t ctr) {
     // Applied in order within its lane. One that comes early (the server sends several at
     // once, and a network may shuffle them) is kept until the ones before it are here.
     const int lane = lane_of(m.kind);

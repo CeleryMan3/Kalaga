@@ -692,21 +692,28 @@ inline bool decode(EntityRecord& e, Reader& r) {
     return r.ok();
 }
 
-// `id` counts within the lane of `kind` (lane_of).
-inline size_t encode_reliable(uint16_t id, RelKind kind, uint16_t player, std::string_view name, uint16_t other,
-                              uint8_t value, std::string_view text, uint8_t damage, uint8_t life, uint16_t hp, uint8_t* b, size_t cap) {
-    Writer w(b, cap); begin(w, Msg::Reliable); w.u16(id); w.u8(static_cast<uint8_t>(kind)); w.u16(player);
+// `id` counts within the lane of `kind` (lane_of). One packet carries as many as fit, one after
+// the other (put_reliable): an explosion in a crowd is news for a hundred players at once.
+inline void put_reliable(Writer& w, uint16_t id, RelKind kind, uint16_t player, std::string_view name, uint16_t other,
+                              uint8_t value, std::string_view text, uint8_t damage, uint8_t life, uint16_t hp) {
+    w.u16(id); w.u8(static_cast<uint8_t>(kind)); w.u16(player);
     w.u16(other); w.u8(value); w.str(name); w.str(text);
     if (kind == RelKind::Hit) { w.u8(damage); w.u8(life); }
     else if (kind == RelKind::Harm) { w.u16(hp); w.u8(life); } // life: 1 when `hp` is the server's count, 0 when the ped's health was never said
     else if (kind == RelKind::Mission) w.u8(damage);
     else if (kind == RelKind::Given || kind == RelKind::Mark) w.u16(hp); // the slot now holding it; which setting of the mark
+}
+// A packet with one of them.
+inline size_t encode_reliable(uint16_t id, RelKind kind, uint16_t player, std::string_view name, uint16_t other,
+                              uint8_t value, std::string_view text, uint8_t damage, uint8_t life, uint16_t hp, uint8_t* b, size_t cap) {
+    Writer w(b, cap); begin(w, Msg::Reliable);
+    put_reliable(w, id, kind, player, name, other, value, text, damage, life, hp);
     return w.size();
 }
 inline size_t encode(const ReliableMsg& m, uint8_t* b, size_t cap) {
     return encode_reliable(m.id, m.kind, m.player, m.name, m.other, m.value, m.text, m.damage, m.life, m.hp, b, cap);
 }
-inline bool decode(ReliableMsg& m, Reader& r) {
+inline bool decode_next(ReliableMsg& m, Reader& r) { // the next one of the packet
     m.id = r.u16(); uint8_t k = r.u8(); m.player = r.u16(); m.other = r.u16(); m.value = r.u8(); m.name = r.str(kMaxName); m.text = r.str(kMaxText);
     if (!r.ok() || k < 1 || k > kLastRel) return false;
     m.kind = static_cast<RelKind>(k);
@@ -729,8 +736,9 @@ inline bool decode(ReliableMsg& m, Reader& r) {
     } else if (m.kind == RelKind::ShotEnd) {
         if (m.player >= kEntityBase || m.other > 7) return false;
     }
-    return r.ok() && !r.left();
+    return r.ok();
 }
+inline bool decode(ReliableMsg& m, Reader& r) { return decode_next(m, r) && !r.left(); } // the only one
 
 inline size_t encode(const FireMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin_client(w, Msg::Fire, slot); w.u32(m.token); w.u64(m.view_time);

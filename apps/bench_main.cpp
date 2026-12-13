@@ -223,6 +223,7 @@ int main(int argc, char** argv) {
         c->up_us = (a.mirror && (i & 1) ? a.down_ms : a.up_ms) * 1000.0;
         c->down_us = (a.mirror && (i & 1) ? a.up_ms : a.down_ms) * 1000.0;
         c->shooter = uni(rng) * 100.0f < static_cast<float>(a.shooters_pct);
+        if (c->shooter) c->next_extra_us = start + static_cast<uint64_t>(uni(rng) * 2'000'000.0f);
         if (c->shooter) c->next_fire_us = start + static_cast<uint64_t>(a.warmup) * 1'000'000 + static_cast<uint64_t>(uni(rng) * 500'000.0f); // not all in the same millisecond
         c->witness = a.witness_pct > 0 && uni(rng) * 100.0f < static_cast<float>(a.witness_pct); // (no draw without: the same run as before)
         c->npcs.resize(static_cast<size_t>(a.npcs));
