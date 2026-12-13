@@ -35,6 +35,7 @@
 #include <random>
 #include <thread>
 #include <unordered_map>
+#include <sys/epoll.h>
 #include <unistd.h>
 
 using namespace mp;
@@ -202,6 +203,7 @@ int main(int argc, char** argv) {
     };
     std::vector<Agent> agents(static_cast<size_t>(a.clients));
     std::vector<std::unique_ptr<SimClient>> clients;
+    const int poll_fd = ::epoll_create1(EPOLL_CLOEXEC); // which of them have something to read, asked once a step
     const uint64_t start = now_us();
     for (int i = 0; i < a.clients; ++i) {
         Agent& g = agents[static_cast<size_t>(i)];
@@ -222,6 +224,9 @@ int main(int argc, char** argv) {
             n.pos = {g.pos.x + (uni(rng) * 2 - 1) * 40.0f, g.pos.y + (uni(rng) * 2 - 1) * 40.0f, 0};
             n.wp = n.pos; n.cruise = 1.0f + uni(rng) * 1.5f; n.heading = uni(rng) * 6.28f - 3.14f;
         }
+        epoll_event ev{};
+        ev.events = EPOLLIN; ev.data.u32 = static_cast<uint32_t>(i);
+        if (poll_fd < 0 || ::epoll_ctl(poll_fd, EPOLL_CTL_ADD, c->sock.fd(), &ev) != 0) { std::fprintf(stderr, "cannot watch client socket %d\n", i); return 1; }
         clients.push_back(std::move(c));
     }
     const double jit = a.jitter_ms * 1000.0, loss = a.loss_pct / 100.0, burst_us = a.burst_ms * 1000.0;
@@ -312,6 +317,8 @@ int main(int argc, char** argv) {
     const uint64_t send_period = 1'000'000u / static_cast<uint64_t>(std::max(a.send_rate, 1));
     const double churn_per_step = a.churn_pct / 100.0 / 60.0 / 1000.0;
     uint64_t next_step = start, steps = 0, late_steps = 0;
+    std::vector<char> shown(static_cast<size_t>(a.clients)), ready(static_cast<size_t>(a.clients)); // (ready: something has come in on its socket)
+    std::vector<epoll_event> events(static_cast<size_t>(a.clients));
     uint64_t next_rss_us = measuring_from + 60'000'000;
     uint8_t buf[2048];
     while (true) {
@@ -351,6 +358,8 @@ int main(int argc, char** argv) {
             g.pos = g.pos + g.vel() * dt;
         }
 
+        std::fill(ready.begin(), ready.end(), 0);
+        for (int e = 0, got = ::epoll_wait(poll_fd, events.data(), a.clients, 0); e < got; ++e) ready[events[static_cast<size_t>(e)].data.u32] = 1;
         for (int i = 0; i < a.clients; ++i) {
             SimClient& c = *clients[static_cast<size_t>(i)];
             Agent& me = agents[static_cast<size_t>(i)];
@@ -368,7 +377,7 @@ int main(int argc, char** argv) {
             uint64_t local = c.local(now);
             c.core->update(local);
             Addr from;
-            for (int n; (n = c.sock.recv(buf, sizeof buf, from)) >= 0;) {
+            for (int n; ready[static_cast<size_t>(i)] && (n = c.sock.recv(buf, sizeof buf, from)) >= 0;) {
                 if (c.down.drop(now, loss, burst_us, rng)) continue;
                 c.in.push({now + static_cast<uint64_t>(c.down_us + std::fabs(gauss(rng)) * jit), std::vector<uint8_t>(buf, buf + n)});
             }
@@ -491,9 +500,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (measuring && steps % 16 == 0) { // about 60 times a second: what every client draws against the truth right now
-            std::vector<char> shown(static_cast<size_t>(a.clients));
-            for (int i = 0; i < a.clients; ++i) {
+        if (measuring) { // what a client draws against the truth right now: each about 60 times a second, a sixteenth of them every step (all in one step would make that step late)
+            for (int i = static_cast<int>(steps % 16); i < a.clients; i += 16) {
                 SimClient& c = *clients[static_cast<size_t>(i)];
                 if (!c.core->connected() || !c.core->clock_ready() || now < c.measure_from_us) continue;
                 uint64_t local = c.local(now);
