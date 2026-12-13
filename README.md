@@ -132,8 +132,8 @@ one game runs the mission, the others are in it.
 - **Damage and kills on shared peds.** A viewer's copy of another game's ped can be hurt. What it loses is sent as a running total (`Harm`, five copies over half a second, so a lost or repeated one changes nothing); the server checks range and passes only what is new to the owner (`RelKind::Harm`), whose game takes it off the real ped. Lua sees `harm(attacker, owner, amount)` (-1: killed) and can refuse it.
 - **Dead is dead everywhere.** A ped that dies stays listed with `kFlagDead` for ten seconds; the others see it fall instead of vanish.
 - **Real drivers.** A shared car carries its real driver's model, not a stand-in.
-- **Following the host.** When the host's game jumps (a mission moves it), it says where in the world variable `warp`; a player who was within 60 m of it in the last five seconds is taken along (`follow_host`).
-- **`hold_missions`** (off): a guest's game is told a mission is running, so its own story starts none. The native is inferred and has never been seen working in this build.
+- **Following a mission.** When a mission moves the player whose game runs it, that game says where (`ev.warp`); a player in the same world who was within 60 m of it in the last five seconds is taken along (`follow_host`). Since protocol 20 that is the mission's player, not the session's host.
+- **`hold_missions`** (off): while another's mission runs in a player's world, that player's game is told a mission is running, so its own story starts none. The native is inferred and has never been seen working in this build.
 
 Tests: `test_missions` (465 checks in all, with the review fixes below). None of the plugin side has run in the game.
 
@@ -350,7 +350,7 @@ Server, bots and plugin must all be protocol 11.
 - **Acks** count only up to the newest event that went out on a lane, not the newest one queued.
 - **Every street index** remembers that its car went to another player (it was the last eight).
 - **One passenger to a seat.** Who was heard in it first keeps it; another one who says the same seat is shown in the next free one (`seats_contested`).
-- **A host's jump (`ev.warp`)** goes to the players in the host's world only, and is dropped when the host leaves.
+- **A mission's jump (`ev.warp`)** goes to the players in that world only, and is dropped when the player who said it leaves. (Until protocol 19 only the session's host could say one.)
 
 ## Added 2026-12-13 (protocol 12): shutdown recovery, readiness, replay bot, traces
 
@@ -507,3 +507,15 @@ Server, bots and plugin must all be protocol 19.
 - **`tools/friend_pack.py` reads the server too.** `mp-server` says its protocol and sources (`--version`), as the DLL does. The zip is made only if both speak the same protocol and both were built from the sources here. `--server-bin` names the server you run; without it, it is the newest `build*/mp-server`.
 
 Tests: 21,619 checks, release and ASan + UBSan, 0 failed. Not run in the real game yet, and two real games have not met yet.
+
+## Added 2026-12-13 (protocol 20): a mission is its own world's
+
+Server, bots and plugin must all be protocol 20.
+
+- **No mission of the world you left.** After a move the old world's mission stayed on screen until the news of the new one arrived, which takes as long as the line is bad. A `Mission` event now says for which of the player's moves it is. The old one goes with the move, one that comes late is not shown, and one that comes before its world waits for it.
+- **A mission's player leads it, whoever hosts the session.** Only the session's host could bring others along when a mission moved it, so in any other world nobody followed. `ev.warp` is now taken from the player whose game runs the mission of that world, with that mission's number, and from nobody else. The plugin sends and follows by the same rule, and `hold_missions` goes by it too. The clock and the weather stay the host's.
+- **A password is the same at both ends.** `tools/friend_pack.py` took passwords that the plugin read differently: one with a space at its end, one longer than a line. The rule is now one for all: 1 to 128 bytes, no control characters, no space or tab at either end. `mp-server`, `mp-bot` and the packer refuse anything else and say why; the plugin reads lines of any length. `tests/friend_pack.py` packs each kind and reads it back with the plugin's own reader.
+- **Every address of the server's name is tried.** The plugin took the first answer, so a name that gave an IPv6 address on a line without IPv6 never connected. It now keeps all of them, IPv4 and IPv6 in turn, four seconds each, each with a new key and the server's key checked anew. A session that runs is left alone, unless the name gives other addresses and the old one has gone silent for two seconds.
+
+Tests: 21,739 checks, release and ASan + UBSan, 0 failed; the plugin's self-test and the packer's test passed. Not run in the real game yet,
+and two real games have not met yet.

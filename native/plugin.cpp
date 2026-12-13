@@ -71,9 +71,8 @@ struct Settings {
 } g_cfg;
 
 HMODULE g_module = nullptr;
-SOCKET g_sock = INVALID_SOCKET;
-sockaddr_storage g_server{};
-int g_server_len = 0;
+SOCKET g_sock[2] = {INVALID_SOCKET, INVALID_SOCKET}; // IPv4 and IPv6: the server's name may stand for both
+Addresses g_server; // (under the turn)
 std::unique_ptr<mp::ClientCore> g_core;
 Overlay g_overlay;
 std::array<std::pair<mp::Shot, uint64_t>, 96> g_traces; // bullets, and where things blew up
@@ -237,7 +236,7 @@ bool g_car_changed = false;
 // in it first), 0: it is full. Done here by follow_seat.
 struct SeatTold { uint16_t car = mp::kNoLink; uint8_t seat = 0; uint64_t at_us = 0; } g_seat_told;
 float g_prev_heading = 0, g_car_turn = 0; // our own car's turn rate, radians a second, smoothed (for its steering)
-// Following the host: who we were near and when, and the host's last jump (the "warp" variable).
+// Following whoever's mission runs here: who we were near and when, and that one's last jump ("ev.warp").
 std::unordered_map<uint16_t, uint64_t> g_near_us;
 std::atomic<bool> g_warp_dirty{false};
 int g_warp_n = 0;
@@ -335,14 +334,14 @@ void load_identity() {
 void load_settings() {
     g_cfg.driver = model_key("a_m_y_skater_01");
     std::wstring path = dir_of_module() + L"\\vicemp.ini";
-    FILE* f = _wfopen(path.c_str(), L"r");
+    FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) {
         if ((f = _wfopen(path.c_str(), L"w"))) {
             fputs("# vicemp: multiplayer. Restart the game after changing this file.\n"
                   "# 1 connects to the server below when the game starts.\nenabled=0\n"
                   "# The server: IP:PORT, NAME:PORT or [IPv6]:PORT (mp-server's default port is 30120).\nserver=127.0.0.1:30120\n"
                   "# Shown to the other players: 1-20 of A-Z a-z 0-9 _ . -\nname=player\n"
-                  "# The server's password, if it has one.\npassword=\n"
+                  "# The server's password, if it has one (up to 128 bytes; spaces at its ends are not part of it).\npassword=\n"
                   "# Optional: the 'server key' line mp-server prints. When set, no other server is accepted.\nserver_key=\n"
                   "# Each of these can be switched off (0) if it misbehaves:\n"
                   "# walk: remote players and pedestrians walk on their own legs instead of sliding.\nwalk=1\n"
@@ -365,8 +364,8 @@ void load_settings() {
                   "# world: the time of day and the weather follow the session's host (the first player in).\nworld=1\n"
                   "# missions: what a mission of one player's game made (its actors, their cars) is shown to all.\nmissions=1\n"
                   "# npc_damage: what you do to another game's pedestrians and mission actors is done to the real ones.\nnpc_damage=1\n"
-                  "# follow_host: when the host's mission moves it somewhere else and you were with it, you are taken along.\nfollow_host=1\n"
-                  "# hold_missions: while another player is the host, this game is told a mission is running, so its own\n# story starts none. Untested: leave 0 unless your own missions start on top of the host's.\nhold_missions=0\n"
+                  "# follow_host: when a mission moves the player whose game runs it and you were with it, you are taken along.\nfollow_host=1\n"
+                  "# hold_missions: while another's mission runs in the world you are in, this game is told a mission is running,\n# so its own story starts none. Untested: leave 0 unless your own missions start on top of it.\nhold_missions=0\n"
                   "# restore_position: on connecting, go to where the server last saw this name (servers with a saved world).\nrestore_position=0\n"
                   "# away_state: tell the server when the game is not running (a loading screen), so you keep your place.\naway_state=1\n"
                   "# marks: show the places a server script marks, and send the use key (use_key) pressed in one.\nmarks=1\nuse_key=E\n"
@@ -383,21 +382,16 @@ void load_settings() {
         }
         return;
     }
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        std::string s = line;
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-        auto eq = s.find('=');
-        if (s.empty() || s[0] == '#' || eq == std::string::npos) continue;
-        std::string k = s.substr(0, eq), v = s.substr(eq + 1);
-        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
-        while (!k.empty() && (k.front() == ' ' || k.front() == '\t')) k.erase(0, 1);
-        if (k != "password") while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(0, 1);
+    std::string text;
+    char chunk[4096];
+    for (size_t n; (n = fread(chunk, 1, sizeof chunk, f)) > 0 && text.size() < 1'000'000;) text.append(chunk, n);
+    bool bad_password = false;
+    for (const auto& [k, v] : ini_pairs(text)) {
         if (k == "name" && !mp::valid_name(v)) log("vicemp.ini: '%s' cannot be a name (1 to 20 of A-Z a-z 0-9 _ . -): '%s' it is", v.c_str(), g_cfg.name.c_str());
         if (k == "enabled") g_cfg.enabled = v == "1";
         else if (k == "server") g_cfg.server = v;
         else if (k == "name" && mp::valid_name(v)) g_cfg.name = v;
-        else if (k == "password") g_cfg.password = v;
+        else if (k == "password") { g_cfg.password = v; bad_password = !mp::valid_password(v); }
         else if (k == "server_key") g_cfg.server_key = v;
         else if (k == "model") g_cfg.model = strtoull(v.c_str(), nullptr, 16);
         else if (k == "driver_model" && !v.empty()) g_cfg.driver = model_key(v);
@@ -447,13 +441,15 @@ void load_settings() {
         }
     }
     fclose(f);
+    if (bad_password && g_cfg.enabled) { log("vicemp.ini: no server has that password (%s): not connecting", mp::kPasswordRule); g_cfg.enabled = false; }
 }
 
-// "1.2.3.4:30120", "host.name:30120" or "[::1]:30120", IPv4 or IPv6. Blocks (a name
-// lookup): only from its own thread, never a frame.
-bool resolve_server(sockaddr_storage& out, int& len, int& family, bool& literal) {
+// "1.2.3.4:30120", "host.name:30120" or "[::1]:30120": every address it stands for, IPv4 or IPv6,
+// that there is a socket for. Blocks (a name lookup): only from its own thread, never a frame.
+std::vector<Address> resolve_server(bool& literal) {
+    std::vector<Address> out;
     auto colon = g_cfg.server.rfind(':');
-    if (colon == std::string::npos) return false;
+    if (colon == std::string::npos) return out;
     std::string host = g_cfg.server.substr(0, colon), port = g_cfg.server.substr(colon + 1);
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
     in6_addr a6; in_addr a4;
@@ -462,79 +458,82 @@ bool resolve_server(sockaddr_storage& out, int& len, int& family, bool& literal)
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_protocol = IPPROTO_UDP;
-    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
-    if (res->ai_addrlen > sizeof out) { freeaddrinfo(res); return false; }
-    out = sockaddr_storage{};
-    memcpy(&out, res->ai_addr, res->ai_addrlen);
-    len = static_cast<int>(res->ai_addrlen);
-    family = res->ai_family;
-    freeaddrinfo(res);
-    return true;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) return out;
+    for (const addrinfo* r = res; r; r = r->ai_next) {
+        const bool v6 = r->ai_family == AF_INET6;
+        Address a;
+        if ((!v6 && r->ai_family != AF_INET) || g_sock[v6] == INVALID_SOCKET || r->ai_addrlen > a.raw.size()) continue;
+        memcpy(a.raw.data(), r->ai_addr, r->ai_addrlen);
+        a.len = static_cast<int>(r->ai_addrlen); a.v6 = v6;
+        out.push_back(a);
+    }
+    if (res) freeaddrinfo(res);
+    return out;
 }
-bool g_server_literal = true;
-int g_server_family = 0;
-bool open_socket() {
+std::string address_text(const Address* a) {
+    char host[64] = "", port[8] = "";
+    if (!a || getnameinfo(reinterpret_cast<const sockaddr*>(a->raw.data()), a->len, host, sizeof host, port, sizeof port, NI_NUMERICHOST | NI_NUMERICSERV) != 0) return "?";
+    return a->v6 ? "[" + std::string(host) + "]:" + port : std::string(host) + ":" + port;
+}
+// Both kinds at once, whatever the name stands for now: a machine without IPv6 has no second one.
+bool open_sockets() {
     static bool wsa_up = false;
     WSADATA wsa;
     if (!wsa_up && WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     wsa_up = true;
-    sockaddr_storage server{};
-    int server_len = 0, family = 0;
-    bool literal = true;
-    if (!resolve_server(server, server_len, family, literal)) return false;
-    SOCKET sock = socket(family, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock == INVALID_SOCKET) return false;
-    g_server = server; g_server_len = server_len; g_sock = sock; // (published to the frames by g_sock_state)
-    g_server_literal = literal; g_server_family = family;
-    u_long nonblocking = 1;
-    ioctlsocket(g_sock, FIONBIO, &nonblocking);
-    // Windows turns "nobody is listening on that port" into an error on the next recv, one
-    // per packet sent: with the server down that would hide real packets. Switch it off.
-    BOOL off = FALSE;
-    DWORD got = 0;
-    WSAIoctl(g_sock, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &off, sizeof off, nullptr, 0, &got, nullptr, nullptr);
-    return true;
+    for (const bool v6 : {false, true}) {
+        if (g_sock[v6] != INVALID_SOCKET) continue;
+        const SOCKET sock = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == INVALID_SOCKET) continue;
+        u_long nonblocking = 1;
+        ioctlsocket(sock, FIONBIO, &nonblocking);
+        // Windows turns "nobody is listening on that port" into an error on the next recv, one
+        // per packet sent: with the server down that would hide real packets. Switch it off.
+        BOOL off = FALSE;
+        DWORD got = 0;
+        WSAIoctl(sock, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &off, sizeof off, nullptr, 0, &got, nullptr, nullptr);
+        g_sock[v6] = sock; // (published to the frames by g_sock_state)
+    }
+    return g_sock[0] != INVALID_SOCKET || g_sock[1] != INVALID_SOCKET;
+}
+// The next datagram on either socket: its length, or 0 when there is none.
+int receive(uint8_t* buf, int cap) {
+    for (const SOCKET sock : g_sock) {
+        if (sock == INVALID_SOCKET) continue;
+        for (int i = 0; i < 64; ++i) {
+            const int n = recv(sock, reinterpret_cast<char*>(buf), cap, 0);
+            if (n > 0) return n;
+            if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) continue; // longer than any of ours: not the server's
+            break;
+        }
+    }
+    return 0;
 }
 
-// A server given by name may move (a home connection's address changes): the name is looked
-// up again every minute, and a new address is handed to the frames, which switch to it under
-// their turn (apply_new_server). Same family only: the socket is made for one.
+// A server given by name may move (a home connection's address changes): the name is looked up
+// again every minute, and what it gives is handed to the frames, which decide (Addresses).
 std::mutex g_addr_mu;
-sockaddr_storage g_next_server{};
-int g_next_server_len = 0;
+std::vector<Address> g_addr_said;
 std::atomic<bool> g_addr_new{false};
-void apply_new_server() {
+void take_addresses() {
     if (!g_addr_new.exchange(false)) return;
     std::lock_guard<std::mutex> lock(g_addr_mu);
-    g_server = g_next_server; g_server_len = g_next_server_len;
-    log("the server's name now gives another address: using it");
+    g_server.offer(g_addr_said);
 }
 
 // Tries the server's address until it can be used (a name that does not resolve yet, the
 // network not up at the game's start), every five seconds; then keeps looking the name up.
 DWORD WINAPI open_socket_thread(LPVOID) {
-    for (int i = 0; !g_quit; ++i) {
-        if (open_socket()) { g_sock_state = 2; break; }
-        if (i == 0) log("cannot use server address '%s' yet: trying again every 5 s", g_cfg.server.c_str());
-        Sleep(5000);
-    }
-    if (g_server_literal) return 0;
-    sockaddr_storage have = g_server;
-    int have_len = g_server_len;
-    while (!g_quit) {
-        for (int i = 0; i < 60 && !g_quit; ++i) Sleep(1000);
-        if (g_quit) break;
-        sockaddr_storage now{};
-        int len = 0, family = 0;
-        bool literal = false;
-        if (!resolve_server(now, len, family, literal) || family != g_server_family) continue;
-        if (len == have_len && memcmp(&now, &have, static_cast<size_t>(len)) == 0) continue;
-        {
-            std::lock_guard<std::mutex> lock(g_addr_mu);
-            g_next_server = now; g_next_server_len = len;
-        }
-        have = now; have_len = len;
-        g_addr_new = true;
+    for (bool first = true, literal = false; !g_quit;) {
+        std::vector<Address> said = open_sockets() ? resolve_server(literal) : std::vector<Address>{};
+        const bool have = g_sock_state.load() == 2;
+        if (!said.empty()) {
+            { std::lock_guard<std::mutex> lock(g_addr_mu); g_addr_said = std::move(said); }
+            g_addr_new = true; g_sock_state = 2;
+            if (literal) return 0;
+        } else if (!have && first) log("cannot use server address '%s' yet: trying again every 5 s", g_cfg.server.c_str());
+        first = false;
+        for (int i = 0, wait = g_sock_state.load() == 2 ? 60 : 5; i < wait && !g_quit; ++i) Sleep(1000);
     }
     return 0;
 }
@@ -1718,7 +1717,7 @@ void new_session(uint64_t now) {
     uint64_t nonce = 0;
     mp::random_bytes(&nonce, sizeof nonce);
     g_core = std::make_unique<mp::ClientCore>(cc, nonce, [](const uint8_t* d, size_t n) {
-        sendto(g_sock, reinterpret_cast<const char*>(d), static_cast<int>(n), 0, reinterpret_cast<const sockaddr*>(&g_server), g_server_len);
+        if (const Address* to = g_server.now()) sendto(g_sock[to->v6], reinterpret_cast<const char*>(d), static_cast<int>(n), 0, reinterpret_cast<const sockaddr*>(to->raw.data()), to->len);
     });
     g_core->set_hit_hook([](uint16_t shooter, uint16_t victim) {
         if (victim == g_core->id() && server_line_ok()) log("hit by player %u", shooter);
@@ -1799,6 +1798,7 @@ void new_session(uint64_t now) {
     g_sent_time.clear(); g_sent_weather.clear(); g_applied_time.clear(); g_applied_weather.clear();
     g_next_world_us = 0; g_was_host = false; g_killed = false;
     g_session_start_us = now;
+    g_server.begin(now);
     g_retry_at_us = 0;
     g_prev_us = 0; // the first state of a session places us
     g_warned = false;
@@ -2213,8 +2213,7 @@ DWORD WINAPI keepalive(LPVOID) {
         if (g_core && g_core->connected() && now - g_frame_us.load() >= 1'000'000) {
             uint8_t buf[2048];
             for (int i = 0; i < 512; i++) {
-                int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof buf, 0);
-                if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) continue; // longer than any of ours: not the server's
+                const int n = receive(buf, sizeof buf);
                 if (n <= 0) break;
                 g_core->on_packet(buf, static_cast<size_t>(n), now);
             }
@@ -2330,6 +2329,7 @@ void frame() {
     if (!ready) {
         if (g_sock_state.load() != 2) return;
         ready = true;
+        take_addresses();
         {
             new_session(now);
             probe_natives();
@@ -2357,13 +2357,12 @@ void frame() {
     if (!g_core) return;
     if (g_natives_seen != natives_generation()) { probe_natives(); log("a native was dropped: what this game has was asked again"); }
 
-    apply_new_server(); // the server's name may give another address now
+    take_addresses(); // the server's name may give other addresses now
     // network in (first: after a long frame the server's packets are waiting, it has not gone silent)
     {
         uint8_t buf[2048];
         for (int i = 0; i < 256; i++) {
-            int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof buf, 0);
-            if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) continue; // longer than any of ours: not the server's
+            const int n = receive(buf, sizeof buf);
             if (n <= 0) break;
             g_core->on_packet(buf, static_cast<size_t>(n), now);
         }
@@ -2385,6 +2384,19 @@ void frame() {
         spawn_finish(now);
         if (now < g_retry_at_us) return;
         new_session(now);
+    }
+    // An address that does not answer is left for the next one the name gives. Each gets a session of
+    // its own (a new key, and the server's key looked at anew); a session that runs goes along.
+    if (g_server.turn(g_core->connected(), g_core->last_recv_us(), now)) {
+        static int said = 0;
+        if (said < 20) { ++said; log("%s: trying %s", g_core->connected() ? "the server has gone silent and its name gives another address now"
+                                                           : g_core->wrong_server_key() ? "the server at that address has another key than server_key" : "no connection at that address", address_text(g_server.now()).c_str()); }
+        if (!g_core->connected()) {
+            const uint64_t since = g_session_start_us;
+            const bool warned = g_warned, version = g_warned_version;
+            new_session(now);
+            g_session_start_us = since; g_warned = warned; g_warned_version = version;
+        }
     }
     if (g_core->server_protocol() && !g_warned_version) {
         g_warned_version = true;
@@ -2554,9 +2566,9 @@ void frame() {
     Vector3 p = native::GET_ENTITY_COORDS(where);
     float heading = native::GET_ENTITY_HEADING(where);
     mp::Vec3 pos{p.x, p.y, p.z};
-    // The host's mission moved it somewhere else (a cutscene's end, a scripted trip): whoever
-    // was with it a moment ago goes along. As its passenger we are carried there anyway.
-    if (g_warp_dirty.exchange(false) && g_cfg.follow_host && !g_core->host() && !me_dead) {
+    // The mission of the world we are in moved the player whose game runs it (a cutscene's end, a
+    // scripted trip), be it the session's host or not: whoever was with it a moment ago goes along. As its passenger we are carried there anyway.
+    if (g_warp_dirty.exchange(false) && g_cfg.follow_host && !me_dead) {
         const auto& vars = g_core->vars();
         // A signal: told once to those who are here now, never kept, and good only for the mission it was said in.
         auto it = vars.find("ev.warp");
@@ -2564,15 +2576,14 @@ void frame() {
         int n = 0, who = -1, serial = 0;
         const mp::MissionView& m = g_core->mission();
         if (it != vars.end() && sscanf(it->second.c_str(), "%f %f %f %d %d %d", &x, &y, &z, &n, &who, &serial) == 6 && std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
-            std::fabs(x) < mp::kWorldXY && std::fabs(y) < mp::kWorldXY && std::fabs(z) < mp::kWorldZ && who >= 0 && who < mp::kEntityBase &&
-            m.state == mp::MissionSt::Running && m.serial == serial) {
+            std::fabs(x) < mp::kWorldXY && std::fabs(y) < mp::kWorldXY && std::fabs(z) < mp::kWorldZ && who < mp::kEntityBase && follows_mission(m, g_core->id(), who, serial)) {
             auto was = g_near_us.find(static_cast<uint16_t>(who));
             const bool driving = my_car.valid() && native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me;
             mp::Vec3 to{x + 2.0f, y + 2.0f, z + 0.5f};
             if (was != g_near_us.end() && now - was->second < 5'000'000 && (to - pos).length2() > 100.0f * 100.0f && (!my_car.valid() || driving)) {
                 native::SET_ENTITY_COORDS_NO_OFFSET(where, v3(to));
                 pos = to; g_prev_us = 0;
-                log("followed the host (player %d) to %.1f %.1f %.1f", who, x, y, z);
+                log("followed player %d, whose mission it is, to %.1f %.1f %.1f", who, x, y, z);
             }
         }
     }
@@ -2651,7 +2662,7 @@ void frame() {
         // Where our mission took us, for those who were with us. (Not where we came to after dying, nor
         // where another of the game's characters is.)
         const mp::MissionView& m = g_core->mission();
-        if (g_jumped && g_core->host() && g_cfg.missions && m.state == mp::MissionSt::Running && m.owner == g_core->id() && now - g_own_trip_us > 15'000'000) {
+        if (g_jumped && g_cfg.missions && leads_mission(m, g_core->id()) && now - g_own_trip_us > 15'000'000) {
             char w[96];
             const int serial = m.serial;
             snprintf(w, sizeof w, "%.1f %.1f %.1f %d %u %d", pos.x, pos.y, pos.z, ++g_warp_n & 0xFFFF, g_core->id(), serial);
@@ -2728,14 +2739,14 @@ void frame() {
         static int said = 0;
         if (said < 20) { said++; log("player %u %s a %s of this game (health %d)", h.attacker, kill ? "killed" : "hurt", x.mission ? "mission actor" : "pedestrian", kill ? 0 : left); }
     });
-    // --- while another player hosts, this game's own story is asked to start no mission ---
+    // --- while another's mission runs in our world, this game's own story is asked to start none ---
     if (g_cfg.hold_missions) {
-        const bool guest = !g_core->host();
+        const bool guest = holds_story(g_core->mission(), g_core->id());
         if (guest && now >= g_next_hold_us) {
             g_next_hold_us = now + 1'000'000;
-            if (!g_mission_flag_set) log("hold_missions: telling this game a mission is running while another player hosts");
+            if (!g_mission_flag_set) log("hold_missions: telling this game a mission is running while another's runs here");
             native::SET_MISSION_FLAG(1); g_mission_flag_set = true;
-        } else if (!guest && g_mission_flag_set) { native::SET_MISSION_FLAG(0); g_mission_flag_set = false; }
+        } else if (!guest && g_mission_flag_set) { if (!g_mission_mine) native::SET_MISSION_FLAG(0); g_mission_flag_set = false; } // (one of our own story's: the flag is its own again)
     }
 
     if (going_off()) return; // a native it stands on faulted just now: what it read may be zeros
@@ -2802,7 +2813,7 @@ void frame() {
         }
         // The authority's own game fills the street around it: another game's street life is
         // shown only beyond that, where two streets meet. (A parked car is no street life.)
-        if (!ent && (at - pos).length2() < 60.0f * 60.0f) g_near_us[id] = now; // with us: we follow it if it is the host and its mission moves it
+        if (!ent && (at - pos).length2() < 60.0f * 60.0f) g_near_us[id] = now; // with us: we follow it if its mission moves it
         if (ent && !parked && !mission && !placed && authority) {
             float d2 = (at - pos).length2(), in = g_cfg.street_radius - 10.0f; // 10 m apart, so one at the edge is not made and removed over and over
             if (d2 < in * in) { remove_puppet(id); continue; }

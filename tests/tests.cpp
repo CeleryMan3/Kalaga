@@ -554,11 +554,15 @@ static void test_away_worlds_marks() {
 
     // --- signals: told to who is here, not kept ---
     r.server->command("signal");
-    a.set_var("ev.warp", "1 2 3 1 0 0"); // the host's
+    a.report_mission(MissionSt::Running, 0, false, "Trip", "");
+    run(200);
+    const std::string first_jump = "1 2 3 1 0 " + std::to_string(a.mission().serial), second_jump = "7 8 9 2 0 " + std::to_string(a.mission().serial);
+    CHECK(a.mission().owner == a.id() && a.mission().serial);
+    a.set_var("ev.warp", first_jump); // its mission's
     a.set_var("time", "12:00");
     run(400);
     auto had = [&](int who, const char* k, const char* v) { return std::count(vars[who].begin(), vars[who].end(), std::pair<std::string, std::string>{k, v}); };
-    CHECK(r.logged("signal true go") == 1 && had(0, "ev.cue", "go") == 1 && had(1, "ev.cue", "go") == 1 && had(1, "ev.warp", "1 2 3 1 0 0") == 1 && had(1, "time", "12:00") == 1);
+    CHECK(r.logged("signal true go") == 1 && had(0, "ev.cue", "go") == 1 && had(1, "ev.cue", "go") == 1 && had(1, "ev.warp", first_jump.c_str()) == 1 && had(1, "time", "12:00") == 1);
     r.server->command("vars");
     run(100);
     CHECK(r.logged("1 world variables") == 1);
@@ -674,10 +678,10 @@ static void test_away_worlds_marks() {
     CHECK(a.send_chat("over here"));
     run(400);
     CHECK(damage == before && lines == std::vector<std::string>{"r0: over here"});
-    a.set_var("ev.warp", "7 8 9 2 0 0"); // the host's jump is its own world's; its clock is everyone's
+    a.set_var("ev.warp", second_jump); // the jump is its own world's; the host's clock is everyone's
     a.set_var("time", "13:00");
     run(300);
-    CHECK(had(0, "ev.warp", "7 8 9 2 0 0") == 1 && had(1, "ev.warp", "7 8 9 2 0 0") == 0 && had(1, "time", "13:00") == 1);
+    CHECK(had(0, "ev.warp", second_jump.c_str()) == 1 && had(1, "ev.warp", second_jump.c_str()) == 0 && had(1, "time", "13:00") == 1);
     r.server->command("where 1");
     // Together again in world 5: each sees the other, and what the other lists.
     r.server->command("world 0 5");
@@ -1167,7 +1171,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 19);
+    CHECK(kProtocol == 20);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -2006,6 +2010,7 @@ static void test_portmap() {
 struct WirePrint { uint8_t protocol; uint64_t print; };
 constexpr WirePrint kWirePrints[] = {
     {19, 0xde6220ddd163b72aull},
+    {20, 0xa1d58fba825ffd8aull}, // a Mission event says the epoch of who is told
 };
 static uint64_t wire_print() {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -2126,8 +2131,8 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 19);
-    pkt[2] = 18; // the build before this one: it takes one event from a packet, so it is told to update, not let in
+    static_assert(kProtocol == 20);
+    pkt[2] = 19; // the build before this one: its missions say no epoch, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     n = raw.recv(in, sizeof in, from);
@@ -3664,8 +3669,9 @@ struct Party {
         Meta meta;
         Detail detail;
         std::vector<OwnedEntity> list;
-        bool said = true, held = false;
-        std::vector<std::vector<uint8_t>> waiting;
+        bool said = true, held = false, keep_lost = false;
+        std::vector<std::vector<uint8_t>> waiting, lost;
+        std::function<bool(const std::vector<uint8_t>&)> lose; // packets that do not arrive (kept in `lost` with keep_lost)
         std::vector<Shot> shots;
         std::function<Sight(const LookMsg&)> eyes; // what its game says of walls (none: it is asked in vain)
         int looked = 0;
@@ -3718,7 +3724,7 @@ struct Party {
             if (lists) next_list = now + 50'000;
             for (auto& x : p) {
                 for (int k; (k = x->sock.recv(buf, sizeof buf, from)) >= 0;) x->waiting.emplace_back(buf, buf + k);
-                if (!x->held) { for (const auto& b : x->waiting) x->core->on_packet(b.data(), b.size(), now); x->waiting.clear(); }
+                if (!x->held) { for (const auto& b : x->waiting) { if (x->lose && x->lose(b)) { if (x->keep_lost) x->lost.push_back(b); } else x->core->on_packet(b.data(), b.size(), now); } x->waiting.clear(); }
                 x->core->update(now);
                 if (x->eyes) x->core->answer_looks(now, 12, [&](const LookMsg& m) { ++x->looked; return x->eyes(m); });
                 if (!x->said) continue;
@@ -4461,7 +4467,121 @@ static void test_death_is_seen() {
     CHECK(g.finish().deaths == 3);
 }
 
-// What a player's game signals (the host's jump) is of the world it was said in, and of that player.
+// What a mission is to whom: shown in its own world only, however late the word of it comes, and
+// its jumps are those of the player whose game runs it, whoever hosts the session.
+static void test_mission_of_its_world() {
+    Party g(4);
+    g.run(300);
+    g.server->command("world p1 5"); g.server->command("world p3 5"); g.run(400);
+    g.c(0).report_mission(MissionSt::Running, 0, false, "Job A", "go there"); g.c(1).report_mission(MissionSt::Running, 0, false, "Job B", ""); g.run(400);
+    const auto name = [&](int i) { return g.c(i).mission().state == MissionSt::Running ? g.c(i).mission().name : std::string("-"); };
+    CHECK(name(0) == "Job A" && name(1) == "Job B" && name(2) == "Job A" && name(3) == "Job B");
+    // Everything but the reliable events arrives: the old world's mission is not shown in the new one.
+    const auto lose_events = [&](int i, int ms, bool keep) {
+        g[i].lose = [](const std::vector<uint8_t>& b) { return b.size() > 3 && b[3] == static_cast<uint8_t>(Msg::Reliable); };
+        g[i].keep_lost = keep;
+        g.run(ms);
+        g[i].lose = {};
+    };
+    std::vector<std::string> told;
+    g.c(2).set_mission_hook([&](const MissionView& m) { told.push_back(m.state == MissionSt::Running ? m.name : "-"); });
+    g.server->command("world p2 5");
+    lose_events(2, 700, false);
+    CHECK(g.c(2).world() == 5 && name(2) == "-" && told == std::vector<std::string>{"-"});
+    g.run(700);
+    CHECK(name(2) == "Job B" && told == (std::vector<std::string>{"-", "Job B"}));
+    // Events of the world it left that come once it is elsewhere: "Job B" is over and "Job C" begins
+    // there, all of it held up until after the move.
+    told.clear();
+    g[2].lose = [](const std::vector<uint8_t>& b) { return b.size() > 3 && b[3] == static_cast<uint8_t>(Msg::Reliable); };
+    g[2].keep_lost = true;
+    g.c(1).report_mission(MissionSt::Passed, 0, false, "Job B", ""); g.run(150);
+    g.c(3).report_mission(MissionSt::Running, 0, false, "Job C", ""); g.run(150);
+    g.server->command("world p2 0"); g.run(300);
+    CHECK(g.c(2).world() == 0 && name(2) == "-");
+    g[2].lose = {};
+    g[2].waiting.insert(g[2].waiting.begin(), g[2].lost.begin(), g[2].lost.end()); g[2].lost.clear();
+    g.run(500);
+    CHECK(name(2) == "Job A" && std::count(told.begin(), told.end(), "Job C") == 0);
+    // The other way round: the events first, the snapshots that say the world after them.
+    told.clear();
+    g[2].lose = [](const std::vector<uint8_t>& b) { return b.size() > 3 && b[3] == static_cast<uint8_t>(Msg::Snapshot); };
+    g[2].keep_lost = false;
+    g.server->command("world p2 5"); g.run(300);
+    CHECK(g.c(2).world() == 0 && name(2) == "Job A" && told.empty());
+    g[2].lose = {}; g.run(300);
+    CHECK(g.c(2).world() == 5 && name(2) == "Job C" && told == std::vector<std::string>{"Job C"});
+
+    // The session's host is in world 0; player 3 runs world 5's mission, and players 1 and 2 are there.
+    CHECK(g.c(0).host() && !g.c(3).host());
+    std::vector<std::string> jumps[4];
+    for (int i = 0; i < 4; ++i) g.c(i).set_var_hook([&jumps, i](const std::string& k, const std::string& v) { if (k == "ev.warp") jumps[i].push_back(v); });
+    const auto jump = [&](int i, int x, int serial) { return std::to_string(x) + " 2 3 1 " + std::to_string(g.c(i).id()) + " " + std::to_string(serial); };
+    const std::string good = jump(3, 10, g.c(3).mission().serial);
+    g.c(3).set_var("ev.warp", good); g.run(300);
+    CHECK(jumps[1] == std::vector<std::string>{good} && jumps[2] == std::vector<std::string>{good} && jumps[0].empty());
+    g.c(1).set_var("ev.warp", jump(1, 11, g.c(1).mission().serial)); g.run(200);                 // in that world, but it is not its mission
+    g.c(3).set_var("ev.warp", jump(3, 12, g.c(3).mission().serial + 1)); g.run(200);             // another mission's number
+    g.c(3).set_var("time", "03:00"); g.run(200);                                                 // the clock stays the host's
+    CHECK(jumps[0].empty() && jumps[1].size() == 1 && jumps[2].size() == 1 && !g.c(1).vars().count("time"));
+    g.c(0).set_var("ev.warp", jump(0, 13, g.c(0).mission().serial)); g.run(200);                 // the host's, of its own mission: nobody else is there
+    CHECK(jumps[0].size() == 1 && jumps[1].size() == 1);
+
+    // And what the plugin makes of it.
+    const uint16_t three = g.c(3).id(), two = g.c(2).id();
+    const MissionView &m3 = g.c(3).mission(), &m2 = g.c(2).mission();
+    CHECK(vmp::leads_mission(m3, three) && !vmp::leads_mission(m2, two) && !vmp::holds_story(m3, three) && vmp::holds_story(m2, two));
+    CHECK(vmp::follows_mission(m2, two, three, m2.serial) && !vmp::follows_mission(m2, two, three, m2.serial + 1) && !vmp::follows_mission(m2, two, g.c(0).id(), m2.serial) &&
+          !vmp::follows_mission(m3, three, three, m3.serial));
+    g.c(3).report_mission(MissionSt::Over, 0, false, "Job C", ""); g.run(300);
+    CHECK(!vmp::leads_mission(g.c(3).mission(), three) && !vmp::holds_story(g.c(2).mission(), two) && !vmp::follows_mission(g.c(2).mission(), two, three, m2.serial));
+}
+
+// vicemp.ini as the plugin reads it, and a password that is the same at both ends.
+static void test_settings_file() {
+    const auto value = [](std::string_view text, const char* key) {
+        std::string out = "(none)";
+        for (const auto& [k, v] : vmp::ini_pairs(text)) if (k == key) out = v;
+        return out;
+    };
+    CHECK(value("\xEF\xBB\xBF# a note\r\n enabled = 1 \r\nserver=a.b:1\r\npassword=a=b #c\r\nname=x", "enabled") == "1");
+    CHECK(value("password=a=b #c\r\nname=x", "password") == "a=b #c" && value("password=a\nname=x", "name") == "x" && value("password=\n", "password").empty());
+    std::vector<std::string> good = {"x", "two words", "#hash", "a=b", "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D", std::string(kMaxPassword, 'p')};
+    for (const std::string& w : good) CHECK(valid_password(w) && value("enabled=1\npassword=" + w + "\nserver_key=\n", "password") == w && value("enabled=1\r\npassword=" + w + "\r\n", "password") == w);
+    for (const std::string& w : {std::string("seven77 "), std::string(" x"), std::string("x\t"), std::string("a\nb"), std::string("a\x1a" "b"), std::string(300, 'p'), std::string(kMaxPassword + 1, 'p')}) CHECK(!valid_password(w));
+    CHECK(valid_password("") && value("password=" + std::string(5000, 'q') + "\nname=z", "password").size() == 5000 && value("password=" + std::string(5000, 'q') + "\nname=z", "name") == "z");
+}
+
+// Every address the server's name gives gets its turn, and a session that runs is left alone.
+static void test_server_addresses() {
+    using vmp::Address;
+    const auto at = [](uint8_t n, bool v6) { Address a; a.raw[0] = n; a.len = v6 ? 28 : 16; a.v6 = v6; return a; };
+    const Address six = at(1, true), six2 = at(2, true), four = at(3, false), four2 = at(4, false);
+    constexpr uint64_t s = 1'000'000;
+    vmp::Addresses a;
+    CHECK(!a.now() && !a.turn(false, 0, 9 * s));
+    a.offer({six, six2, six, four}); a.begin(10 * s);
+    CHECK(a.count() == 3 && *a.now() == six);
+    CHECK(!a.turn(false, 0, 13 * s) && a.turn(false, 0, 14 * s) && *a.now() == four); // the other kind next, not the next IPv6 one
+    CHECK(!a.turn(false, 0, 15 * s) && a.turn(false, 0, 18 * s) && *a.now() == six2 && a.turn(false, 0, 22 * s) && *a.now() == six && a.turn(false, 0, 26 * s) && *a.now() == four);
+    for (uint64_t t = 27; t < 100; ++t) CHECK(!a.turn(true, t * s, t * s)); // connected: it stays
+    a.offer({six2, four2, four, six}); // the same ones in another order, and one more
+    CHECK(*a.now() == four && !a.turn(true, 100 * s, 100 * s));
+    a.offer({four2}); // the name moved, but the one in use still answers
+    CHECK(*a.now() == four && !a.turn(true, 100 * s, 101 * s) && a.turn(true, 100 * s, 103 * s) && *a.now() == four2);
+    CHECK(!a.turn(false, 0, 200 * s)); // one address: nowhere else to go
+    a.offer({}); // a lookup that failed
+    CHECK(*a.now() == four2);
+    a.offer({six}); // not connected: at once
+    CHECK(a.turn(false, 0, 201 * s) && *a.now() == six);
+    std::vector<Address> many;
+    for (uint8_t i = 10; i < 40; ++i) many.push_back(at(i, i & 1));
+    vmp::Addresses b;
+    b.offer(many);
+    CHECK(b.count() == 8);
+}
+
+// What a player's game signals (its mission's jump) is of the world it was said in, and of that player.
 static void test_signal_of_its_world() {
     for (int order = 0; order < 3; ++order) {
         Party g(2, [](ServerConfig& c) { c.max_players = 4; });
@@ -4469,13 +4589,15 @@ static void test_signal_of_its_world() {
         const int host = g.c(0).host() ? 0 : 1, guest = 1 - host;
         int heard = 0;
         g.c(guest).set_var_hook([&](const std::string& k, const std::string&) { heard += k == "ev.warp"; });
-        const std::string jump = "1 2 3 1 " + std::to_string(g.c(host).id()) + " 0";
+        g.c(host).report_mission(MissionSt::Running, 0, false, "Trip", ""); g.run(200);
+        const std::string trip = " " + std::to_string(g.c(host).id()) + " " + std::to_string(g.c(host).mission().serial);
+        const std::string jump = "1 2 3 1" + trip;
         g.c(host).set_var("ev.warp", jump);
         g.run(200);
         CHECK(heard == 1 && g.c(guest).vars().count("ev.warp"));
         heard = 0;
         g[guest].held = true;
-        g.c(host).set_var("ev.warp", "4 5 6 2 " + std::to_string(g.c(host).id()) + " 0");
+        g.c(host).set_var("ev.warp", "4 5 6 2" + trip);
         g.run(200);
         if (order < 2) g.server->command("world p" + std::to_string(guest) + " 1");
         else g.c(host).disconnect(); // gone before the guest hears of either
@@ -4493,7 +4615,7 @@ static void test_signal_of_its_world() {
         g.server->command("world p" + std::to_string(guest) + " 0");
         g.run(400);
         CHECK(heard == 0);
-        g.c(host).set_var("ev.warp", "7 8 9 3 " + std::to_string(g.c(host).id()) + " 0");
+        g.c(host).set_var("ev.warp", "7 8 9 3" + trip);
         g.run(200);
         CHECK(heard == 1);
     }
@@ -5210,7 +5332,11 @@ static void test_engine_health() {
     CHECK(one.full() == 1 && one.to_wire(0.456f, w) && w == 460 && std::fabs(one.to_game(460) - 0.46f) < 1e-5f && !one.to_wire(1000, w));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--ini-password") == 0) { // for tests/friend_pack.py
+        for (const auto& [k, v] : vmp::ini_pairs(slurp(argv[2]))) if (k == "password") std::printf("%s\n", to_hex(reinterpret_cast<const uint8_t*>(v.data()), v.size()).c_str());
+        return 0;
+    }
     test_wire();
     test_messages();
     test_predictor();
@@ -5221,6 +5347,9 @@ int main() {
     test_handshake_restart();
     test_address_change();
     test_address_takeover();
+    test_settings_file();
+    test_server_addresses();
+    test_mission_of_its_world();
     test_wire_print();
     test_version_and_noise();
     test_ipv6();

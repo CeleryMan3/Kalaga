@@ -635,6 +635,18 @@ bool ClientCore::over_a_second_old(const std::string& stamp) const {
            static_cast<int32_t>(static_cast<uint32_t>(server_time(last_recv_us_) / 1000) - when) > 1000;
 }
 
+void ClientCore::take_mission(const ReliableMsg& m) {
+    mission_epoch_ = m.life;
+    mission_.state = static_cast<MissionSt>(m.value & 7);
+    mission_.cutscene = (m.value & kMissionCut) != 0;
+    mission_.stage = m.damage; mission_.serial = m.other; mission_.owner = m.player;
+    mission_.name = printable(m.name, kMaxName) ? m.name : std::string("mission");
+    mission_.goal = printable(m.text, kMaxText) ? m.text : std::string{};
+    // The server has another's mission, or ended ours: what we were saying is over.
+    if (mission_.owner != id_ || mission_.state != MissionSt::Running) { if (mission_out_.used && mission_out_.tries == 0) mission_out_.used = false; }
+    if (on_mission_) on_mission_(mission_);
+}
+
 void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     rel_ack_[lane_of(m.kind)] = m.id;
     if (m.kind == RelKind::Hit) {
@@ -665,15 +677,10 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
         if (on_harm_ && m.player < kParkedK && m.value) on_harm_(m.player, static_cast<uint8_t>(m.other >> 12), m.other & 0x0FFF, m.value, m.life ? m.hp : -1);
         return;
     }
-    if (m.kind == RelKind::Mission) {
-        mission_.state = static_cast<MissionSt>(m.value & 7);
-        mission_.cutscene = (m.value & kMissionCut) != 0;
-        mission_.stage = m.damage; mission_.serial = m.other; mission_.owner = m.player;
-        mission_.name = printable(m.name, kMaxName) ? m.name : std::string("mission");
-        mission_.goal = printable(m.text, kMaxText) ? m.text : std::string{};
-        // The server has another's mission, or ended ours: what we were saying is over.
-        if (mission_.owner != id_ || mission_.state != MissionSt::Running) { if (mission_out_.used && mission_out_.tries == 0) mission_out_.used = false; }
-        if (on_mission_) on_mission_(mission_);
+    if (m.kind == RelKind::Mission) { // of the world we are in, of one we have left, or of one we are about to hear we are in
+        const auto ahead = static_cast<int8_t>(m.life - epoch_);
+        if (ahead == 0) take_mission(m);
+        else if (ahead > 0) mission_next_ = m;
         return;
     }
     if (m.kind == RelKind::Given) { if (on_given_) on_given_(m.player, static_cast<uint8_t>(m.value), m.other, m.hp); return; }
@@ -780,6 +787,11 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         say_owned_again();
         drop_signals(kNoLink);
         std::erase_if(asks_, [](const auto& a) { return signal_key(a.first); }); // what we signalled and nobody took was of there too
+        // The mission is the new world's: the one shown was the old one's, and what runs here may
+        // have been told already, or is still on its way.
+        if (mission_next_ && mission_next_->life == epoch_) take_mission(*std::exchange(mission_next_, std::nullopt));
+        else if (mission_epoch_ != epoch_ && mission_.state != MissionSt::None) { mission_ = {}; if (on_mission_) on_mission_(mission_); }
+        if (mission_next_ && static_cast<int8_t>(mission_next_->life - epoch_) <= 0) mission_next_.reset();
         if (on_world_) on_world_(world_);
     }
     ride_ = is_entity(h.ride) ? h.ride : kNoLink; seat_ = ride_ == kNoLink ? 0 : h.seat;

@@ -465,7 +465,7 @@ struct Server::Impl final : ScriptApi {
     }
     std::vector<Tomb> tombs;                                // entities removed in the last half second
     std::vector<WorldTomb> world_tombs;
-    struct Signal { std::string value; uint64_t until_us = 0; bool game = false; }; // game: a player's game said it
+    struct Signal { std::string value; uint64_t until_us = 0; int from = -1; }; // from: the player whose game said it (-1: a script or the admin)
     std::map<std::string, Signal> signals;                  // messages.hpp: signal_key
     struct Mark {
         MarkKind kind = MarkKind::None;
@@ -960,9 +960,9 @@ struct Server::Impl final : ScriptApi {
         if (!valid_name(key) || !valid_value(value)) return false;
         if (signal_key(key)) { // told to who is here now, kept a moment, never saved
             // (The clients' games may hold 8 names at a time, the scripts and the admin 16.)
-            const auto theirs = std::count_if(signals.begin(), signals.end(), [](const auto& s) { return s.second.game; });
+            const auto theirs = std::count_if(signals.begin(), signals.end(), [](const auto& s) { return s.second.from >= 0; });
             if (!signals.count(key) && (from_client ? theirs >= 8 : static_cast<int>(signals.size()) - theirs >= 16)) return false;
-            signals[key] = {value, now_us() + 10'000'000, from_client};
+            signals[key] = {value, now_us() + 10'000'000, from};
             // What a game signals is of the world it is in: a jump there moves nobody elsewhere.
             // Each is told whose it is (player: that one's generation, other: its slot + 1) and of
             // which of its own stays in that world (value: its epoch): one that arrives after
@@ -1060,7 +1060,6 @@ struct Server::Impl final : ScriptApi {
             if (best < 0 || gameless(i) < gameless(best) || (gameless(i) == gameless(best) && clients[static_cast<size_t>(i)].joined_us < clients[static_cast<size_t>(best)].joined_us)) best = i;
         }
         if (best < 0 || best == host || (runs && gameless(best))) return;
-        signals.erase("ev.warp"); // the old one's jump goes with it
         host = best; host_token = clients[static_cast<size_t>(best)].token; host_ok_us = now;
         logf("%s (player %d) is the host now", clients[static_cast<size_t>(best)].name.c_str(), best);
     }
@@ -1646,7 +1645,8 @@ struct Server::Impl final : ScriptApi {
             views[static_cast<size_t>(slot) * cfg.max_players + i] = View{};
             if (clients[static_cast<size_t>(i)].active) queue_rel(clients[static_cast<size_t>(i)], RelKind::PlayerLeft, static_cast<uint16_t>(slot), "");
         }
-        if (was_host) { signals.erase("ev.warp"); host = -1; if (why != Bye::Closing) elect_host(now); } // its jump goes with it
+        std::erase_if(signals, [&](const auto& s) { return s.second.from == slot; }); // what it signalled goes with it
+        if (was_host) { host = -1; if (why != Bye::Closing) elect_host(now); }
         if (why != Bye::Closing) logf("%s left (player %d), %d here", name.c_str(), slot, player_count);
         later("leave", {slot, name});
     }
@@ -2161,7 +2161,7 @@ struct Server::Impl final : ScriptApi {
     void tell_mission(Client& c) {
         const Mission& mission = mission_in(c.world);
         queue_rel(c, RelKind::Mission, mission.owner < 0 ? kNoLink : static_cast<uint16_t>(mission.owner), mission.name, mission.serial,
-                  static_cast<uint8_t>(static_cast<uint8_t>(mission.state) | (mission.cut ? kMissionCut : 0)), mission.goal, mission.stage);
+                  static_cast<uint8_t>(static_cast<uint8_t>(mission.state) | (mission.cut ? kMissionCut : 0)), mission.goal, mission.stage, c.epoch);
     }
     // One mission at a time in world `w`, kept here: whoever started it (a player's game, or a script:
     // owner -1) is the only one heard until it ends. `force`: the server's own doing.
@@ -2376,10 +2376,10 @@ struct Server::Impl final : ScriptApi {
         harm_dirty.resize(later_n);
     }
 
-    // What the host's game may say for everyone, and in what form: its clock, its weather, a
-    // jump the others are to follow, and names under "host." of its own. The rest of the
-    // variables are the scripts' and the admin's: a game cannot set them, whatever it sends.
-    static bool host_may_set(const std::string& key, const std::string& value, int slot) {
+    // What a player's game may say for the others, and in what form. The host's: its clock, its
+    // weather and names under "host." of its own. Whoever's game runs a world's mission: a jump
+    // those in that world are to follow. The rest of the variables are the scripts' and the admin's: a game cannot set them, whatever it sends.
+    bool may_set(const std::string& key, const std::string& value, int slot) const {
         auto digits = [](std::string_view v, size_t n) { return v.size() == n && std::all_of(v.begin(), v.end(), [](char ch) { return ch >= '0' && ch <= '9'; }); };
         if (key == "time") { // HH:MM or HH:MM:SS
             if ((value.size() != 5 && value.size() != 8) || value[2] != ':' || (value.size() == 8 && value[5] != ':')) return false;
@@ -2389,11 +2389,11 @@ struct Server::Impl final : ScriptApi {
         }
         if (key == "weather")
             return !value.empty() && value.size() <= 8 && std::all_of(value.begin(), value.end(), [](char ch) { return std::isxdigit(static_cast<unsigned char>(ch)) != 0; });
-        if (key == "ev.warp") { // "x y z n host serial", the host's own jump
+        if (key == "ev.warp") { // "x y z n slot serial": where a mission took the player whose game runs it
             float x = 0, y = 0, z = 0; int n = 0, serial = 0; unsigned who = 0; char tail = 0;
             if (!scan_floats_c(value, x, y, z, n, who, serial, tail)) return false;
             const Vec3 at{x, y, z};
-            return at.finite() && std::fabs(x) <= kWorldXY && std::fabs(y) <= kWorldXY && std::fabs(z) <= kWorldZ && who == static_cast<unsigned>(slot) && n >= 0 && serial >= 0;
+            return at.finite() && std::fabs(x) <= kWorldXY && std::fabs(y) <= kWorldXY && std::fabs(z) <= kWorldZ && who == static_cast<unsigned>(slot) && n >= 0 && runs_mission(slot, serial);
         }
         return key.size() > 5 && key.compare(0, 5, "host.") == 0;
     }
@@ -2409,14 +2409,20 @@ struct Server::Impl final : ScriptApi {
         tail = p < end ? *p : 0;
         return p == end;
     }
-    // The host proposes a world variable (its game's time of day, its weather).
+    // Is the mission with this number the one that runs where player `slot` is, in that player's game?
+    bool runs_mission(int slot, int serial) const {
+        const Mission& m = mission_in(clients[static_cast<size_t>(slot)].world);
+        return m.state == MissionSt::Running && m.owner == slot && m.serial == serial;
+    }
+    // The host proposes a world variable (its game's time of day, its weather); whoever's game runs
+    // the mission of a world, where that took it.
     void on_setvar(Client& c, int slot, Reader& r, uint64_t now) {
         SetVarMsg m;
         if (!decode(m, r) || !mine(c, m.token)) { stats.bad_packets++; return; }
         if (!within_rate(c, now)) return;
         c.last_recv_us = now;
-        if (slot != host || !current(c, m.token) || (c.transit && signal_key(m.key))) return; // it was the host a moment ago, or never was
-        if (!host_may_set(m.key, m.value, slot)) { stats.vars_refused++; return; }
+        if ((slot != host && m.key != "ev.warp") || !current(c, m.token) || (c.transit && signal_key(m.key))) return; // it was the host a moment ago, or never was
+        if (!may_set(m.key, m.value, slot)) { stats.vars_refused++; return; }
         // Five a second, and a client cannot fill the table: the last 32 places are the scripts' and the admin's.
         if (now - c.var_window_us > 1'000'000) { c.var_window_us = now; c.var_n = 0; }
         if (++c.var_n > 5) { stats.rate_limited++; return; }

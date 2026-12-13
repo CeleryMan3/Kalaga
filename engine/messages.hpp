@@ -82,10 +82,11 @@ namespace mp {
 constexpr uint16_t kMagic = 0x504D;
 // One number for one wire: what changes a byte of it, or how many things a packet may hold, takes the
 // next (test_wire_print fails otherwise). Two builds that say the same number must understand each other.
-constexpr uint8_t kProtocol = 19;
+constexpr uint8_t kProtocol = 20;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
+constexpr size_t kMaxPassword = 128;
 constexpr size_t kMaxText = 120; // a line of text from the server, or a world variable's value
 constexpr size_t kHelloSize = 64; // padded so the Challenge reply is never larger than the request
 
@@ -103,7 +104,8 @@ constexpr uint8_t kLastMsg = static_cast<uint8_t>(Msg::Saw);
 // is shown from unreliable packets, but that it blew up must not be lost with one.
 // Mission: the session's mission as the server has it: `player` whose game runs it (kNoLink: a
 // script's), `other` its number, `value` a MissionSt with kMissionCut, `damage` its part,
-// `name` its name, `text` what is to be done now.
+// `name` its name, `text` what is to be done now, `life` the epoch of the player told (its moves
+// between worlds): it is of the world that player is in then, and nothing in any other.
 // Mark: a place a server script shows the players (a label, an area to reach or to use):
 // `player` its number, `value` a MarkKind (None: it is gone), `other` its world, `name` its
 // label, `text` "x y z radius", `hp` which setting of that number this is (a use names it).
@@ -398,7 +400,7 @@ struct FireMsg {
     uint8_t late_n = 0;
 };
 // C->S Mission: what this client's game says of the mission it runs. The server keeps one
-// mission for the session; whoever started it is heard until it ends.
+// for each world; whoever started it is heard until it ends.
 struct MissionMsg { uint32_t token = 0, seq = 0; uint8_t state = 0, stage = 0; std::string name, goal; };
 
 constexpr size_t kMaxChat = kMaxText - kMaxName - 2; // room in Text for the name and ": "
@@ -702,7 +704,7 @@ inline void put_reliable(Writer& w, uint16_t id, RelKind kind, uint16_t player, 
     w.u16(other); w.u8(value); w.str(name); w.str(text);
     if (kind == RelKind::Hit) { w.u8(damage); w.u8(life); }
     else if (kind == RelKind::Harm) { w.u16(hp); w.u8(life); } // life: 1 when `hp` is the server's count, 0 when the ped's health was never said
-    else if (kind == RelKind::Mission) w.u8(damage);
+    else if (kind == RelKind::Mission) { w.u8(damage); w.u8(life); } // life: the epoch of the player it is told to (SnapshotHeader::epoch)
     else if (kind == RelKind::Given || kind == RelKind::Mark) w.u16(hp); // the slot now holding it; which setting of the mark
 }
 // A packet with one of them.
@@ -727,7 +729,7 @@ inline bool decode_next(ReliableMsg& m, Reader& r) { // the next one of the pack
         m.hp = r.u16(); m.life = r.u8();
         if (m.hp > kMaxLookHealth || m.life > 1) return false;
     } else if (m.kind == RelKind::Mission) {
-        m.damage = r.u8();
+        m.damage = r.u8(); m.life = r.u8();
         if ((m.value & 7) > static_cast<uint8_t>(MissionSt::Over) || (m.value & ~(7 | kMissionCut))) return false;
     } else if (m.kind == RelKind::Mark) {
         m.hp = r.u16();
@@ -858,6 +860,17 @@ inline bool valid_text(std::string_view s) {
     return true;
 }
 // A world variable's name: like a player's name. Its value: printable text (valid_text) up to kMaxText.
+// A server's password, the same wherever it is written: up to kMaxPassword bytes, no control
+// characters, no space or tab at either end (an ini file is edited by hand, and such a space is
+// not seen). tools/friend_pack.py keeps the same rule. Empty: none.
+inline bool valid_password(std::string_view s) {
+    const auto blank = [](char c) { return c == ' ' || c == '\t'; };
+    if (s.empty()) return true;
+    if (s.size() > kMaxPassword || blank(s.front()) || blank(s.back())) return false;
+    for (char c : s) if (static_cast<unsigned char>(c) < 32 || c == 127) return false;
+    return true;
+}
+constexpr const char* kPasswordRule = "a password is 1 to 128 bytes without control characters, and no space or tab at either end";
 inline bool valid_value(std::string_view s) { return s.size() <= kMaxText && valid_text(s); }
 // Chat: the same, with at least one non-space byte.
 inline bool valid_chat(std::string_view s) {

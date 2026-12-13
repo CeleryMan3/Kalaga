@@ -5,7 +5,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
+#include "client_core.hpp"
 #include "messages.hpp"
 
 namespace vmp {
@@ -183,5 +188,86 @@ inline int gait(float speed, int was, int said) {
     if (was == 2) return speed > 6.2f ? 3 : speed < 2.3f ? 1 : 2;
     return speed < 5.4f ? 2 : 3;
 }
+
+// --- vicemp.ini -------------------------------------------------------------------
+// The `key=value` lines of the file, however long. What stands around a key or a value is not part
+// of it (a password has no space at its ends: mp::valid_password).
+inline std::vector<std::pair<std::string, std::string>> ini_pairs(std::string_view text) {
+    const auto trim = [](std::string_view s) {
+        const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+        while (!s.empty() && blank(s.back())) s.remove_suffix(1);
+        while (!s.empty() && blank(s.front())) s.remove_prefix(1);
+        return s;
+    };
+    std::vector<std::pair<std::string, std::string>> out;
+    if (text.substr(0, 3) == "\xEF\xBB\xBF") text.remove_prefix(3); // saved by an editor that marks UTF-8
+    while (!text.empty()) {
+        const size_t end = text.find('\n');
+        const std::string_view line = trim(text.substr(0, end));
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+        const size_t eq = line.find('=');
+        if (line.empty() || line[0] == '#' || eq == std::string_view::npos) continue;
+        out.emplace_back(trim(line.substr(0, eq)), trim(line.substr(eq + 1)));
+    }
+    return out;
+}
+
+// --- whose mission ----------------------------------------------------------------
+// The mission shown is the one of the world we are in. Whoever's game runs it leads, be it the
+// session's host or not; the others in that world follow.
+inline bool leads_mission(const mp::MissionView& m, uint16_t me) { return m.state == mp::MissionSt::Running && m.owner == me; }
+// Is a jump that player `who` said, in mission `serial`, one for us to follow?
+inline bool follows_mission(const mp::MissionView& m, uint16_t me, int who, int serial) {
+    return m.state == mp::MissionSt::Running && who >= 0 && m.owner == who && who != me && m.serial == serial;
+}
+// Is this game's own story to start nothing: a mission of another's (a player's, a script's) runs here.
+inline bool holds_story(const mp::MissionView& m, uint16_t me) { return m.state == mp::MissionSt::Running && m.owner != me; }
+
+// --- where the server is ----------------------------------------------------------
+struct Address { // a socket address as the system has it
+    std::array<uint8_t, 28> raw{};
+    int len = 0;
+    bool v6 = false;
+    bool operator==(const Address&) const = default;
+};
+// All that the server's name stands for, and which of them is in use. One that does not answer is
+// left for the next (an IPv6 address on a line without IPv6); while we are connected nothing is
+// changed, unless the name stands for other addresses now and the old one has gone silent.
+class Addresses {
+public:
+    static constexpr uint64_t kPatience = 4'000'000, kSilent = 2'000'000;
+    // What the name gives now, in the system's order: IPv4 and IPv6 in turn, each once, eight at most.
+    void offer(const std::vector<Address>& said) {
+        std::vector<Address> fresh;
+        std::vector<Address> kind[2];
+        for (const Address& a : said) kind[a.v6].push_back(a);
+        const size_t first = !said.empty() && said[0].v6;
+        for (size_t i = 0; fresh.size() < 8 && (i < kind[0].size() || i < kind[1].size()); ++i)
+            for (const auto& k : {kind[first], kind[1 - first]})
+                if (i < k.size() && fresh.size() < 8 && std::find(fresh.begin(), fresh.end(), k[i]) == fresh.end()) fresh.push_back(k[i]);
+        if (fresh.empty()) return; // no answer: what we have stays
+        const auto same = list_.empty() ? fresh.begin() : std::find(fresh.begin(), fresh.end(), list_[at_]);
+        if (same == fresh.end()) { next_ = std::move(fresh); return; }
+        at_ = static_cast<size_t>(same - fresh.begin()); list_ = std::move(fresh); next_.clear();
+    }
+    const Address* now() const { return list_.empty() ? nullptr : &list_[at_]; }
+    size_t count() const { return list_.size(); }
+    void begin(uint64_t now_us) { since_us_ = now_us; } // a session starts at the address in use
+    // True: from here on it is another address. Without a session, start a new one there.
+    bool turn(bool connected, uint64_t heard_us, uint64_t now_us) {
+        if (!next_.empty() && (!connected || now_us - std::min(now_us, heard_us) > kSilent)) {
+            list_ = std::move(next_); next_.clear(); at_ = 0; since_us_ = now_us;
+            return true;
+        }
+        if (connected || list_.size() < 2 || now_us - std::min(now_us, since_us_) < kPatience) return false;
+        at_ = (at_ + 1) % list_.size(); since_us_ = now_us;
+        return true;
+    }
+
+private:
+    std::vector<Address> list_, next_;
+    size_t at_ = 0;
+    uint64_t since_us_ = 0;
+};
 
 } // namespace vmp

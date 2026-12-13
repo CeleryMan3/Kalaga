@@ -65,8 +65,10 @@ def main():
         fail("--name is 1-20 of A-Z a-z 0-9 _ . -")
     if o.server_key and not re.fullmatch(r"[0-9a-fA-F]{64}", o.server_key):
         fail("--server-key is the 64 digits of mp-server's `server key` line")
-    if re.search(r"[\r\n]", o.password):
-        fail("the password must be one line")
+    # engine/messages.hpp: valid_password. What passes here reaches the friend's game byte for byte.
+    word = o.password.encode("utf-8", "surrogateescape")
+    if len(word) > 128 or word != word.strip(b" \t") or any(c < 32 or c == 127 for c in word):
+        fail("a password is 1 to 128 bytes without control characters, and no space or tab at either end")
     if not o.dll.is_file():
         fail(f"no {o.dll}: build it first (native/build.sh)")
     # What the two files themselves say they are. The same number is not enough: both must be of the
@@ -86,7 +88,7 @@ def main():
     o.out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(o.out, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(o.dll, "vicemp.dll")
-        z.writestr("vicemp.ini", ini)
+        z.writestr("vicemp.ini", ini.encode("utf-8", "surrogateescape"))
         z.writestr("READ ME.txt", TEXT.format(server=o.server, protocol=protocol).replace("\n", "\r\n"))
     print(f"{o.out}: protocol {protocol}, for {o.name} to join {o.server} ({server_bin})" + (" (holds the password)" if o.password else ""))
 

@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
         auto arg = [&](const char* n) { return std::strcmp(argv[i], n) == 0 && i + 1 < argc; };
         if (arg("--server")) server = argv[++i];
         else if (arg("--name")) name = argv[++i];
-        else if (arg("--password")) password = argv[++i];
+        else if (arg("--password")) { password = argv[++i]; if (!valid_password(password)) { std::fprintf(stderr, "--password: %s\n", kPasswordRule); return 2; } }
         else if (arg("--offset")) offset = static_cast<float>(std::atof(argv[++i]));
         else if (std::string(argv[i]) == "--at" && i + 3 < argc) { start = {static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])), static_cast<float>(std::atof(argv[i + 3]))}; i += 3; }
         else if (arg("--replay")) follow = argv[++i];

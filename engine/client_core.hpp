@@ -9,6 +9,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -330,6 +331,9 @@ private:
     uint64_t ready_sent_us_ = 0;
     uint64_t late_hits_ = 0;
     MissionView mission_;
+    uint8_t mission_epoch_ = 0;               // of which of our moves between worlds that is
+    std::optional<ReliableMsg> mission_next_; // one of a world whose first snapshot is not here yet
+    void take_mission(const ReliableMsg& m);
     struct MissionOut { MissionMsg m; int tries = 0; uint64_t sent_us = 0; bool used = false; } mission_out_;
     uint16_t my_car_ = kNoLink;
     std::unordered_map<uint32_t, uint16_t> owned_key_; // owner * kMaxOwned + k -> id, for what is shown here

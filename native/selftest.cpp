@@ -91,6 +91,7 @@ int run(const std::string& what) {
     g_cfg = Settings{};
     g_cfg.enabled = true; g_cfg.restore_position = false;
     if (const char* at = getenv("VICEMP_SERVER")) g_cfg.server = at;
+    if (what == "addresses") g_cfg.server = "localhost:30977";
     g_build = kKnownBuild;
     InitializeCriticalSection(&g_log_lock);
     g_dir = L".";
@@ -280,6 +281,32 @@ int run(const std::string& what) {
         };
         g_phase = 2; tick();
         EXPECT(!switched_off() && faults_total() == 0);
+    } else if (what == "addresses") { // the server's name gives an address where nobody answers, then one that does
+        EXPECT(g_sock_state.load() == 2 || [] { for (int i = 0; i < 300 && g_sock_state.load() != 2; ++i) Sleep(10); return g_sock_state.load() == 2; }());
+        tick();
+        EXPECT(g_core && g_server.now() && g_sock[0] != INVALID_SOCKET);
+        log("localhost is %s, %d in all", address_text(g_server.now()).c_str(), static_cast<int>(g_server.count()));
+        SOCKET here[2]; // two of 127/8: what is sent to each is seen here
+        Address at[2];
+        for (int i = 0; i < 2; ++i) {
+            sockaddr_in a{};
+            a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(0x7F000001); int len = sizeof a;
+            here[i] = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            u_long yes = 1; ioctlsocket(here[i], FIONBIO, &yes);
+            EXPECT(bind(here[i], reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && getsockname(here[i], reinterpret_cast<sockaddr*>(&a), &len) == 0);
+            memcpy(at[i].raw.data(), &a, sizeof a); at[i].len = sizeof a;
+        }
+        const auto got = [&](int i) { int n = 0; char b[2048]; while (recv(here[i], b, sizeof b, 0) > 0) ++n; return n; };
+        const auto play = [&](int ms) { for (int i = 0; i < ms / 20; ++i) { tick(); Sleep(20); } };
+        { std::lock_guard<std::mutex> lock(g_addr_mu); g_addr_said = {at[0], at[1]}; }
+        g_addr_new = true;
+        play(1500);
+        EXPECT(got(0) > 0 && got(1) == 0 && address_text(g_server.now()) == address_text(&at[0]));
+        play(4500);
+        EXPECT(got(1) > 0 && g_server.now() && *g_server.now() == at[1]);
+        play(4500);
+        got(1);
+        EXPECT(got(0) > 0 && !switched_off()); // and round again
     } else { printf("no such test: %s\n", what.c_str()); return 2; }
     if (online && switched_off()) EXPECT(g_core->closed() && readiness().off);
     g_quit = true;

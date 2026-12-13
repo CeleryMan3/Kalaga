@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
         else if (arg("--tick-rate")) good = whole(10, 240, cfg.tick_rate);
         else if (arg("--kbps")) good = whole(1, 1'000'000, cfg.max_client_kbps);
         else if (arg("--radius")) good = real(1, 100'000, cfg.interest_radius);
-        else if (arg("--password")) cfg.password = argv[++i];
+        else if (arg("--password")) { cfg.password = argv[++i]; if (!mp::valid_password(cfg.password)) { std::fprintf(stderr, "--password: %s\n", mp::kPasswordRule); return 2; } }
         else if (arg("--key-file")) cfg.key_file = argv[++i];
         else if (arg("--authority-radius")) good = real(1, 100'000, cfg.authority_radius);
         else if (std::strcmp(argv[i], "--no-entities") == 0) cfg.entities = false;
