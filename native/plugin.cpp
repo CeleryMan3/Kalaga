@@ -17,6 +17,7 @@
 // Settings are in vicemp.ini beside the DLL (written with enabled=0 on the first run).
 #include "hook.hpp"
 
+#include "build_mark.hpp"
 #include "client_core.hpp"
 #include "logic.hpp"
 #include "model_key.hpp"
@@ -2132,15 +2133,7 @@ void probe_natives() {
 #ifndef VMP_SOURCE
 #define VMP_SOURCE "unknown"
 #endif
-struct BuildMark {
-    char text[33] = "vicemp-build protocol=000 source";
-    char source[sizeof VMP_SOURCE] = VMP_SOURCE;
-    constexpr BuildMark() {
-        text[22] = static_cast<char>('0' + mp::kProtocol / 100); text[23] = static_cast<char>('0' + mp::kProtocol / 10 % 10); text[24] = static_cast<char>('0' + mp::kProtocol % 10);
-        text[32] = '=';
-    }
-};
-extern "C" __declspec(dllexport) constinit const BuildMark vicemp_build{};
+extern "C" __declspec(dllexport) constinit const mp::BuildMark vicemp_build("vicemp", VMP_SOURCE);
 
 // Everything this plugin changed in the game, put back: the controls, the weather, the mission
 // flag, trains, boats and police, what it made for the others. (Not the connection.) Each is a

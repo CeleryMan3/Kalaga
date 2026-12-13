@@ -2,17 +2,19 @@
 """Makes the zip a friend needs to join your server from another PC.
 
   tools/friend_pack.py --server ADDRESS:PORT --name THEIR_NAME [--server-key KEY] [--password WORD] [--out FILE]
+                       [--server-bin FILE]
 
 ADDRESS is how the friend reaches your server: your address on the same network, or the outside
 address `mp-server --open-port` prints (that opens a port on your router while the server runs:
 your choice, this tool does not do it). KEY is the `server key` line mp-server prints; with it the
 friend's game takes no other server for yours. In the zip: vicemp.dll, a vicemp.ini and a page
 of instructions. Your own vicemp.id (who you are to the server) is never put in, nor anything of
-the game. With --password the zip holds the password: give it only to the friend.
+the game. It is made only if the DLL and the server you run (--server-bin, or the newest
+build*/mp-server) speak the same protocol and are both built from the sources here. With --password the zip holds the password: give it only to the friend.
 """
 import argparse, pathlib, re, sys, zipfile
 
-from plugin_stamp import stamp
+from plugin_stamp import server_stamp, stamp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEXT = """Joining {server} (protocol {protocol})
@@ -37,6 +39,13 @@ def fail(why):
     sys.exit("friend_pack: " + why)
 
 
+def read_mark(path, what, how):
+    mark = re.search(what.encode() + rb"-build protocol=(\d{3}) source=([0-9a-z]+)\0", path.read_bytes())
+    if not mark:
+        fail(f"{path} does not say what protocol it speaks (an old build, or not {what}): build it again ({how})")
+    return int(mark[1]), mark[2].decode()
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--server", required=True)
@@ -44,6 +53,7 @@ def main():
     a.add_argument("--server-key", default="")
     a.add_argument("--password", default="")
     a.add_argument("--dll", type=pathlib.Path, default=ROOT / "native/out/vicemp.dll")
+    a.add_argument("--server-bin", type=pathlib.Path, help="the mp-server you run (default: the newest in build*/)")
     a.add_argument("--out", type=pathlib.Path, default=ROOT / "run/vicemp-friend.zip")
     o = a.parse_args()
     port = re.fullmatch(r"(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{1,5})", o.server)
@@ -59,23 +69,26 @@ def main():
         fail("the password must be one line")
     if not o.dll.is_file():
         fail(f"no {o.dll}: build it first (native/build.sh)")
-    # What the DLL itself says it is: it must speak the protocol of the server built from this tree, and be built from it.
-    mark = re.search(rb"vicemp-build protocol=(\d{3}) source=([0-9a-z]+)\0", o.dll.read_bytes())
-    if not mark:
-        fail(f"{o.dll} does not say what protocol it speaks (built before protocol 17, or not vicemp): run native/build.sh")
-    protocol, source = int(mark[1]), mark[2].decode()
-    server = int(re.search(r"kProtocol\s*=\s*(\d+)", (ROOT / "engine/messages.hpp").read_text())[1])
-    if protocol != server:
-        fail(f"{o.dll} speaks protocol {protocol}, the server here {server}: run native/build.sh")
+    # What the two files themselves say they are. The same number is not enough: both must be of the
+    # sources here, so that they are of each other's.
+    server_bin = o.server_bin or max(ROOT.glob("build*/mp-server"), key=lambda p: p.stat().st_mtime, default=None)
+    if not server_bin or not server_bin.is_file():
+        fail(f"no {server_bin or 'mp-server in ' + str(ROOT) + '/build*'}: build the server first, or name the one you run with --server-bin")
+    protocol, source = read_mark(o.dll, "vicemp", "native/build.sh")
+    served, server_source = read_mark(server_bin, "mp-server", "cmake --build")
+    if protocol != served:
+        fail(f"{o.dll} speaks protocol {protocol}, {server_bin} {served}: build both again")
     if source != stamp():
         fail(f"{o.dll} was built from other sources than those here: run native/build.sh")
+    if server_source != server_stamp():
+        fail(f"{server_bin} was built from other sources than those here: build it again (cmake --build)")
     ini = f"enabled=1\nserver={o.server}\nname={o.name}\npassword={o.password}\nserver_key={o.server_key}\ntrace=0\n"
     o.out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(o.out, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(o.dll, "vicemp.dll")
         z.writestr("vicemp.ini", ini)
         z.writestr("READ ME.txt", TEXT.format(server=o.server, protocol=protocol).replace("\n", "\r\n"))
-    print(f"{o.out}: protocol {protocol}, for {o.name} to join {o.server}" + (" (holds the password)" if o.password else ""))
+    print(f"{o.out}: protocol {protocol}, for {o.name} to join {o.server} ({server_bin})" + (" (holds the password)" if o.password else ""))
 
 
 main()

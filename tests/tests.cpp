@@ -1167,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 18);
+    CHECK(kProtocol == 19);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -1999,6 +1999,117 @@ static void test_portmap() {
     }
 }
 
+// The bytes of one sample of everything that is sent, as one number, beside the protocol it was
+// shipped with. Two builds once both said 18 and did not understand each other: the packet had
+// changed and the number had not. If this fails, the wire is another one: raise kProtocol and
+// ADD a line here. Never change a line: somebody has that build.
+struct WirePrint { uint8_t protocol; uint64_t print; };
+constexpr WirePrint kWirePrints[] = {
+    {19, 0xde6220ddd163b72aull},
+};
+static uint64_t wire_print() {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&h](const void* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) { h ^= static_cast<const uint8_t*>(p)[i]; h *= 0x100000001b3ull; }
+    };
+    const auto num = [&](uint64_t v) { uint8_t b[8]; for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>(v >> (8 * i)); mix(b, 8); };
+    uint8_t b[kMaxDatagram];
+    const auto packet = [&](size_t n) { CHECK(n >= 4); num(n); if (n >= 4) { b[2] = 0; mix(b, n); } }; // (not the number itself)
+    const auto key = [](uint8_t (&k)[32], int from) { for (int i = 0; i < 32; ++i) k[i] = static_cast<uint8_t>(from + i); };
+    for (size_t v : {kMaxDatagram, kSealOverhead, kPrefix, kClientPrefix, kConnectPrefix, kHelloSize, kMaxName, kMaxText, kMaxRecords, size_t{kMaxEntitiesPerMsg},
+                     size_t{kMaxShotsPerMsg}, size_t{kLanes}, size_t{kLastMsg}, size_t{kLastRel}, size_t{kEntityBase}, size_t{kMaxOwned}, size_t{kMaxMarks}, size_t{kAbleCount}}) num(v);
+
+    Detail ped, car;
+    ped.ped = kPedAim | kPedArmed | kPedCover; ped.yaw = 33; ped.pitch = -12; ped.ped2 = kPedJump | kPedAway; ped.move = 5; ped.weapon = 0x1234ABCD;
+    car.known = 255; car.on = kCarEngine | kCarHorn; car.open = 3; car.tilt_pitch = -7; car.tilt_roll = 9; car.steer = -30;
+    VehicleLook look;
+    look.known = kLookPaint | kLookHealth | kLookBroken | kLookTyres | kLookWindows | kLookEngine;
+    look.broken = 1; look.primary = 0x112233; look.secondary = 0x445566; look.health = 900; look.tyres = 5; look.windows = 6; look.engine = 777;
+
+    packet(encode_version_reply(b));
+    packet(encode_hello(0x1122334455667788ull, b, sizeof b));
+    ChallengeMsg challenge; challenge.nonce = 1; challenge.cookie = 2; key(challenge.server_pub, 3); packet(encode(challenge, b, sizeof b));
+    ConnectMsg connect; connect.nonce = 4; connect.cookie = 5; key(connect.client_pub, 6); connect.name = "Jason_01"; packet(encode(connect, b, sizeof b));
+    connect.has_id = true; key(connect.id_pub, 7); for (int i = 0; i < 64; ++i) connect.id_sig[i] = static_cast<uint8_t>(99 + i);
+    packet(encode(connect, b, sizeof b));
+    WelcomeMsg welcome; welcome.id = 3; welcome.token = 99; welcome.tick_rate = 60; welcome.server_time = 5; welcome.max_street = 24; welcome.has_spawn = true;
+    welcome.spawn = {1.5f, -2.5f, 3.0f}; welcome.spawn_heading = 0.25f; packet(encode(welcome, b, sizeof b));
+    StateMsg state; state.token = 9; state.seq = 5; state.client_time = 111; state.sample_time = 222; state.rel_ack[0] = 3; state.rel_ack[1] = 4; state.rel_ack[2] = 5;
+    state.pos = {1234.5f, -789.0f, 12.25f}; state.vel = {10.5f, -3.25f, 0.5f}; state.heading = 1.0f; state.heard = 130;
+    state.meta.model = 0x1122334455667788ull; packet(encode(state, 513, b, sizeof b));
+    state.flags = kFlagVehicle; state.meta.model2 = 77; state.meta.car = 1500; state.meta.seat = 2; state.meta.room = 3; state.meta.look = look;
+    state.detail = ped; packet(encode(state, 513, b, sizeof b));
+    state.detail = car; state.meta.seat = 0; packet(encode(state, 513, b, sizeof b));
+    {
+        Writer w(b, sizeof b);
+        SnapshotHeader s; s.seq = 1; s.server_time = 2; s.echo_client_time = 3; s.hold_us = 4; s.ack_seq = 5; s.car = 1030; s.world = 6; s.epoch = 7; s.ride = 1031; s.seat = 1;
+        s.health = 88; s.you = kYouAuthority | kYouCovered; s.life = 9; s.hurt = 10; s.count = 3; encode(s, w);
+        EntityRecord e; e.id = 42; e.pos = {700.5f, -650.25f, -30.0f}; e.vel = {69.5f, -1.0f, 2.0f}; e.heading = -2.5f; e.age_ms = 17; e.gen = 5; e.flags = kFlagVehicle | kFlagTeleport;
+        encode(e, w);
+        e.id = 2000; e.has_meta = e.has_detail = true; e.detail = car; e.meta.owner = 3; e.meta.k = 7; e.meta.kind = Kind::Vehicle; e.meta.model = 11; e.meta.model2 = 12; e.meta.look = look;
+        encode(e, w);
+        e.id = 2001; e.detail = ped; e.meta = {}; e.meta.kind = Kind::Ped; e.meta.model = 13; e.meta.owner = 4; e.meta.k = 8; e.meta.look.known = kLookHealth; e.meta.look.health = 150;
+        encode(e, w);
+        packet(w.size());
+    }
+    EntitiesMsg owned; owned.token = 77; owned.sample_time = 123456; owned.count = 2;
+    owned.e[0].k = 1; owned.e[0].gen = 2; owned.e[0].model = 3; owned.e[0].pos = {1, 2, 3}; owned.e[0].vel = {4, 5, 6}; owned.e[0].heading = 0.5f; owned.e[0].flags = kFlagDead;
+    owned.e[1].k = 63; owned.e[1].gen = 15; owned.e[1].kind = Kind::Vehicle; owned.e[1].model = 4; owned.e[1].model2 = 5; owned.e[1].has_detail = true; owned.e[1].detail = car; owned.e[1].look = look;
+    packet(encode(owned, 9, b, sizeof b));
+    const auto event = [](uint8_t kind) {
+        ReliableMsg m; m.id = static_cast<uint16_t>(500 + kind); m.kind = static_cast<RelKind>(kind); m.player = 2; m.name = "ab"; m.other = 1040; m.value = 1; m.text = "some text";
+        m.damage = 20; m.life = 1; m.hp = 130;
+        return m;
+    };
+    for (uint8_t k = 1; k <= kLastRel; ++k) packet(encode(event(k), b, sizeof b));
+    {
+        Writer w(b, sizeof b); begin(w, Msg::Reliable); // and all of them in one packet
+        for (uint8_t k = 1; k <= kLastRel; ++k) { const ReliableMsg m = event(k); put_reliable(w, m.id, m.kind, m.player, m.name, m.other, m.value, m.text, m.damage, m.life, m.hp); }
+        packet(w.size());
+    }
+    FireMsg fire; fire.token = 1; fire.view_time = 2; fire.origin = {3, 4, 5}; fire.dir = {0, 1, 0}; fire.weapon = 6; packet(encode(fire, 7, b, sizeof b));
+    fire.reach_cm = 1234; fire.wall = true; fire.late[0] = {8, 9}; fire.late[1] = {10, 11}; fire.late_n = 2; packet(encode(fire, 7, b, sizeof b));
+    ShotsMsg shots; shots.count = 2;
+    shots.shots[0].shooter = 1; shots.shots[0].gen = 2; shots.shots[0].weapon = 3; shots.shots[0].origin = {4, 5, 6}; shots.shots[0].dir = {0, 1, 0}; shots.shots[0].reach_dm = 2000;
+    shots.shots[1].shooter = 1; shots.shots[1].gen = 2; shots.shots[1].kind = ShotKind::Flying; shots.shots[1].pid = 9; shots.shots[1].weapon = 3; shots.shots[1].origin = {4, 5, 6}; shots.shots[1].dir = {3, 0, -2};
+    packet(encode(shots, b, sizeof b));
+    ProjectileMsg thrown; thrown.token = 1; thrown.seq = 2; thrown.pid = 3; thrown.weapon = 5; thrown.pos = {6, 7, 8}; thrown.vel = {9, 10, 11}; thrown.from = {1, 2, 3}; thrown.age_ms = 400;
+    packet(encode(thrown, 7, b, sizeof b));
+    thrown.kind = ShotKind::Exploded; thrown.aux = 4; thrown.vel = {}; packet(encode(thrown, 7, b, sizeof b));
+    packet(encode(ChatMsg{1, 2, "hello"}, 7, b, sizeof b));
+    packet(encode(SetVarMsg{1, "time", "12:00:00"}, 7, b, sizeof b));
+    packet(encode(HarmMsg{1, 1040, 3, 250, Cause::Blast}, 7, b, sizeof b));
+    packet(encode(UseMsg{1, 2, 3, 4}, 7, b, sizeof b));
+    packet(encode(AnswerMsg{Answered::Projectile, 2, 1}, b, sizeof b));
+    packet(encode(LookMsg{1, {2, 3, 4}, {5, 6, 7}, true}, b, sizeof b));
+    packet(encode(SawMsg{1, 2, Sight::Wall}, 7, b, sizeof b));
+    packet(encode(MissionMsg{1, 2, 3, 4, "name", "goal"}, 7, b, sizeof b));
+    Ready can; can.kind = ClientKind::Game; can.off = true; can.build = 1; can.on = 2; can.can = 3; can.lost = 4; can.proven = 5; can.faults = 6; can.last_fault = 7;
+    packet(encode(ReadyMsg{1, 2, can}, 7, b, sizeof b));
+    packet(encode_token(Msg::Disconnect, 5, b, sizeof b));
+    packet(encode_reject(Refusal{2}, "why", b, sizeof b));
+    packet(encode_bye(1, Bye{2}, b, sizeof b));
+    packet(encode_path_check(1, 2, b, sizeof b));
+    packet(encode_path_reply(7, 1, 2, b, sizeof b));
+    packet(encode_client_token(Msg::Disconnect, 7, 1, b, sizeof b));
+    // And how a packet is sealed: the key two ends agree on, what stays readable, where the counter goes.
+    uint8_t mine[32], his[32], my_pub[32], his_pub[32], plain[40], sealed[128];
+    key(mine, 1); key(his, 101); x25519_public(my_pub, mine); x25519_public(his_pub, his);
+    for (int i = 0; i < 40; ++i) plain[i] = static_cast<uint8_t>(i);
+    Session session;
+    CHECK(derive_key(session.key, mine, his_pub, my_pub, his_pub, "pw"));
+    for (bool from_server : {false, true}) { const size_t n = seal(session, from_server, plain, sizeof plain, kPrefix, sealed, sizeof sealed); CHECK(n == sizeof plain + kSealOverhead); mix(sealed, n); }
+    return h;
+}
+static void test_wire_print() {
+    const uint64_t now = wire_print();
+    const WirePrint& last = kWirePrints[std::size(kWirePrints) - 1];
+    for (size_t i = 1; i < std::size(kWirePrints); ++i) CHECK(kWirePrints[i - 1].protocol < kWirePrints[i].protocol);
+    CHECK(last.protocol == kProtocol && last.print == now);
+    if (last.protocol == kProtocol && last.print != now) std::printf("  the wire changed: raise kProtocol to %d and add {%d, 0x%016llxull} to kWirePrints\n", kProtocol + 1, kProtocol + 1, static_cast<unsigned long long>(now));
+    else if (last.protocol != kProtocol) std::printf("  kProtocol is %d: add {%d, 0x%016llxull} to kWirePrints\n", kProtocol, kProtocol, static_cast<unsigned long long>(now));
+}
+
 // Another protocol version gets a 4-byte answer naming ours (only to a full-size packet),
 // and the client turns that answer into something it can report. Noise does not hurt the server.
 static void test_version_and_noise() {
@@ -2015,8 +2126,8 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 18);
-    pkt[2] = 17; // the build before this one: its states are laid out differently, so it is told to update, not let in
+    static_assert(kProtocol == 19);
+    pkt[2] = 18; // the build before this one: it takes one event from a packet, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     n = raw.recv(in, sizeof in, from);
@@ -5110,6 +5221,7 @@ int main() {
     test_handshake_restart();
     test_address_change();
     test_address_takeover();
+    test_wire_print();
     test_version_and_noise();
     test_ipv6();
     test_join_limiter();

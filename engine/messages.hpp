@@ -80,7 +80,9 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 18;
+// One number for one wire: what changes a byte of it, or how many things a packet may hold, takes the
+// next (test_wire_print fails otherwise). Two builds that say the same number must understand each other.
+constexpr uint8_t kProtocol = 19;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;

@@ -16,12 +16,19 @@
 // --close-port removes a forwarding that a run which died (a power cut) left on the router.
 // --world keeps players' last places, the world's variables and scripts' data between runs.
 // --script loads a Lua file (engine/script.hpp says what a script can do); may be given more than once.
+// --version says the protocol and the sources it was built from, and nothing else happens.
 // Without --bind it listens on every address, IPv4 and IPv6.
 // While it runs, type commands on its terminal: help lists them (players, kick, ban, say, save...).
 #include "server.hpp"
+#include "build_mark.hpp"
 #include "messages.hpp"
 #include "portmap.hpp"
 #define MP_PROTOCOL static_cast<int>(mp::kProtocol)
+#ifndef MP_SOURCE
+#define MP_SOURCE "unknown"
+#endif
+// tools/friend_pack.py reads this out of the file; --version prints it.
+extern "C" constinit const mp::BuildMark mp_server_build("mp-server", MP_SOURCE);
 
 #include <algorithm>
 #include <atomic>
@@ -131,6 +138,7 @@ private:
 };
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) { std::printf("%s\n", reinterpret_cast<const char*>(&mp_server_build)); return 0; }
     mp::ServerConfig cfg;
     bool open_port = false, check_router = false, close_port = false;
     for (int i = 1; i < argc; ++i) {

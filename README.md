@@ -494,6 +494,16 @@ A projectile's own "I have exploded" would be better than looking for an explosi
 
 - **Several events share a packet.** What must arrive (hits, explosions, who joins) went out one to a packet: fifty explosions at once in a crowd of 100 were 5,000 of them in one tick.
 
-Tests: 21,572 checks, release and ASan + UBSan, 0 failed. Not run in the real game yet. Not met at the time of
-writing: the tick's 8 ms at p99 with 100 players in one crowd, half of them shooting and throwing (16 ms before
-events shared packets; not measured on a quiet machine since).
+With 100 players in one crowd, half of them shooting and throwing, the tick's p99 went from 16.2 ms to 6.6 ms
+(the target is 8), measured on the same machine while it was idle.
+
+## Added 2026-12-13 (protocol 19): one number, one wire
+
+Server, bots and plugin must all be protocol 19.
+
+- **Do not use protocol 18.** Two builds carry that number and do not understand each other: from `10c204f` on several events share a packet, and the build before it (`60e128c`) throws such a packet away. It joined and then missed hits, chat and who comes and goes, without a word. Nothing else changed in 19: the number is the fix.
+- **The tests know the wire.** One sample of every message, and several events in one packet, are kept as one number beside the protocol they were shipped with. When the bytes change and the protocol does not, the tests fail and say what to do.
+- **`tools/mixed_build.sh [REVISION]`** builds another version and plays it against this one, both ways. Different numbers: each must be told so and stay out. The same number: both must get in and hear events sent together. Run on the two builds that said 18, it fails.
+- **`tools/friend_pack.py` reads the server too.** `mp-server` says its protocol and sources (`--version`), as the DLL does. The zip is made only if both speak the same protocol and both were built from the sources here. `--server-bin` names the server you run; without it, it is the newest `build*/mp-server`.
+
+Tests: 21,619 checks, release and ASan + UBSan, 0 failed. Not run in the real game yet, and two real games have not met yet.
