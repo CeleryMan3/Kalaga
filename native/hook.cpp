@@ -542,6 +542,7 @@ uint64_t* call(uint64_t id, const uint64_t* args, int argc) {
     if (g_cleaning && is_core(id) && native_faults(id)) return ret; // the clean-up does without the one that failed
     auto it = g_natives.find(id);
     if (it == g_natives.end()) return ret;
+    memset(in, 0, sizeof(in)); // what a native reads past what it is given is nothing, not the last call's
     memcpy(in, args, sizeof(uint64_t) * static_cast<size_t>(argc));
     NativeContext ctx{in, ret, argc, 4};
     if (int code = call_handler(it->second, &ctx)) {
@@ -635,10 +636,11 @@ int spawn_poll(SpawnTask& task, Entity& out) {
         memcpy(&out, &q[5], sizeof(Entity));
         return out.valid() ? 1 : -1;
     }
-    if (++task.frames > 600) { // stays pinned: releasing a running task corrupts the heap. Set aside until it is done
+    if (!task.since_ms) task.since_ms = GetTickCount64();
+    if (GetTickCount64() - task.since_ms > 10'000) { // stays pinned: releasing a running task corrupts the heap. Set aside until it is done
         if (g_stalled_n < kMaxStalled) g_stalled[g_stalled_n++] = task;
         task.active = false;
-        log("spawn: not done after 600 frames (%d set aside)", g_stalled_n);
+        log("spawn: not done after 10 s (%d set aside)", g_stalled_n);
         return -1;
     }
     return 0;

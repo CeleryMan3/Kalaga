@@ -138,7 +138,7 @@ void probe_car(Entity me, uint64_t now) {
         for (int i = 0; i < n && !model; ++i) if (found[i].valid() && native::DOES_ENTITY_EXIST(found[i]) && !is_ours(found[i])) model = native::GET_ENTITY_MODEL(found[i]);
         if (!model) { if (now - p.since_us > 30'000'000) over("no car about to make another like it: done without one"); return; }
         if (!model_ready(model, now)) return;
-        if (g_spawning != -1) return;
+        if (making_any()) return;
         if (!spawn_vehicle_begin(model, v3(p.start + mp::Vec3{0, 0, 0.3f}), way, p.task)) return over("the game made no car: done");
         native::SET_ENTITY_COORDS_NO_OFFSET(p.pu.body, v3(p.start - p.dir * 3.0f));
         p.phase = 4; p.since_us = now;
@@ -265,7 +265,7 @@ void probe_frame(Entity me, mp::Vec3 here, uint64_t now) {
         const bool ready = !native::IS_PED_IN_ANY_VEHICLE(me) && (here - p.was).length2() < 0.01f;
         p.was = here;
         if (!ready || !p.since_us) { p.since_us = now; return; }
-        if (now - p.since_us < 6'000'000 || g_spawning != -1) return;
+        if (now - p.since_us < 6'000'000 || making_any()) return;
         probe_rays(me, here, now);
         p.lane = std::clamp(p.best - 3.0f, 0.0f, 16.0f);
         if (p.lane < 5.0f) { log("probe: no 8 m of open ground here (%.1f m): stand somewhere open", p.best); p.since_us = now; return; }

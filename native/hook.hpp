@@ -100,7 +100,7 @@ bool read_mem(uint64_t address, void* out, size_t n);
 // Creating a ped or a vehicle is asynchronous in this game: begin, then poll once a frame.
 struct SpawnTask {
     uint64_t holder[4] = {};
-    int frames = 0;
+    uint64_t since_ms = 0;
     bool active = false;
 };
 bool spawn_ped_begin(uint64_t model_key, Vector3 pos, float heading, SpawnTask& task);
@@ -148,6 +148,7 @@ inline void SET_ENTITY_AS_MISSION_ENTITY(Entity e) { invoke<void>(0xF7D1A79123E6
 inline void SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(Entity e, int on) { invoke<void>(0x9268240B607556B2ull, e, on); }
 // The handle goes in by reference, as every out-cell does here: 16-byte aligned, the game writes it 16 bytes at a time.
 inline void DELETE_PED(Entity* e) { alignas(16) Entity c = *e; invoke<void>(0x066C9A3A33F10EBFull, reinterpret_cast<uint64_t>(&c)); *e = c; }
+inline void SET_ENTITY_AS_NO_LONGER_NEEDED(Entity* e) { alignas(16) Entity c = *e; invoke<void>(0xE9D4698BB68E2D07ull, reinterpret_cast<uint64_t>(&c)); *e = c; }
 inline void DELETE_ENTITY(Entity* e) { alignas(16) Entity c = *e; invoke<void>(kDeleteEntity, reinterpret_cast<uint64_t>(&c)); *e = c; }
 // Models stream in: ask, then wait until loaded, before creating anything of that model.
 inline void REQUEST_MODEL(uint64_t key) { invoke<void>(0x9DB903CF05D701C5ull, key, 0); }

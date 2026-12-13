@@ -182,11 +182,16 @@ struct Puppet {
 };
 std::unordered_map<uint16_t, Puppet> g_puppets; // by id
 enum class Part { Body, Car, Driver };
-SpawnTask g_spawn;       // one creation at a time
-int g_spawning = -1;     // the id it is for
-Part g_spawning_part = Part::Body;
-uint64_t g_spawning_model = 0;
-uint16_t g_spawning_car = mp::kNoLink;
+struct Making {               // a creation under way
+    SpawnTask task;
+    int id = -1;               // what it is for; -1: none, -2: not wanted any more (what comes out is deleted)
+    Part part = Part::Body;
+    uint64_t model = 0;
+    uint16_t car = mp::kNoLink;
+} g_making[4];                 // the game makes things over some frames (0.2 to 0.8 s seen): a crowd one by one would take minutes
+bool making(int id) { for (const Making& m : g_making) if (m.id == id) return true; return false; }
+bool making_any() { for (const Making& m : g_making) if (m.id != -1) return true; return false; }
+void unwant(int id) { for (Making& m : g_making) if (m.id == id) m.id = -2; }
 uint64_t g_spawn_retry_us = 0;
 std::unordered_map<uint64_t, uint64_t> g_model_asked; // model key -> when it was last requested
 // A thing whose creation keeps failing waits longer each time (5, 10, 20 ... 120 s), so the next
@@ -233,6 +238,7 @@ float g_prev_heading = 0, g_car_turn = 0; // our own car's turn rate, radians a 
 std::unordered_map<uint16_t, uint64_t> g_near_us;
 std::atomic<bool> g_warp_dirty{false};
 int g_warp_n = 0;
+uint64_t g_own_trip_us = 0; // when we were last dead, or another character: a jump then is ours alone
 bool g_mission_flag_set = false, g_listed = false;
 uint64_t g_next_hold_us = 0;
 Entity g_last_car;            // the car we last sat in: it stays ours where we left it
@@ -376,6 +382,10 @@ void load_settings() {
         auto eq = s.find('=');
         if (s.empty() || s[0] == '#' || eq == std::string::npos) continue;
         std::string k = s.substr(0, eq), v = s.substr(eq + 1);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        while (!k.empty() && (k.front() == ' ' || k.front() == '\t')) k.erase(0, 1);
+        if (k != "password") while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(0, 1);
+        if (k == "name" && !mp::valid_name(v)) log("vicemp.ini: '%s' cannot be a name (1 to 20 of A-Z a-z 0-9 _ . -): '%s' it is", v.c_str(), g_cfg.name.c_str());
         if (k == "enabled") g_cfg.enabled = v == "1";
         else if (k == "server") g_cfg.server = v;
         else if (k == "name" && mp::valid_name(v)) g_cfg.name = v;
@@ -525,8 +535,26 @@ Vector3 v3(mp::Vec3 p) { return Vector3{p.x, p.y, p.z, 0}; }
 // The game's heading is radians from +Y, anticlockwise: facing (-sin h, cos h).
 float heading_along(float dx, float dy) { return std::atan2(-dx, dy); }
 
-// Never the car we sit in, never ourselves, whoever asks: only the handle is dropped then.
+// Cars that were in our hands and are not now: one we left for another, one taken from another
+// player. They stay here for the moment, so that the car the server keeps standing in its place is
+// this one and not a second one inside it (own_double); then the game has them back.
+struct Former { Entity e; uint64_t until_us = 0; bool held = false; }; // held: marked as a script's (by us)
+std::vector<Former> g_former;
+void former(Entity e, bool held, uint64_t now) {
+    if (!e.valid()) return;
+    for (Former& f : g_former) if (f.e == e) { f.until_us = now + 20'000'000; f.held |= held; return; }
+    g_former.push_back({e, now + 20'000'000, held});
+}
+bool is_former(Entity e) { return std::any_of(g_former.begin(), g_former.end(), [&](const Former& f) { return f.e == e; }); }
+void drop_former(Entity e) { std::erase_if(g_former, [&](const Former& f) { return f.e == e; }); }
+
+// Never the car we sit in, never ourselves, whoever asks: only the handle is dropped then. (That
+// car goes on as the player's own: it can be damaged again, and goes back to the game later.)
 void delete_entity(Entity& e) {
+    if (e.valid() && e == g_my_car && !native_faults(native::kEntityExists) && native::DOES_ENTITY_EXIST(e)) {
+        native::SET_ENTITY_INVINCIBLE(e, 0);
+        former(e, true, mp::now_us());
+    }
     // (In the clean-up after a fault the native that faulted is not asked again: whether the
     // thing is still there is then not known, and a ped has another way to go.)
     if (e.valid() && !(e == g_my_car) && !(e == g_me) && (native_faults(native::kEntityExists) || native::DOES_ENTITY_EXIST(e))) {
@@ -560,13 +588,15 @@ void remove_puppet(uint16_t id, uint64_t now = 0) {
     else if (!(pu.body == g_my_car)) delete_entity(pu.body); // not from under us: a car whose wheel we took stays
     let_go(pu.car_sid, pu.car, pu.car_model, now);
     g_puppets.erase(it);
-    if (g_spawning == id) g_spawning = -2; // its creation is still running: what comes out is deleted
+    unwant(id); // its creation is still running: what comes out is deleted
 }
 
 // The car the server calls `sid`, if this game has it already under another holder: a
 // player's puppet that drove it, a car that stood, one let go a moment ago, or our own.
 // It is taken from that holder. `self`: the puppet asking. `mine_ok`: the car we sit in may be
 // taken too (a car that stands, or another player's to drive while we only ride in it).
+bool is_ours(Entity e);
+mp::Vec3 vec(Vector3 v);
 Entity adopt_car(uint16_t sid, uint64_t model, uint16_t self, bool mine_ok) {
     if (!mp::is_entity(sid)) return {};
     auto usable = [&](Entity e, uint64_t m) { return e.valid() && m == model && (mine_ok || !(e == g_my_car)) && native::DOES_ENTITY_EXIST(e); };
@@ -595,9 +625,22 @@ Entity adopt_car(uint16_t sid, uint64_t model, uint16_t self, bool mine_ok) {
         g_own = {};
         if (g_last_car == e) g_last_car = Entity{};
         native::SET_ENTITY_AS_MISSION_ENTITY(e);
+        native::SET_ENTITY_INVINCIBLE(e, 1); // theirs to damage now
         return e;
     }
     return {};
+}
+
+// A car the server keeps standing may be one of this game's own that it is not known to be: the
+// one we left before the last, or (a new session: ids are a session's) the one we have now. Two
+// cars are never within 1.5 m of each other: of that model and there, it is that one.
+Entity own_double(uint64_t model, mp::Vec3 at) {
+    auto is = [&](Entity e) {
+        return e.valid() && native::DOES_ENTITY_EXIST(e) && !is_ours(e) && native::GET_ENTITY_MODEL(e) == model && (vec(native::GET_ENTITY_COORDS(e)) - at).length2() < 1.5f * 1.5f;
+    };
+    for (const Former& f : g_former) if (!(f.e == g_my_car) && !(f.e == g_last_car) && is(f.e)) return f.e;
+    if (is(g_last_car)) return g_last_car;
+    return g_at_wheel && is(g_my_car) ? g_my_car : Entity{};
 }
 
 // The game's car for an id, wherever it is held (for someone who rides in it).
@@ -636,14 +679,23 @@ void take_granted(uint16_t id, Entity my_car, bool at_wheel) {
         e = pu.body; pu.body = Entity{};
         delete_entity(pu.driver); // the stand-in at its wheel (the game pulled it out as we got in)
         g_puppets.erase(it);
-        if (g_spawning == id) g_spawning = -2;
+        unwant(id);
     } else if (auto lo = g_loose.find(id); lo != g_loose.end() && lo->second.e == my_car) {
         e = lo->second.e;
         g_loose.erase(lo);
+    } else {
+        for (auto& [who, pu] : g_puppets) { // the car a player's puppet had: that player is out of it
+            if (mp::is_entity(who) || !(pu.car == my_car) || pu.car_sid != id) continue;
+            e = pu.car;
+            pu.car = Entity{}; pu.car_sid = mp::kNoLink; pu.seated = false;
+            break;
+        }
     }
     if (!e.valid()) return;
     native::SET_ENTITY_INVINCIBLE(e, 0);
+    if (g_last_car.valid() && !(g_last_car == e)) former(g_last_car, false, mp::now_us());
     g_own = {e, id}; g_last_car = e;
+    former(e, true, mp::now_us()); // (marked as a script's since it was made, or taken)
     static int said = 0;
     if (said < 10) { said++; log("the server gave us car %u: it is ours now", id); }
 }
@@ -675,6 +727,34 @@ void follow_seat(Entity me, Entity my_car, bool at_wheel, uint64_t now) {
     if (g_cfg.chat) chat_note(L"(no free seat in that car)");
 }
 
+// Two got into one car at the same moment, each in its own game, and the server gave the wheel to
+// the other: to everyone else we are on foot in the road then, and they are in our lap. Half a
+// second of that and we move to a free seat, or get out.
+void yield_wheel(Entity me, Entity my_car, uint16_t held, uint64_t now) {
+    static uint64_t since = 0;
+    const auto& reps = g_core->replicas();
+    uint16_t who = mp::kNoLink;
+    if (mp::is_entity(held) && g_core->my_car() != held)
+        for (uint16_t id : g_core->live()) {
+            const mp::Replica& r = reps[id];
+            if (!mp::is_entity(id) && r.has_meta && (r.sample.flags & mp::kFlagVehicle) && r.meta.seat == 0 && r.meta.car == held && now - r.updated_local_us < 1'000'000) { who = id; break; }
+        }
+    if (who == mp::kNoLink) { since = 0; return; }
+    if (!since) since = now;
+    if (now - since < 500'000) return;
+    since = 0;
+    const int seats = g_can.passengers ? std::clamp(native::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(my_car), 0, 15) : 1;
+    for (int seat = 0; seat < seats; ++seat) {
+        if (native::GET_PED_IN_VEHICLE_SEAT(my_car, seat).valid()) continue;
+        native::SET_PED_INTO_VEHICLE(me, my_car, seat);
+        log("player %u got the wheel of car %u first: we are in seat %d", who, held, seat);
+        if (g_cfg.chat) chat_note(L"(someone else got the wheel first)");
+        return;
+    }
+    if (g_can.leave) native::TASK_LEAVE_VEHICLE(me, my_car);
+    log("player %u got the wheel of car %u first, and there is no other seat: getting out", who, held);
+}
+
 bool is_ours(Entity e);
 // A street car of ours (index k, generation gen) another player took the wheel of in their game:
 // it is that player's car now, id `id`. It leaves our street list, its driver of ours goes, and it
@@ -686,7 +766,14 @@ void give_away(int k, const GivenIn& g, Entity me, Entity my_car, uint64_t now) 
     Entity e = x.e;
     const uint64_t model = x.model;
     x.used = false; x.e = Entity{};
-    if (!e.valid() || e == my_car || !native::DOES_ENTITY_EXIST(e)) return;
+    if (!e.valid() || !native::DOES_ENTITY_EXIST(e)) return;
+    if (e == my_car) { // we got in as well, and the server heard the other first: it waits under that id, and yield_wheel gives it up
+        if (g_last_car == e) g_last_car = Entity{};
+        if (g_own.e == e) g_own = {};
+        native::SET_ENTITY_AS_MISSION_ENTITY(e);
+        g_loose[g.id] = {e, model, now + 2'000'000};
+        return;
+    }
     Entity driver = native::GET_PED_IN_VEHICLE_SEAT(e, -1);
     if (driver.valid() && !(driver == me) && !native::IS_PED_A_PLAYER(driver) && !is_ours(driver) && !native::IS_ENTITY_A_MISSION_ENTITY(driver)) delete_entity(driver);
     native::SET_ENTITY_AS_MISSION_ENTITY(e); // ours to keep or delete, not the street's
@@ -710,7 +797,7 @@ void release_unwanted_models(uint64_t now, bool all = false) {
     last = now;
     for (auto it = g_model_wanted.begin(); it != g_model_wanted.end();) {
         const uint64_t key = it->first;
-        if (!all && (now - it->second < 30'000'000 || (g_spawning != -1 && key == g_spawning_model))) { ++it; continue; }
+        if (!all && (now - it->second < 30'000'000 || std::any_of(std::begin(g_making), std::end(g_making), [&](const Making& m) { return m.id != -1 && m.model == key; }))) { ++it; continue; }
         it = g_model_wanted.erase(it);
         g_model_asked.erase(key);
         if (g_can.release) native::SET_MODEL_AS_NO_LONGER_NEEDED(key);
@@ -743,7 +830,7 @@ bool model_ready(uint64_t key, uint64_t now) {
     return false;
 }
 
-// One thing is made at a time. Everything that is wanted in a frame asks (and its model is
+// A few things are made at a time. Everything that is wanted in a frame asks (and its model is
 // requested); the one that matters most is begun at the frame's end: players and their cars
 // before street life, then whatever is nearest.
 struct Wanted { bool any = false; uint16_t id = 0; Part part = Part::Body; uint64_t model = 0; mp::Vec3 at; float heading = 0, score = 0; } g_wanted;
@@ -776,7 +863,8 @@ void spawn_failed(uint16_t id, uint64_t model, uint64_t now) {
     if (f.n == 3) log("making %s %u (model %016llX) failed three times: tried less often", mp::is_entity(id) ? "thing" : "player", id, static_cast<unsigned long long>(model));
 }
 void want(uint16_t id, Part part, uint64_t model, mp::Vec3 at, float heading, uint64_t now) {
-    if (g_spawning != -1 || now < g_spawn_retry_us || backed_off(id, model, now) || !model_kind_ok(model, makes_vehicle(id, part)) || !model_ready(model, now)) return;
+    if (backed_off(id, model, now) || !model_kind_ok(model, makes_vehicle(id, part)) || !model_ready(model, now)) return; // (its model is asked for whatever else is being made)
+    if (now < g_spawn_retry_us || making(id) || !making(-1)) return;
     const float score = (at - g_here).length2() + (mp::is_entity(id) ? 1.0e6f : 0.0f);
     if (g_wanted.any && g_wanted.score <= score) return;
     g_wanted = {true, id, part, model, at, heading, score};
@@ -785,26 +873,25 @@ void spawn_begin_wanted(uint64_t now) {
     if (!g_wanted.any) return;
     const Wanted w = g_wanted;
     g_wanted = {};
-    if (g_spawning != -1 || now < g_spawn_retry_us) return;
-    bool ok = makes_vehicle(w.id, w.part) ? spawn_vehicle_begin(w.model, v3(w.at), w.heading, g_spawn) : spawn_ped_begin(w.model, v3(w.at), w.heading, g_spawn);
+    Making* m = std::find_if(std::begin(g_making), std::end(g_making), [](const Making& x) { return x.id == -1; });
+    if (m == std::end(g_making) || now < g_spawn_retry_us) return;
+    bool ok = makes_vehicle(w.id, w.part) ? spawn_vehicle_begin(w.model, v3(w.at), w.heading, m->task) : spawn_ped_begin(w.model, v3(w.at), w.heading, m->task);
     if (!ok) { g_spawn_retry_us = now + 1'000'000; spawn_failed(w.id, w.model, now); return; } // (the game may refuse this model, or anything for now)
-    g_spawning = w.id; g_spawning_part = w.part; g_spawning_model = w.model;
-    g_spawning_car = w.part == Part::Car ? g_core->replicas()[w.id].meta.car : mp::kNoLink;
+    m->id = w.id; m->part = w.part; m->model = w.model;
+    m->car = w.part == Part::Car ? g_core->replicas()[w.id].meta.car : mp::kNoLink;
 }
 
-void spawn_finish(uint64_t now) {
-    if (spawn_stalled()) { // one that ran past its time and finished after all: what it made is not wanted any more
-        Entity late;
-        if (spawn_reap(late) && late.valid()) delete_entity(late);
-    }
-    if (g_spawning == -1) return;
+void finish_one(Making& m, uint64_t now) {
     Entity e;
-    int st = spawn_poll(g_spawn, e);
+    const int st = spawn_poll(m.task, e);
     if (st == 0) return;
-    int id = g_spawning;
-    g_spawning = -1;
-    release_model(g_spawning_model); // made (or refused): what was made holds its model itself
-    if (st < 0) { g_spawn_retry_us = now + 1'000'000; if (id >= 0) spawn_failed(static_cast<uint16_t>(id), g_spawning_model, now); return; }
+    const int id = m.id;
+    const Part part = m.part;
+    const uint64_t made = m.model;
+    const uint16_t for_car = m.car;
+    m.id = -1;
+    if (std::none_of(std::begin(g_making), std::end(g_making), [&](const Making& x) { return x.id != -1 && x.model == made; })) release_model(made); // made (or refused): what was made holds its model itself
+    if (st < 0) { g_spawn_retry_us = now + 1'000'000; if (id >= 0) spawn_failed(static_cast<uint16_t>(id), made, now); return; }
     if (id >= 0) g_spawn_fail.erase(static_cast<uint16_t>(id));
     const auto key = static_cast<uint16_t>(id);
     auto it = id >= 0 ? g_puppets.find(key) : g_puppets.end();
@@ -817,28 +904,28 @@ void spawn_finish(uint64_t now) {
     const bool vehicle = owned && r.meta.kind == mp::Kind::Vehicle;
     const uint64_t body_model = r.has_meta && r.meta.model ? r.meta.model : g_cfg.model;
     uint64_t model = body_model;
-    if (g_spawning_part == Part::Car) {
+    if (part == Part::Car) {
         const bool drives = r.has_meta && (r.sample.flags & mp::kFlagVehicle) && r.meta.seat == 0 &&
-                            mp::is_entity(g_spawning_car) && r.meta.car == g_spawning_car && r.meta.car == pu.car_sid && !pu.car.valid();
+                            mp::is_entity(for_car) && r.meta.car == for_car && r.meta.car == pu.car_sid && !pu.car.valid();
         model = drives ? r.meta.model2 : 0;
-    } else if (g_spawning_part == Part::Driver) {
+    } else if (part == Part::Driver) {
         const bool has_car = vehicle && pu.body_model == body_model && pu.body.valid() && native::DOES_ENTITY_EXIST(pu.body);
         model = has_car ? r.meta.model2 : 0;
     }
-    if (model != g_spawning_model) { delete_entity(e); return; }
+    if (model != made) { delete_entity(e); return; }
     native::SET_ENTITY_AS_MISSION_ENTITY(e);
     // Another game's ped can be hurt here (what it loses is told to its owner); everything
     // else we make cannot: a player's damage is the server's to decide.
     // (A ped the server keeps, put there by a script, is nobody's to hurt.)
-    const bool npc = g_cfg.npc_damage && g_spawning_part == Part::Body && owned && r.meta.kind == mp::Kind::Ped && r.meta.owner != mp::kNoLink;
+    const bool npc = g_cfg.npc_damage && part == Part::Body && owned && r.meta.kind == mp::Kind::Ped && r.meta.owner != mp::kNoLink;
     if (!npc) native::SET_ENTITY_INVINCIBLE(e, 1);
     if (g_can.visible) native::SET_ENTITY_VISIBLE(e, true);
-    if (g_cfg.harden_puppets && g_can.flee && (g_spawning_part == Part::Driver || (g_spawning_part == Part::Body && !vehicle))) native::SET_PED_FLEE_ATTRIBUTES(e, 0, false); // a ped: it stays where its own game has it
-    if (g_spawning_part == Part::Car) { delete_entity(pu.car); pu.car = e; pu.car_model = g_spawning_model; pu.seated = false; pu.details_car = {}; pu.tilted = false; native::SET_VEHICLE_ENGINE_ON(e); }
-    else if (g_spawning_part == Part::Driver) { delete_entity(pu.driver); pu.driver = e; native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_INTO_VEHICLE(e, pu.body, -1); }
+    if (g_cfg.harden_puppets && g_can.flee && (part == Part::Driver || (part == Part::Body && !vehicle))) native::SET_PED_FLEE_ATTRIBUTES(e, 0, false); // a ped: it stays where its own game has it
+    if (part == Part::Car) { delete_entity(pu.car); pu.car = e; pu.car_model = made; pu.seated = false; pu.details_car = {}; pu.tilted = false; native::SET_VEHICLE_ENGINE_ON(e); }
+    else if (part == Part::Driver) { delete_entity(pu.driver); pu.driver = e; native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_INTO_VEHICLE(e, pu.body, -1); }
     else {
         delete_entity(pu.body);
-        pu.body = e; pu.body_model = g_spawning_model; pu.seated = false; pu.pace = 0; pu.dead = false; pu.enter_us = pu.leave_us = 0; pu.tilted = false;
+        pu.body = e; pu.body_model = made; pu.seated = false; pu.pace = 0; pu.dead = false; pu.enter_us = pu.leave_us = 0; pu.tilted = false;
         pu.hp = npc ? native::GET_ENTITY_HEALTH(e) : 0; pu.check_us = 0; pu.ped2 = 0; pu.details_car = {};
         // Its health is the server's count: a ped that comes into view hurt is hurt here too.
         if (npc && r.meta.look.known == mp::kLookHealth && r.meta.look.health > 0 && r.meta.look.health < pu.hp) {
@@ -850,6 +937,13 @@ void spawn_finish(uint64_t now) {
         else { native::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, 1); native::SET_PED_KEEP_TASK(e, 1); }
         if (!owned) log("player %d is shown", id);
     }
+}
+void spawn_finish(uint64_t now) {
+    if (spawn_stalled()) { // one that ran past its time and finished after all: what it made is not wanted any more
+        Entity late;
+        if (spawn_reap(late) && late.valid()) delete_entity(late);
+    }
+    for (Making& m : g_making) if (m.id != -1) finish_one(m, now);
 }
 
 mp::Vec3 vec(Vector3 v);
@@ -978,7 +1072,7 @@ float sight_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
     return std::max(shut, 0.5f);
 }
 constexpr int kRayMap = 1, kRayBullet = 31; // what a ray asks about: the map alone, which is the same in every game; all that stops a bullet
-float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
+float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) { // me: what it goes out of (ourselves, or the car we shoot from)
     if (g_can.ray) {
         bool hit = false;
         Vector3 at{};
@@ -1105,7 +1199,14 @@ void read_vehicle(Entity car, Entity driver, mp::Detail& d, mp::VehicleLook& loo
     }
     if (g_can.windows) {
         look.known |= mp::kLookWindows;
+        // The game also says "not intact" of a window the car does not have (four of eight on a whole
+        // saloon). Only one that was seen whole on a car of that model can be gone from it.
+        static std::unordered_map<uint64_t, uint8_t> whole;
+        if (whole.size() > 4096) whole.clear();
+        uint8_t& has = whole[native::GET_ENTITY_MODEL(car)];
         for (int window = 0; window < 8; ++window) if (!native::WINDOW_INTACT(car, window)) look.windows |= static_cast<uint8_t>(1 << window);
+        has |= static_cast<uint8_t>(~look.windows);
+        look.windows &= has;
     }
     if (g_can.rotation) {
         const Vector3 rot = native::GET_ENTITY_ROTATION(car);
@@ -1780,7 +1881,7 @@ void share_world(Entity me, Entity my_car, mp::Vec3 here, uint64_t now, bool str
     const float r2 = g_cfg.street_radius * g_cfg.street_radius;
     for (int i = 0; i < n; ++i) {
         Entity e = found[i];
-        if (e == me || e == my_car || e == g_last_car || is_ours(e) || !native::DOES_ENTITY_EXIST(e)) continue; // the car we left is shown by the others as ours, parked
+        if (e == me || e == my_car || e == g_last_car || is_ours(e) || is_former(e) || !native::DOES_ENTITY_EXIST(e)) continue; // the car we left is shown by the others as ours, parked
         bool ped = native::IS_ENTITY_A_PED(e);
         if (!ped && !native::IS_ENTITY_A_VEHICLE(e)) continue;
         if (ped && (native::IS_PED_A_PLAYER(e) || native::IS_PED_IN_ANY_VEHICLE(e))) continue; // a driver comes with its car
@@ -1870,10 +1971,11 @@ void clear_street(Entity me, Entity my_car, mp::Vec3 here) {
     int m = nearby(native::kNearbyVehicles, me, found + n, 80);
     if (m > 0) n += m;
     const float r2 = (g_cfg.street_radius + 30.0f) * (g_cfg.street_radius + 30.0f);
+    const Entity boarding = g_can.boarding ? native::GET_VEHICLE_PED_IS_ENTERING(me) : Entity{}; // the one we are getting into
     int removed = 0;
     for (int i = 0; i < n; ++i) {
         Entity e = found[i];
-        if (e == me || e == my_car || e == g_last_car || is_ours(e) || !native::DOES_ENTITY_EXIST(e) || native::IS_ENTITY_A_MISSION_ENTITY(e)) continue;
+        if (e == me || e == my_car || e == g_last_car || (boarding.valid() && e == boarding) || is_ours(e) || is_former(e) || !native::DOES_ENTITY_EXIST(e) || native::IS_ENTITY_A_MISSION_ENTITY(e)) continue;
         bool ped = native::IS_ENTITY_A_PED(e);
         if (!ped && !native::IS_ENTITY_A_VEHICLE(e)) continue;
         if (ped) {
@@ -2017,7 +2119,7 @@ void undo_world() {
 }
 void undo_puppets() {
     delete_probe();
-    if (g_spawning >= 0) g_spawning = -2; // a creation still running: what comes out is deleted
+    for (Making& m : g_making) if (m.id >= 0) m.id = -2; // a creation still running: what comes out is deleted
     while (!g_puppets.empty()) remove_puppet(g_puppets.begin()->first);
     for (auto& [sid, l] : g_loose) delete_entity(l.e); // (not the car we sit in: delete_entity leaves it)
     g_loose.clear();
@@ -2037,7 +2139,7 @@ void undo_game(bool going = false) {
 // called once on the tick thread. Whatever can be undone is; the server is told why and that we left.
 bool after_switched_off() { // a creation still under way: what comes out of it is removed
     spawn_finish(mp::now_us());
-    return g_spawning != -1 || spawn_stalled() > 0;
+    return making_any() || spawn_stalled() > 0;
 }
 void on_switched_off() {
     g_quit = true; // the keep-alive thread stops
@@ -2065,6 +2167,7 @@ DWORD WINAPI keepalive(LPVOID) {
             uint8_t buf[2048];
             for (int i = 0; i < 512; i++) {
                 int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof buf, 0);
+                if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) continue; // longer than any of ours: not the server's
                 if (n <= 0) break;
                 g_core->on_packet(buf, static_cast<size_t>(n), now);
             }
@@ -2122,7 +2225,7 @@ void trace_puppets(mp::Vec3 here, uint64_t now) {
         const bool rides = !ent && r.has_meta && (r.sample.flags & mp::kFlagVehicle);
         if (rides) want_seat = static_cast<int>(r.meta.seat) - 1;
         if (!there) {
-            state = it == g_puppets.end() ? "not-shown" : g_spawning == id ? "being-made" : fails && now < failed->second.until_us ? "given-up-for-now" : fails ? "failed-trying-again" : "waiting";
+            state = it == g_puppets.end() ? "not-shown" : making(id) ? "being-made" : fails && now < failed->second.until_us ? "given-up-for-now" : fails ? "failed-trying-again" : "waiting";
             if (it != g_puppets.end()) g_off.missing++;
         } else {
             const Puppet& pu = it->second;
@@ -2213,6 +2316,7 @@ void frame() {
         uint8_t buf[2048];
         for (int i = 0; i < 256; i++) {
             int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof buf, 0);
+            if (n == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE) continue; // longer than any of ours: not the server's
             if (n <= 0) break;
             g_core->on_packet(buf, static_cast<size_t>(n), now);
         }
@@ -2331,6 +2435,9 @@ void frame() {
         }
     }
     const bool me_dead = native::IS_PED_DEAD_OR_DYING(me);
+    static Entity was_me;
+    if (me_dead || !(was_me == me) || (g_can.switching && native::IS_PLAYER_SWITCH_IN_PROGRESS())) g_own_trip_us = now;
+    was_me = me;
     if (g_cfg.world) world_sync(now);
     // The car we sit in is known whatever is switched off (it must never be taken for street
     // traffic or removed); `vehicles` only decides whether the others are told of it.
@@ -2365,7 +2472,11 @@ void frame() {
         if (auto it = std::find_if(g_loose.begin(), g_loose.end(), [&](const auto& l) { return l.second.e == my_car; }); it != g_loose.end()) {
             if (at_wheel) held = it->first; // let go a moment ago, and we are at its wheel: ours, once the server agrees
         }
-        if (held == mp::kNoLink && host == mp::kNoLink && at_wheel) g_last_car = my_car;
+        if (held == mp::kNoLink && host == mp::kNoLink && at_wheel && !(g_last_car == my_car)) {
+            if (g_last_car.valid()) former(g_last_car, false, now);
+            g_last_car = my_car;
+        }
+        if (at_wheel && held != mp::kNoLink) yield_wheel(me, my_car, held, now);
     } else if (g_last_car.valid() && !native::DOES_ENTITY_EXIST(g_last_car)) g_last_car = Entity{};
     if (g_own.e.valid() && !(g_own.e == g_last_car)) g_own = {}; // the car that id was for is not ours any more
     // The id the server has for our own car is known a second into driving it (the answer
@@ -2375,12 +2486,24 @@ void frame() {
     else if (!(g_drive_e == my_car)) { g_drive_e = my_car; g_drive_us = now; }
     else if (now - g_drive_us > 1'000'000 && mp::is_entity(g_core->my_car())) g_own = {my_car, g_core->my_car()};
     for (auto it = g_loose.begin(); it != g_loose.end();) { // a car nobody showed again goes; one we drive is ours
-        if (it->second.e == my_car && at_wheel && g_core->my_car() == it->first) it = g_loose.erase(it);
+        if (it->second.e == my_car && at_wheel && g_core->my_car() == it->first) { native::SET_ENTITY_INVINCIBLE(my_car, 0); former(my_car, true, now); it = g_loose.erase(it); }
         else if (it->second.e == my_car) { it->second.until_us = now + 2'000'000; ++it; } // we ride in it: kept while we do, and a moment after
         else if (now >= it->second.until_us) { delete_entity(it->second.e); it = g_loose.erase(it); }
         else ++it;
     }
+    std::erase_if(g_former, [&](Former& f) {
+        if (!native::DOES_ENTITY_EXIST(f.e)) return true;
+        if (f.e == my_car || f.e == g_last_car) { f.until_us = now + 20'000'000; return false; } // in our hands (again)
+        if (is_ours(f.e)) return true; // another holder has it
+        if (now < f.until_us) return false;
+        if (f.held) { Entity e = f.e; native::SET_ENTITY_AS_NO_LONGER_NEEDED(&e); }
+        return true;
+    });
     Entity where = my_car.valid() ? my_car : me; // in a car, the car is what moves
+    // From our feet into a car, or out, or as someone else: the two are a metre or more apart, and that is no speed.
+    static Entity measured;
+    const bool other_thing = !(measured == where);
+    measured = where;
     Vector3 p = native::GET_ENTITY_COORDS(where);
     float heading = native::GET_ENTITY_HEADING(where);
     mp::Vec3 pos{p.x, p.y, p.z};
@@ -2395,7 +2518,7 @@ void frame() {
         const mp::MissionView& m = g_core->mission();
         if (it != vars.end() && sscanf(it->second.c_str(), "%f %f %f %d %d %d", &x, &y, &z, &n, &who, &serial) == 6 && std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
             std::fabs(x) < mp::kWorldXY && std::fabs(y) < mp::kWorldXY && std::fabs(z) < mp::kWorldZ && who >= 0 && who < mp::kEntityBase &&
-            (serial == 0 || (m.state == mp::MissionSt::Running && m.serial == serial))) {
+            m.state == mp::MissionSt::Running && m.serial == serial) {
             auto was = g_near_us.find(static_cast<uint16_t>(who));
             const bool driving = my_car.valid() && native::GET_PED_IN_VEHICLE_SEAT(my_car, -1) == me;
             mp::Vec3 to{x + 2.0f, y + 2.0f, z + 0.5f};
@@ -2406,7 +2529,9 @@ void frame() {
             }
         }
     }
-    if (g_prev_us && now > g_prev_us) {
+    if (g_prev_us && other_thing && (pos - g_prev_pos).length2() < 15.0f * 15.0f) {
+        g_car_turn = 0; // (its speed goes on as it was)
+    } else if (g_prev_us && now > g_prev_us) {
         float dt = static_cast<float>(now - g_prev_us) * 1e-6f;
         mp::Vec3 v = (pos - g_prev_pos) * (1.0f / dt);
         if (v.length() > 150.0f) { v = {}; g_vel = {}; g_jumped = true; g_car_turn = 0; } // a teleport or a load, not motion
@@ -2476,10 +2601,12 @@ void frame() {
         } else g_sample_car = {};
         if (going_off()) return; // a native it stands on faulted just now: what it read may be zeros
         g_core->send_state(now, pos, g_vel, heading, flags, meta, detail);
-        if (g_jumped && g_core->host() && g_cfg.missions) { // where we jumped to, for those who were with us
+        // Where our mission took us, for those who were with us. (Not where we came to after dying, nor
+        // where another of the game's characters is.)
+        const mp::MissionView& m = g_core->mission();
+        if (g_jumped && g_core->host() && g_cfg.missions && m.state == mp::MissionSt::Running && m.owner == g_core->id() && now - g_own_trip_us > 15'000'000) {
             char w[96];
-            const mp::MissionView& m = g_core->mission();
-            const int serial = m.state == mp::MissionSt::Running && m.owner == g_core->id() ? m.serial : 0;
+            const int serial = m.serial;
             snprintf(w, sizeof w, "%.1f %.1f %.1f %d %u %d", pos.x, pos.y, pos.z, ++g_warp_n & 0xFFFF, g_core->id(), serial);
             g_core->set_var("ev.warp", w);
         }
@@ -2500,7 +2627,7 @@ void frame() {
                 const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(me));
                 if (mp::world_pos(at) && f.finite()) {
                     const mp::Vec3 from = at + f * 0.6f + mp::Vec3{0, 0, 0.4f};
-                    g_core->send_fire(now, from, f, bullet_reach(me, from, f), weapon);
+                    g_core->send_fire(now, from, f, bullet_reach(my_car.valid() ? my_car : me, from, f), weapon);
                     g_bullet_us = now; // the server heard of this one
                 }
             }
@@ -2620,7 +2747,21 @@ void frame() {
             continue;
         }
         if (!have) {
-            if (ent ? entity_puppets >= kMaxEntityPuppets : g_puppets.size() >= kMaxPuppets) continue;
+            if (ent && entity_puppets >= kMaxEntityPuppets) { // full: the farthest of the street goes for what is nearer, or matters more
+                const bool street_life = !parked && !mission && !placed;
+                uint16_t far_id = mp::kNoLink;
+                float far2 = street_life ? (at - pos).length() + 20.0f : 0.0f;
+                far2 *= far2;
+                for (const auto& [other, opu] : g_puppets) {
+                    if (!mp::is_entity(other) || other >= reps.size() || opu.stands) continue;
+                    const mp::Replica& o = reps[other];
+                    if (!o.valid || !o.has_meta || mp::is_mission(o.meta) || o.meta.owner == mp::kNoLink) continue;
+                    if (const float d2 = (o.sample.pos - pos).length2(); d2 > far2) { far2 = d2; far_id = other; }
+                }
+                if (far_id == mp::kNoLink) continue;
+                remove_puppet(far_id, now);
+                --entity_puppets;
+            } else if (!ent && g_puppets.size() >= kMaxPuppets) continue;
             if (ent) ++entity_puppets;
         }
         float h = g_core->render_heading(r, now);
@@ -2632,6 +2773,17 @@ void frame() {
         // A car that stands may be here already, held under its id by whoever drove it last.
         if (parked && !pu.body.valid()) {
             pu.body = adopt_car(id, model, id, true); // (also the one we ride in: it is that car)
+            if (!pu.body.valid()) {
+                if (Entity e = own_double(model, at); e.valid()) {
+                    drop_former(e);
+                    if (g_last_car == e) g_last_car = Entity{};
+                    native::SET_ENTITY_AS_MISSION_ENTITY(e);
+                    if (!(e == my_car)) native::SET_ENTITY_INVINCIBLE(e, 1); // (at its wheel it is "a car that stood and we drive now": the server gives it to us)
+                    pu.body = e;
+                    static int said = 0;
+                    if (said < 10) { said++; log("car %u is one this game has already", id); }
+                }
+            }
             if (pu.body.valid()) { pu.body_model = model; pu.details_car = {}; }
         }
         if (!pu.body.valid()) { want(id, Part::Body, model, at, h, now); continue; }
@@ -2753,7 +2905,7 @@ void frame() {
                 native::SET_VEHICLE_ENGINE_ON(pu.car);
                 static int said = 0;
                 if (said < 20) { said++; log("player %u drives a car that was standing here (id %u)", id, sid); }
-            } else want(id, Part::Car, car_model, at, h, now);
+            } else if (auto l = g_loose.find(sid); l == g_loose.end() || !(l->second.e == g_my_car)) want(id, Part::Car, car_model, at, h, now); // (we still sit in it: see yield_wheel)
         }
         if (car_model && pu.car.valid()) {
             ride = pu.car;
@@ -2818,7 +2970,7 @@ void frame() {
         }
         // Climbing out takes a moment: meanwhile it is left to it, unless it is far from where it should be.
         if (pu.leave_us) {
-            if (now - pu.leave_us < 2'500'000 && (vec(native::GET_ENTITY_COORDS(pu.body)) - at).length() < 8.0f) { pu.ped2 = r.detail.ped2; continue; }
+            if (now - pu.leave_us < 2'500'000 && native::IS_PED_IN_ANY_VEHICLE(pu.body) && (vec(native::GET_ENTITY_COORDS(pu.body)) - at).length() < 8.0f) { pu.ped2 = r.detail.ped2; continue; }
             pu.leave_us = 0;
         }
         // A ragdoll task can itself cause a fall in this game. Only give it to an
