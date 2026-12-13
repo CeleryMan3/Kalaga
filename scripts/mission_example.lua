@@ -3,7 +3,7 @@
 -- and its goal on screen; it is the script's alone to move on and to end.
 --   Part 1: everyone gets within 20 m of each other.
 --   Part 2: everyone stays alive for 60 seconds. A death fails it.
--- (A player's own game can also run the session's mission: then mission().owner is that
+-- (A player's own game can also run the mission of its world: then mission().owner is that
 -- player's id and a script can only watch it, through the "mission" event.)
 
 local held_at

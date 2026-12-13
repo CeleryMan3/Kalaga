@@ -151,7 +151,10 @@ void ClientCore::harm(uint16_t id, int amount, bool killed, Cause cause) {
     pending_harm_.insert(id);
 }
 
+static uint16_t age_of(uint64_t now, uint64_t us) { return static_cast<uint16_t>(std::min<uint64_t>(since(now, us) / 1000, kNoAge - 1)); }
+
 void ClientCore::update(uint64_t now) {
+    update_us_ = now;
     if (state_ == St::Active) {
         if (fire_again_us_ && now >= fire_again_us_) {
             uint8_t b[64];
@@ -170,6 +173,7 @@ void ClientCore::update(uint64_t now) {
             if (e.tries-- <= 0) { endings_.erase(endings_.begin() + static_cast<long>(i)); continue; }
             uint8_t b[64];
             e.m.token = tok(); e.sent_us = now;
+            if (e.launched_us) e.m.age_ms = age_of(now, e.launched_us);
             send_sealed(b, encode(e.m, id_, b, sizeof b), kClientPrefix);
             ++i;
         }
@@ -366,15 +370,32 @@ void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, u
     fire_again_ = m; fire_again_us_ = now + 20'000;
 }
 
+void ClientCore::launch_projectile(uint8_t pid, Vec3 pos) {
+    if (!world_pos(pos)) return;
+    Launch* at = &launches_[0];
+    for (Launch& l : launches_) {
+        if (l.us && l.pid == pid) { at = &l; break; }
+        if (l.us < at->us) at = &l; // a free one, or the oldest
+    }
+    *at = {pid, pos, std::max<uint64_t>(update_us_, 1)};
+}
+
 void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32_t weapon, Vec3 pos, Vec3 vel) {
     if (!connected() || !world_pos(pos)) return;
     if (++projectile_seq_ == 0) ++projectile_seq_;
     ProjectileMsg m{tok(), projectile_seq_, pid, kind, static_cast<uint8_t>(kind == ShotKind::Exploded ? aux : 0), weapon, pos, kind == ShotKind::Flying ? vel : Vec3{}};
     if (m.vel.length2() > 290.0f * 290.0f || !m.vel.finite()) m.vel = {};
     if (!valid_projectile(m)) return;
+    auto launch = [&] { return std::find_if(std::begin(launches_), std::end(launches_), [&](const Launch& l) { return l.us && l.pid == pid; }); };
+    auto l = launch();
+    if (l == std::end(launches_) && !is_end(kind)) { launch_projectile(pid, pos); l = launch(); }
+    uint64_t launched = 0;
+    if (l != std::end(launches_)) { m.from = l->from; launched = l->us; }
+    if (is_end(kind) && l != std::end(launches_)) *l = Launch{};
+    m.age_ms = launched ? age_of(update_us_, launched) : kNoAge;
     if (is_end(kind)) { // goes out with the next update, and again until it is answered
         if (endings_.size() >= 32) endings_.erase(endings_.begin());
-        endings_.push_back({m, kAskTries, 0});
+        endings_.push_back({m, kAskTries, 0, launched});
         return;
     }
     uint8_t b[64];
@@ -736,6 +757,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     last_snap_seq_ = h.seq;
     if ((h.you & kYouAuthority) && !authority_) say_owned_again();
     authority_ = (h.you & kYouAuthority) != 0;
+    covered_ = (h.you & kYouCovered) != 0;
     host_ = (h.you & kYouHost) != 0;
     if (have_health_ && life_ != h.life) player_detail_ = {};
     if (!have_health_ || life_ != h.life) hurt_seen_ = 0;
@@ -744,7 +766,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     if (mine != my_car_) { my_car_ = mine; if (on_car_) on_car_(mine); }
     if (h.epoch != epoch_ || h.world != world_) { // another world: nothing that was shown is there
         world_ = h.world; epoch_ = h.epoch; epoch_ctr_ = ctr;
-        endings_.clear(); // what we threw is of the world we left
+        endings_.clear(); for (Launch& l : launches_) l = Launch{}; // what we threw is of the world we left
         fire_again_us_ = 0;
         looks_.clear(); for (Seen& x : seen_) x = Seen{}; // what we were asked about was there, and what we answered
         claim_car_ = kNoLink;

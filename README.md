@@ -478,3 +478,18 @@ answering, on a machine busy with other work (so the generator marked the runs i
 34 ms, 50 ms at p99, over a 20 ms round trip; none went unanswered.
 
 Not run in the real game yet. Two real games have still never been connected to each other.
+
+## Added 2026-12-13 (protocol 18): judged as it was, launches that count, a mission for each world
+
+Server, bots and plugin must all be protocol 18. Each of these has a test that shows what went wrong before.
+
+- **A shot hits the body its shooter saw.** The server went back to where a target was, but took how it stands now: somebody who dropped, took cover or got into a car while the bullet was on its way was missed. How it stood is kept with where it was.
+- **A thing that is thrown has one beginning.** A rocket first heard of 40 m from the hand was shown to everybody, and its explosion cost nobody anything. All that a client says of such a thing now says where and when it began, so any one packet is enough; what has no believable beginning is neither shown nor scored.
+- **Each world has its own mission.** Players in different worlds can run different ones at once, are shown only their own, and a mission goes along when its host is moved. Scripts give a world to `mission_start`, `mission_stage`, `mission_end` and `mission`; without one a mission is for everybody, as before. The `mission` event says the world, and the console's `mission` takes one.
+- **Nobody stays dead for ever.** Whether a game can let its player die is said apart from whether it can shoot (`dying` in `ready`). The plugin tries five times, a second apart, then says that it cannot, and the server brings the player back; after 20 s it does so in any case.
+- **A street is not emptied for nothing.** A game clears its own pedestrians and traffic only where another one really fills the street. One that cannot share its street, next to a bot or alone, keeps its own for itself.
+- **Hits nobody was asked about are counted** by why: no game near that can tell, point blank, those near asked too much, too many waiting. `mp-bench --witnesses` shows them and fails when the server's own limits let more than 1% go round. Its shooters no longer all fire in the same millisecond.
+
+A projectile's own "I have exploded" would be better than looking for an explosion where it was last seen. No native of this build is known that says it.
+
+Tests: 21,559 checks, release and ASan + UBSan, 0 failed. Not run in the real game yet.

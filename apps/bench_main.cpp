@@ -223,6 +223,7 @@ int main(int argc, char** argv) {
         c->up_us = (a.mirror && (i & 1) ? a.down_ms : a.up_ms) * 1000.0;
         c->down_us = (a.mirror && (i & 1) ? a.up_ms : a.down_ms) * 1000.0;
         c->shooter = uni(rng) * 100.0f < static_cast<float>(a.shooters_pct);
+        if (c->shooter) c->next_fire_us = start + static_cast<uint64_t>(a.warmup) * 1'000'000 + static_cast<uint64_t>(uni(rng) * 500'000.0f); // not all in the same millisecond
         c->witness = a.witness_pct > 0 && uni(rng) * 100.0f < static_cast<float>(a.witness_pct); // (no draw without: the same run as before)
         c->npcs.resize(static_cast<size_t>(a.npcs));
         c->npc_gen.assign(static_cast<size_t>(a.npcs), 0);
@@ -652,6 +653,14 @@ int main(int argc, char** argv) {
         std::printf("walls               %llu hits asked about, verdict after ms p50 %.0f  p99 %.0f  max %.0f; %llu questions sent, %llu waited for room, %llu never answered; %.1f%% of the hits judged without any answer\n",
                     static_cast<unsigned long long>(ss.walls_asked), verdict(0.5), verdict(0.99), verdict(1.0), static_cast<unsigned long long>(ss.looks_sent),
                     static_cast<unsigned long long>(ss.looks_held), static_cast<unsigned long long>(ss.looks_unanswered), unseen_pct);
+    // A hit nobody was asked about counted at once. Out of reach of any game that could tell, that is all there
+    // is; because those near had been asked too much, or too many waited, it is the server falling short.
+    const uint64_t short_of = ss.walls_busy + ss.walls_full, all_hits = ss.walls_asked + ss.walls_alone + ss.walls_near + short_of;
+    const double short_pct = all_hits ? 100.0 * static_cast<double>(short_of) / static_cast<double>(all_hits) : 0.0;
+    if (a.witness_pct > 0)
+        std::printf("walls not asked     of %llu hits: %llu with no game near that can tell, %llu point blank, %llu because those near were asked too much, %llu because too many waited\n",
+                    static_cast<unsigned long long>(all_hits), static_cast<unsigned long long>(ss.walls_alone), static_cast<unsigned long long>(ss.walls_near),
+                    static_cast<unsigned long long>(ss.walls_busy), static_cast<unsigned long long>(ss.walls_full));
     if (a.churn_pct > 0)
         std::printf("leave and rejoin    %llu times, back in after ms p50 %.0f  p99 %.0f, %llu not back within 5 s\n", static_cast<unsigned long long>(churns),
                     rejoin.pct(0.5) * 1e3, rejoin.pct(0.99) * 1e3, static_cast<unsigned long long>(rejoin_failed));
@@ -694,8 +703,8 @@ int main(int argc, char** argv) {
     const bool street_ok = a.npcs <= 0 || (err_npc.n >= kMinSamples && err_npc.pct(0.95) <= 0.30);
     // Most hits have someone near who answers, within a round trip, a frame of its game and two of ours.
     const double verdict_ms = a.rtt_ms + 3 * a.jitter_ms + 80.0;
-    const bool walls_ok = a.witness_pct <= 0 || !server || (ss.walls_asked >= 20 && unseen_pct <= 1.0 && verdict(0.99) <= verdict_ms);
-    if (a.witness_pct > 0 && server) std::printf("targets: wall verdicts p99<=%.0f ms, unanswered<=1%% %s\n", verdict_ms, walls_ok ? "pass" : "FAIL");
+    const bool walls_ok = a.witness_pct <= 0 || !server || (ss.walls_asked >= 20 && unseen_pct <= 1.0 && short_pct <= 1.0 && verdict(0.99) <= verdict_ms);
+    if (a.witness_pct > 0 && server) std::printf("targets: wall verdicts p99<=%.0f ms, unanswered<=1%%, went round<=1%% %s\n", verdict_ms, walls_ok ? "pass" : "FAIL");
     const bool busy_ok = !a.busy || ends_seen > 0;
     bool hand_ok = true;
     if (a.carjack) { // none tried is not "none failed"

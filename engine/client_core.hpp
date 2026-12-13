@@ -197,6 +197,7 @@ public:
     std::string refusal_line() const { return refusal_words_.empty() ? refusal_text(refusal_) : refusal_words_; } // in words (a script's own, if it gave any)
     bool closed() const { return state_ == St::Closed; }
     bool wrong_server_key() const { return pin_failed_; }
+    bool street_elsewhere() const { return covered_; }      // another player's game populates the street here
     bool authority() const { return authority_; }           // this game populates its street; otherwise it shows another's
     bool host() const { return host_; }                     // the session's host: its time and weather are everyone's
     uint8_t life() const { return life_; }
@@ -249,6 +250,8 @@ public:
     void set_seat_hook(SeatFn fn) { on_seat_ = std::move(fn); }
     void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
+    // A thing was thrown or launched, first seen at `pos`. (Without it, the first place send_projectile is told is taken.)
+    void launch_projectile(uint8_t pid, Vec3 pos);
     void set_mission_hook(MissionFn fn) { on_mission_ = std::move(fn); }
     void set_world_hook(std::function<void(uint8_t world)> fn) { on_world_ = std::move(fn); } // we were moved to another world: nothing heard of before is there
     void set_mark_hook(MarkFn fn) { on_mark_ = std::move(fn); }
@@ -313,7 +316,9 @@ private:
     uint32_t use_seq_ = 0;
     static constexpr int kAskTries = 20; // every 100 ms
     struct Using { UseMsg m; int tries = 0; uint64_t sent_us = 0; } using_; // tries: left to go (0: nothing is asked)
-    struct Ending { ProjectileMsg m; int tries = 0; uint64_t sent_us = 0; };
+    struct Ending { ProjectileMsg m; int tries = 0; uint64_t sent_us = 0, launched_us = 0; };
+    struct Launch { uint8_t pid = 0; Vec3 from; uint64_t us = 0; } launches_[16]; // what we threw that has not ended yet (us 0: none)
+    uint64_t update_us_ = 0; // the last update()
     std::vector<Ending> endings_; // projectiles that ended, the server not having answered yet
     struct Asked { LookMsg m; uint64_t us = 0; };
     std::vector<Asked> looks_;                   // asked, and not looked at yet
@@ -361,7 +366,7 @@ private:
     float spawn_heading_ = 0;
     uint8_t secret_[32] = {}, pub_[32] = {}, server_pub_[32] = {};
     Session sess_;
-    bool have_key_ = false, pin_failed_ = false, authority_ = false;
+    bool have_key_ = false, pin_failed_ = false, authority_ = false, covered_ = false;
     uint8_t server_protocol_ = 0;
     uint64_t last_recv_us_ = 0;
     St state_ = St::Hello;

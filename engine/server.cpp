@@ -236,7 +236,8 @@ private:
 struct Spot { Vec3 pos; uint16_t id; uint8_t world; };
 struct Cell { std::vector<Spot> spots; uint32_t idle = 0; };
 
-struct Past { uint64_t t_us = 0; Vec3 pos, vel; bool jump = false; };
+enum class Pose : uint8_t { Standing, Covered, Lying, Seated }; // the body a shot can hit
+struct Past { uint64_t t_us = 0; Vec3 pos, vel; bool jump = false; Pose pose = Pose::Standing; };
 constexpr size_t kHistory = 64; // about a second of accepted states
 
 // The last answers to what a client says until it is answered (a use key, a projectile's
@@ -313,6 +314,7 @@ struct Client {
     int blast_n = 0;
     float move_budget = 5.0f; // metres this player may still move right now (see on_state)
     bool authority = false;   // its game populates the street around it (see tick)
+    bool covered = false;       // another player's client fills the street where it is
     // Its game is not running frames (a loading screen): it keeps its place and its mission's
     // things, gives up the street, shoots nobody and, for a while, is not shot.
     bool away = false;
@@ -344,7 +346,6 @@ struct Client {
     uint16_t hurt = 0; // what others took of its health in this life, in all (SnapshotHeader::hurt)
     bool dead = false, client_dead = false; // dead for everyone / its own game says it is
     bool died = false;                      // its own game has been dead in this death
-    bool said_undead = false;               // it was logged that its game does not let it die
     uint64_t knows_us = 0;                  // when it first said that it knows of this death (StateMsg::heard)
     uint64_t dead_until_us = 0, last_hit_us = 0, joined_us = 0, life_since_us = 0;
     // an address this session's packets started to come from, until it answers a PathCheck
@@ -375,6 +376,20 @@ struct Owned {
 struct Tomb { uint16_t id; uint8_t gen; uint64_t until_us; };
 struct WorldTomb { uint16_t id; uint8_t gen, world; uint64_t until_us; }; // a player who left a world: gone for those in it
 struct Cand { float prio; uint16_t id; uint8_t why; };
+
+Pose pose_of(const Body& b) {
+    return b.flags & kFlagVehicle ? Pose::Seated : b.detail.ped & kPedRagdoll ? Pose::Lying : b.detail.ped & kPedCover ? Pose::Covered : Pose::Standing;
+}
+// How it stood at a moment: as the last state before it said.
+Pose pose_at(const Client& c, uint64_t t_us) {
+    Pose p = pose_of(c.b);
+    for (size_t i = 0, n = std::min(c.hist_n, kHistory); i < n; ++i) {
+        const Past& h = c.hist[(c.hist_n - 1 - i) % kHistory];
+        p = h.pose;
+        if (h.t_us <= t_us) break;
+    }
+    return p;
+}
 
 bool position_at(const Client& c, uint64_t t_us, Vec3& pos) {
     if (t_us < c.life_since_us) return false;
@@ -438,7 +453,16 @@ struct Server::Impl final : ScriptApi {
         bool cut = false;
         std::string name, goal;
         uint64_t ended_us = 0, heard_us = 0; // heard_us: its owner last said anything of it
-    } mission;
+    };
+    // One for each world, and one of a script's for all of them at once (the last): while that
+    // one runs there is no other.
+    static constexpr int kEverywhere = 256;
+    std::array<Mission, kEverywhere + 1> missions;
+    uint16_t mission_serial = 0;
+    const Mission& mission_in(uint8_t w) const { // what a player in world `w` is shown
+        const Mission& all = missions[kEverywhere];
+        return all.state == MissionSt::Running || missions[w].state == MissionSt::None ? all : missions[w];
+    }
     std::vector<Tomb> tombs;                                // entities removed in the last half second
     std::vector<WorldTomb> world_tombs;
     struct Signal { std::string value; uint64_t until_us = 0; bool game = false; }; // game: a player's game said it
@@ -544,6 +568,7 @@ struct Server::Impl final : ScriptApi {
         cookie_ok = random_bytes(cookie_key, sizeof cookie_key);
         eligible.reserve(n * (kMaxOwned + 1));
         stats.tick_us.reserve(1 << 16);
+        stats.wall_us.reserve(kWallTimes); // (never grown in a tick)
     }
 
     // A cookie is good for 10 to 20 s: a recorded Connect cannot be played back later.
@@ -982,9 +1007,10 @@ struct Server::Impl final : ScriptApi {
             if (c.b.has_state) world_tombs.push_back({static_cast<uint16_t>(slot), c.b.gen, c.world, now + 500'000});
             if (c.world == 0 && c.b.has_state) { c.has_home = true; c.home = c.b.pos; c.home_heading = c.b.heading; }
         }
+        const uint8_t before = c.world;
         c.world = next;
         ++c.epoch; c.transit = true; // from here on only what it says of the new world is heard (arrive)
-        c.authority = false;
+        c.authority = c.covered = false;
         c.b.vel = {}; c.hist_n = 0;
         for (auto& f : c.flew) f = {};
         eviews[static_cast<size_t>(slot)].clear();
@@ -995,6 +1021,7 @@ struct Server::Impl final : ScriptApi {
             vw = fresh;
         }
         logf("%s (player %d) goes to world %d", c.name.c_str(), slot, to);
+        mission_follows(slot, before, next, now);
         return true;
     }
     // The car it has just got out of, which its game has not listed yet: it stays where it stood.
@@ -1247,7 +1274,7 @@ struct Server::Impl final : ScriptApi {
     void set_dead(int slot, int killer, uint64_t now) {
         Client& c = clients[static_cast<size_t>(slot)];
         if (!c.active || c.dead) return;
-        c.dead = true; c.health = 0; c.died = c.client_dead; c.knows_us = 0; c.said_undead = false;
+        c.dead = true; c.health = 0; c.died = c.client_dead; c.knows_us = 0;
         c.dead_until_us = now + static_cast<uint64_t>(std::max(cfg.respawn_ms, 0)) * 1000;
         c.b.flags |= kFlagDead;
         if (c.b.flags & kFlagVehicle) c.b.detail = car_only(c.b.detail); else { c.b.detail = {}; if (c.b.meta.look.known) { c.b.meta.look = {}; c.b.meta_ver++; } }
@@ -1364,7 +1391,7 @@ struct Server::Impl final : ScriptApi {
         while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\r' || rest.back() == '\n')) rest.pop_back();
         std::string first = rest.substr(0, rest.find(' ')), tail = rest.find(' ') == std::string::npos ? std::string{} : rest.substr(rest.find(' ') + 1);
         if (name == "help") {
-            say_log("commands: players | ready [WHO] | kick WHO | ban WHO-or-ADDRESS | unban ADDRESS | bans | say TEXT | tell WHO TEXT | health WHO 0-100 | world WHO 0-255 | vars | set KEY VALUE | mission [pass|fail|clear] | marks | things | scripts | save | help   (WHO: a name or a player number)");
+            say_log("commands: players | ready [WHO] | kick WHO | ban WHO-or-ADDRESS | unban ADDRESS | bans | say TEXT | tell WHO TEXT | health WHO 0-100 | world WHO 0-255 | vars | set KEY VALUE | mission [pass|fail|clear [WORLD]] | marks | things | scripts | save | help   (WHO: a name or a player number)");
         } else if (name == "players" || name == "list") {
             logf("%d of %d players", player_count, cfg.max_players);
             for (int i = 0; i < cfg.max_players; ++i) {
@@ -1453,12 +1480,22 @@ struct Server::Impl final : ScriptApi {
             if (first.empty() || !set_var(first, tail)) logf("set KEY VALUE (the key: letters, digits, _ . -; at most 64 variables)");
         } else if (name == "mission") {
             if (first == "pass" || first == "fail" || first == "clear") {
-                if (mission.state == MissionSt::Running) mission_set(mission.owner, first == "pass" ? MissionSt::Passed : first == "fail" ? MissionSt::Failed : MissionSt::Over, mission.stage, false, mission.name, mission.goal, now, true);
-                if (first == "clear") mission_set(mission.owner, MissionSt::None, 0, false, "", "", now, true);
+                for (int w = 0; w <= kEverywhere; ++w) {
+                    Mission& mission = missions[static_cast<size_t>(w)];
+                    if (mission.state == MissionSt::None || (!tail.empty() && std::atoi(tail.c_str()) != w)) continue;
+                    if (mission.state == MissionSt::Running) mission_set(w, mission.owner, first == "pass" ? MissionSt::Passed : first == "fail" ? MissionSt::Failed : MissionSt::Over, mission.stage, false, mission.name, mission.goal, now, true);
+                    if (first == "clear") mission_set(w, mission.owner, MissionSt::None, 0, false, "", "", now, true);
+                }
             }
-            if (mission.state == MissionSt::None) say_log("no mission");
-            else logf("mission '%s' of %s: %s, part %d%s%s%s", mission.name.c_str(), mission.owner < 0 ? "a script" : clients[static_cast<size_t>(mission.owner)].name.c_str(), mission_word(mission.state),
-                      mission.stage, mission.cut ? ", in a cutscene" : "", mission.goal.empty() ? "" : ": ", mission.goal.c_str());
+            bool any = false;
+            for (int w = 0; w <= kEverywhere; ++w) {
+                const Mission& mission = missions[static_cast<size_t>(w)];
+                if (mission.state == MissionSt::None) continue;
+                any = true;
+                logf("mission '%s' of %s %s: %s, part %d%s%s%s", mission.name.c_str(), mission.owner < 0 ? "a script" : clients[static_cast<size_t>(mission.owner)].name.c_str(), mission_where(w).c_str(), mission_word(mission.state),
+                     mission.stage, mission.cut ? ", in a cutscene" : "", mission.goal.empty() ? "" : ": ", mission.goal.c_str());
+            }
+            if (!any) say_log("no mission");
         } else if (name == "save") {
             if (cfg.world_file.empty()) say_log("no world file: start the server with --world FILE");
             else if (save_world(now, true)) logf("saved to %s", cfg.world_file.c_str());
@@ -1505,23 +1542,39 @@ struct Server::Impl final : ScriptApi {
         return true;
     }
     double script_now() override { return static_cast<double>(now_us() - started_us) * 1e-6; }
-    bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal) override {
+    // `w`: the world it is of (-1: a script's for everyone, wherever they are).
+    bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal, int w) override {
         const uint64_t now = now_us();
+        if (w < -1 || w > 255) return false;
+        const int at = w < 0 ? kEverywhere : w;
+        Mission& mission = missions[static_cast<size_t>(at)];
         if (state == "start") {
-            if (name.empty() || name.size() > kMaxName || !valid_value(name) || (mission.state == MissionSt::Running && mission.owner < 0)) return false;
+            const Mission& all = missions[kEverywhere];
+            if (name.empty() || name.size() > kMaxName || !valid_value(name) || all.state == MissionSt::Running || (mission.state == MissionSt::Running && mission.owner < 0)) return false;
+            if (w < 0) for (const Mission& o : missions) if (o.state == MissionSt::Running && o.owner < 0) return false; // a script's own, of one world
             // A script's mission comes before a player's game's: that one is over.
-            if (mission.state == MissionSt::Running) mission_set(mission.owner, MissionSt::Over, mission.stage, false, mission.name, mission.goal, now, true);
-            if (mission.state != MissionSt::None) mission_set(mission.owner, MissionSt::None, 0, false, "", "", now, true);
-            return mission_set(-1, MissionSt::Running, 0, false, name, goal, now);
+            for (int k = 0; k <= kEverywhere; ++k) {
+                Mission& o = missions[static_cast<size_t>(k)];
+                if (k != at && w >= 0) continue;
+                if (o.state == MissionSt::Running) mission_set(k, o.owner, MissionSt::Over, o.stage, false, o.name, o.goal, now, true);
+                if (o.state != MissionSt::None) mission_set(k, o.owner, MissionSt::None, 0, false, "", "", now, true);
+            }
+            return mission_set(at, -1, MissionSt::Running, 0, false, name, goal, now);
         }
         if (mission.state != MissionSt::Running || mission.owner != -1) return false;
-        if (state == "stage") return mission_set(-1, MissionSt::Running, static_cast<uint8_t>(std::clamp(stage, 0, 255)), false, mission.name, goal, now);
-        return mission_set(-1, state == "pass" ? MissionSt::Passed : MissionSt::Failed, mission.stage, false, mission.name, mission.goal, now);
+        if (state == "stage") return mission_set(at, -1, MissionSt::Running, static_cast<uint8_t>(std::clamp(stage, 0, 255)), false, mission.name, goal, now);
+        return mission_set(at, -1, state == "pass" ? MissionSt::Passed : MissionSt::Failed, mission.stage, false, mission.name, mission.goal, now);
     }
-    bool script_mission(MissionInfo& info) override {
+    bool script_mission(MissionInfo& info, int w) override {
+        if (w < -1 || w > 255) return false;
+        const Mission* m = &mission_in(static_cast<uint8_t>(std::max(w, 0)));
+        if (w < 0 && missions[kEverywhere].state == MissionSt::None) // any: one that runs, the lowest world's first
+            for (const Mission& o : missions) if (o.state == MissionSt::Running) { m = &o; break; }
+        const Mission& mission = *m;
         if (mission.state == MissionSt::None) return false;
         info.state = mission_word(mission.state); info.name = mission.name; info.goal = mission.goal;
         info.stage = mission.stage; info.owner = mission.owner; info.cutscene = mission.cut;
+        info.world = m == &missions[kEverywhere] ? -1 : static_cast<int>(m - missions.data());
         return true;
     }
 
@@ -1577,8 +1630,12 @@ struct Server::Impl final : ScriptApi {
         remove_all_owned(slot, now);
         remember(c, now);
         const std::string name = c.name;
-        if (mission.state == MissionSt::Running && mission.owner == slot) mission_set(slot, MissionSt::Failed, mission.stage, false, mission.name, "its host left", now, true);
-        if (mission.owner == slot) mission.owner = -1; // whoever takes this place next is not its owner
+        for (int w = 0; w < kEverywhere; ++w) {
+            Mission& mission = missions[static_cast<size_t>(w)];
+            if (mission.owner != slot) continue;
+            if (mission.state == MissionSt::Running) mission_set(w, slot, MissionSt::Failed, mission.stage, false, mission.name, "its host left", now, true);
+            mission.owner = -1; // whoever takes this place next is not its owner
+        }
         const bool was_host = slot == host;
         by_addr.erase(c.addr);
         c = Client{};
@@ -1744,7 +1801,7 @@ struct Server::Impl final : ScriptApi {
                 theirs.wait_intro = ours.wait_intro = true;
             }
             for (const auto& [k, v] : world.vars) queue_rel(c, RelKind::Var, 0, k, 0, 0, v); // the world as it is
-            if (mission.state != MissionSt::None) tell_mission(c);
+            if (mission_in(c.world).state != MissionSt::None) tell_mission(c);
             for (int i = 0; i < kMaxMarks; ++i) if (marks[i].kind != MarkKind::None && marks[i].only < 0) tell_mark(c, i);
             eviews[static_cast<size_t>(slot)].reserve();
             if (c.health <= 0) set_dead(slot, -1, now);
@@ -1814,9 +1871,13 @@ struct Server::Impl final : ScriptApi {
             // `core`: the capsule is wider than the body in it. What stops a bullet before it is this
             // near the middle line stood in front of the body; what it leans on does not.
             float lo = -0.9f, hi = 0.9f, rad = 0.4f, core = 0.25f;
-            if (o.b.flags & kFlagVehicle) { lo = -0.4f; hi = 0.6f; rad = core = 0.45f; }
-            else if (o.b.detail.ped & kPedRagdoll) { lo = -0.9f; hi = -0.5f; rad = core = 0.6f; }
-            else if (o.b.detail.ped & kPedCover) { hi = 0.0f; }
+            // (As it was at the moment of the picture: who drops or gets into a car while the bullet
+            // is on its way was still standing for the one who fired. A walker drawn late is late in
+            // its place only, its posture is shown as soon as it is heard.)
+            const Pose pose = pose_at(o, t);
+            if (pose == Pose::Seated) { lo = -0.4f; hi = 0.6f; rad = core = 0.45f; }
+            else if (pose == Pose::Lying) { lo = -0.9f; hi = -0.5f; rad = core = 0.6f; }
+            else if (pose == Pose::Covered) { hi = 0.0f; }
             float in = 0, mid = 0;
             if (!ray_meets(m.origin, dir, std::max(range, 0.0f) + 1.0f, {p.x, p.y, p.z + lo}, {p.x, p.y, p.z + hi}, rad, in, mid)) continue;
             const float to = std::max(in, mid - core); // at the body itself
@@ -1855,26 +1916,33 @@ struct Server::Impl final : ScriptApi {
     };
     std::vector<Doubt> doubts;
     uint32_t doubt_id = 0;
-    static constexpr size_t kMaxDoubts = 512;
-    bool can_look(Client& c, const LookMsg& m, uint8_t in_world, uint64_t now) const {
+    static constexpr size_t kMaxDoubts = 512, kWallTimes = 100'000;
+    enum class Can : uint8_t { No, Busy, Yes };
+    Can can_look(Client& c, const LookMsg& m, uint8_t in_world, uint64_t now) const {
         const float far2 = cfg.witness_m * cfg.witness_m;
-        if (!c.active || !c.b.has_state || c.away || c.transit || c.world != in_world || c.ready.kind != ClientKind::Game || c.ready.off) return false;
-        if (!(c.ready.on & c.ready.can & ~c.ready.lost & kAbleRays)) return false;
-        if ((c.b.pos - m.from).length2() > far2 || (c.b.pos - m.to).length2() > far2) return false; // the map there may not be loaded in its game
+        if (!c.active || !c.b.has_state || c.away || c.transit || c.world != in_world || c.ready.kind != ClientKind::Game || c.ready.off) return Can::No;
+        if (!(c.ready.on & c.ready.can & ~c.ready.lost & kAbleRays)) return Can::No;
+        if ((c.b.pos - m.from).length2() > far2 || (c.b.pos - m.to).length2() > far2) return Can::No; // the map there may not be loaded in its game
         if (now - c.look_window_us > 1'000'000) { c.look_window_us = now; c.look_n = 0; }
-        return c.look_n < 60;
+        return c.look_n < 60 ? Can::Yes : Can::Busy;
     }
     void strike(int victim, int slot, int amount, bool blast, Vec3 from, Vec3 to, uint64_t now) {
         const Client& c = clients[static_cast<size_t>(slot)];
         const Client& v = clients[static_cast<size_t>(victim)];
         Doubt d;
         d.look = {0, from, to, blast};
-        if (cfg.walls && doubts.size() < kMaxDoubts && (blast || (to - from).length2() > 1.0f) && world_pos(from) && world_pos(to)) {
+        // Nobody asked is counted too, by why: a hit that went round the question is not an answered one.
+        const bool near_it = !blast && (to - from).length2() <= 1.0f, full = doubts.size() >= kMaxDoubts;
+        if (cfg.walls && near_it) stats.walls_near++;
+        else if (cfg.walls && full) stats.walls_full++;
+        else if (cfg.walls && world_pos(from) && world_pos(to)) {
+            bool busy = false;
             float dist[3] = {};
             auto as_witness = [&](int i) { const Client& o = clients[static_cast<size_t>(i)]; return Doubt::Witness{i, o.token, o.epoch, false, Sight::Unknown}; };
             for (int i = 0; i < cfg.max_players; ++i) {
                 Client& o = clients[static_cast<size_t>(i)];
-                if (i == slot || i == victim || !can_look(o, d.look, v.world, now)) continue;
+                if (i == slot || i == victim) continue;
+                if (const Can can = can_look(o, d.look, v.world, now); can != Can::Yes) { busy |= can == Can::Busy; continue; }
                 const float at = (o.b.pos - to).length2();
                 int k = std::min(d.n, 3);
                 for (; k > 0 && dist[k - 1] > at; --k) if (k < 3) { dist[k] = dist[k - 1]; d.w[k] = d.w[k - 1]; } // the nearest three
@@ -1882,7 +1950,8 @@ struct Server::Impl final : ScriptApi {
                 dist[k] = at; d.w[k] = as_witness(i);
                 d.n = std::min(d.n + 1, 3);
             }
-            if (!d.n && blast && can_look(clients[static_cast<size_t>(slot)], d.look, v.world, now)) d.w[d.n++] = as_witness(slot);
+            if (!d.n && blast && can_look(clients[static_cast<size_t>(slot)], d.look, v.world, now) == Can::Yes) d.w[d.n++] = as_witness(slot);
+            if (!d.n) (busy ? stats.walls_busy : stats.walls_alone)++;
         }
         if (!d.n) { stats.hits++; hurt(victim, slot, amount, now); return; }
         stats.walls_asked++;
@@ -1946,7 +2015,7 @@ struct Server::Impl final : ScriptApi {
         if (waits && now < d.until_us && walls <= open + waits && open < walls + waits) return false; // those still to answer could turn it
         forget();
         if (now >= d.until_us) stats.looks_unanswered += static_cast<uint64_t>(silent);
-        if (stats.wall_us.size() < 100'000) stats.wall_us.push_back(static_cast<uint32_t>(now - d.since_us));
+        if (stats.wall_us.size() < kWallTimes) stats.wall_us.push_back(static_cast<uint32_t>(now - d.since_us));
         if (!walls && !open) stats.walls_unseen++;
         if (walls > open) { stats.walls_stopped++; return true; }
         stats.hits++;
@@ -2019,22 +2088,35 @@ struct Server::Impl final : ScriptApi {
         Client::Flew* flew = nullptr;
         for (auto& f : c.flew) if (f.pid == m.pid && f.us) flew = &f;
         const auto over = std::find_if(std::begin(c.ended), std::end(c.ended), [&](const auto& o) { return o.seq && o.pid == m.pid; });
+        // The first that is heard of a thing, whatever it is, says where and when it was launched:
+        // at the hand that threw it then, and it has flown no faster than anything flies since.
+        // What has no such beginning is neither shown nor scored: the others see what counts.
+        // (Not for one that has ended: a late packet of its flight does not launch it again.)
+        bool refused = false;
+        if (!flew && !(over != std::end(c.ended) && (end || static_cast<int32_t>(m.seq - over->seq) <= 0))) {
+            const uint64_t ago = static_cast<uint64_t>(m.age_ms) * 1000;
+            Vec3 hand = c.b.pos, then;
+            bool by_hand = (m.from - hand).length2() <= 30.0f * 30.0f;
+            if (!by_hand && ago < 1'000'000 && position_at(c, now - std::min(now, ago + c.delay_us), then)) by_hand = (m.from - then).length2() <= 30.0f * 30.0f;
+            if (m.age_ms != kNoAge && by_hand && ago <= 10'000'000 && (m.pos - m.from).length() <= 10.0f + 300.0f * static_cast<float>(ago) * 1e-6f &&
+                (m.pos - c.b.pos).length2() <= 150.0f * 150.0f) {
+                flew = &*std::min_element(std::begin(c.flew), std::end(c.flew), [](const auto& a, const auto& b) { return a.us < b.us; });
+                *flew = {m.pid, m.from, std::max<uint64_t>(now - std::min(now, ago), 1)};
+            } else refused = true;
+        }
         if (!end) {
             if (c.projectile_seq && static_cast<int32_t>(m.seq - c.projectile_seq) <= 0) return;
             if (over != std::end(c.ended) && static_cast<int32_t>(m.seq - over->seq) <= 0) return; // it has ended since: a late packet of its flight
             c.projectile_seq = m.seq;
             if (now - c.projectile_us < 30'000) { stats.rate_limited++; return; }
             c.projectile_us = now;
-            // A thing starts its flight at the hand that threw it, and is not heard of first far
-            // off; then it flies no faster than anything flies, from where it was last.
-            if (flew && (m.pos - flew->pos).length() > 10.0f + 300.0f * static_cast<float>(now - flew->us) * 1e-6f) { stats.violations++; return; }
+            if (refused || !flew) { stats.violations++; return; }
+            // It flies no faster than anything flies, from where it was last.
+            if ((m.pos - flew->pos).length() > 10.0f + 300.0f * static_cast<float>(now - flew->us) * 1e-6f) { stats.violations++; return; }
             // (What lies still or sticks to something stays where it is, however far its thrower goes.)
-            const bool rests = flew && (m.pos - flew->pos).length2() <= 3.0f * 3.0f;
-            if (rests || (m.pos - c.b.pos).length2() <= (flew ? 150.0f * 150.0f : 30.0f * 30.0f)) {
-                if (!flew) flew = &*std::min_element(std::begin(c.flew), std::end(c.flew), [](const auto& a, const auto& b) { return a.us < b.us; });
-                *flew = {m.pid, m.pos, now};
-            }
+            const bool rests = (m.pos - flew->pos).length2() <= 3.0f * 3.0f;
             if (!rests && (m.pos - c.b.pos).length2() > 150.0f * 150.0f) { stats.violations++; return; }
+            *flew = {m.pid, m.pos, now};
             if (shot_count < static_cast<int>(std::size(shots))) {
                 shot_world[shot_count] = c.world;
                 shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel, 0};
@@ -2045,16 +2127,16 @@ struct Server::Impl final : ScriptApi {
         if (now - c.end_window_us > 1'000'000) { c.end_window_us = now; c.end_n = 0; }
         if (++c.end_n > 8) { stats.rate_limited++; return; } // (no answer: it is said again in a moment)
         (over != std::end(c.ended) ? *over : c.ended[c.ended_n++ % std::size(c.ended)]) = {m.pid, m.seq};
+        if (!flew) { stats.violations++; done(false); return; } // it never began: nobody has seen it
         bool taken = true;
-        if ((m.pos - c.b.pos).length2() > 150.0f * 150.0f && !(flew && (m.pos - flew->pos).length2() <= 3.0f * 3.0f)) {
+        if ((m.pos - c.b.pos).length2() > 150.0f * 150.0f && (m.pos - flew->pos).length2() > 3.0f * 3.0f) {
             stats.violations++;
-            if (!flew) { done(false); return; }
             m.kind = ShotKind::Lost; m.aux = 0; m.pos = flew->pos; taken = false; // the others still have it in the air: it goes
         }
         done(taken);
         // It blew where it could have flown to since it was last seen: no faster than anything flies.
-        const bool flown = flew && now - flew->us < 30'000'000 && (m.pos - flew->pos).length() <= std::min(60.0f, 10.0f + 290.0f * static_cast<float>(now - flew->us) * 1e-6f);
-        if (flew) flew->us = 0;
+        const bool flown = now - flew->us < 30'000'000 && (m.pos - flew->pos).length() <= std::min(60.0f, 10.0f + 290.0f * static_cast<float>(now - flew->us) * 1e-6f);
+        flew->us = 0;
         tell_end(slot, m);
         if (m.kind == ShotKind::Exploded && flown) { c.blast_us = now; c.blast_pos = m.pos; } // what it may say this hurt (on_harm)
         if (m.kind != ShotKind::Exploded || !flown || cfg.hit_damage <= 0 || cfg.blast_damage <= 0 || cfg.blast_radius <= 0) return;
@@ -2075,21 +2157,26 @@ struct Server::Impl final : ScriptApi {
     static const char* mission_word(MissionSt s) {
         return s == MissionSt::Running ? "running" : s == MissionSt::Passed ? "passed" : s == MissionSt::Failed ? "failed" : s == MissionSt::Over ? "over" : "none";
     }
+    static std::string mission_where(int w) { return w == kEverywhere ? std::string("everywhere") : "in world " + std::to_string(w); }
     void tell_mission(Client& c) {
+        const Mission& mission = mission_in(c.world);
         queue_rel(c, RelKind::Mission, mission.owner < 0 ? kNoLink : static_cast<uint16_t>(mission.owner), mission.name, mission.serial,
                   static_cast<uint8_t>(static_cast<uint8_t>(mission.state) | (mission.cut ? kMissionCut : 0)), mission.goal, mission.stage);
     }
-    // One mission at a time, kept here: whoever started it (a player's game, or a script:
+    // One mission at a time in world `w`, kept here: whoever started it (a player's game, or a script:
     // owner -1) is the only one heard until it ends. `force`: the server's own doing.
-    bool mission_set(int owner, MissionSt st, uint8_t stage, bool cut, const std::string& name, const std::string& goal, uint64_t now, bool force = false) {
+    bool mission_set(int w, int owner, MissionSt st, uint8_t stage, bool cut, const std::string& name_, const std::string& goal, uint64_t now, bool force = false) {
+        Mission& mission = missions[static_cast<size_t>(w)];
+        const std::string name = name_; // (may be this mission's own)
         const bool running = mission.state == MissionSt::Running;
         if (running && mission.owner != owner && !force) return false;
         if (!running) {
             if (st != MissionSt::Running) {
-                if (st == MissionSt::None && mission.state != MissionSt::None && (force || mission.owner == owner)) { mission.state = MissionSt::None; mission.cut = false; mission_told(); }
+                if (st == MissionSt::None && mission.state != MissionSt::None && (force || mission.owner == owner)) { mission.state = MissionSt::None; mission.cut = false; mission_told(w); }
                 return st == MissionSt::None;
             }
-            if (++mission.serial == 0) ++mission.serial;
+            if (++mission_serial == 0) ++mission_serial;
+            mission.serial = mission_serial;
             mission.owner = owner;
             mission.owner_token = owner >= 0 ? clients[static_cast<size_t>(owner)].token : 0;
             mission.heard_us = now;
@@ -2102,28 +2189,47 @@ struct Server::Impl final : ScriptApi {
         if (mission.state == st && mission.stage == stage && mission.cut == cut && mission.goal == text) return true;
         mission.state = st; mission.stage = stage; mission.cut = cut; mission.goal = text;
         if (st != MissionSt::Running) mission.ended_us = now;
-        mission_told();
+        mission_told(w);
         return true;
     }
-    void mission_told() {
-        for (Client& c : clients) if (c.active) tell_mission(c);
-        logf("mission '%s' (%s): %s, part %d%s%s%s", mission.name.c_str(), mission.owner < 0 ? "a script's" : clients[static_cast<size_t>(mission.owner)].name.c_str(),
+    void mission_told(int w) {
+        const Mission& mission = missions[static_cast<size_t>(w)];
+        for (Client& c : clients) if (c.active && (w == kEverywhere || c.world == w)) tell_mission(c);
+        logf("mission '%s' (%s, %s): %s, part %d%s%s%s", mission.name.c_str(), mission.owner < 0 ? "a script's" : clients[static_cast<size_t>(mission.owner)].name.c_str(), mission_where(w).c_str(),
              mission_word(mission.state), mission.stage, mission.cut ? ", in a cutscene" : "", mission.goal.empty() ? "" : ": ", mission.goal.c_str());
-        later("mission", {mission_word(mission.state), mission.name, static_cast<int>(mission.stage), mission.owner >= 0 ? ScriptArg(mission.owner) : ScriptArg()});
+        later("mission", {mission_word(mission.state), mission.name, static_cast<int>(mission.stage), mission.owner >= 0 ? ScriptArg(mission.owner) : ScriptArg(), w == kEverywhere ? ScriptArg() : ScriptArg(w)});
+    }
+    // Player `slot` went from one world to another: it is shown the mission there. One its own game
+    // runs goes with it (its game goes on running it); where another runs already, it is over.
+    void mission_follows(int slot, uint8_t from, uint8_t to, uint64_t now) {
+        Mission& m = missions[from];
+        if (m.state == MissionSt::Running && m.owner == slot) {
+            if (missions[to].state == MissionSt::Running) mission_set(from, slot, MissionSt::Over, m.stage, false, m.name, "its host went where another one runs", now, true);
+            else {
+                missions[to] = std::exchange(m, Mission{});
+                missions[to].heard_us = now;
+                for (Client& c : clients) if (c.active && c.world == from) tell_mission(c);
+                mission_told(to); // (the one who moved is in it already)
+                return;
+            }
+        }
+        tell_mission(clients[static_cast<size_t>(slot)]);
     }
     void on_mission(Client& c, int slot, Reader& r, uint64_t now) {
         MissionMsg m;
         if (!decode(m, r) || !mine(c, m.token)) { stats.bad_packets++; return; }
         if (!within_rate(c, now)) return;
         c.last_recv_us = now;
-        if (!cfg.mission_entities || !c.b.has_state) return;
+        if (!cfg.mission_entities || !c.b.has_state || !current(c, m.token)) return; // (said before it was moved: it says it again)
         if (c.mission_seq && static_cast<int32_t>(m.seq - c.mission_seq) <= 0) return;
         c.mission_seq = m.seq;
         if (now - c.mission_window_us > 1'000'000) { c.mission_window_us = now; c.mission_n = 0; }
         if (++c.mission_n > 5) { stats.rate_limited++; return; }
+        if (missions[kEverywhere].state == MissionSt::Running) return; // a script's, for everyone
+        Mission& mission = missions[c.world];
         if (mission.state != MissionSt::Running && static_cast<MissionSt>(m.state & 7) != MissionSt::Running) return; // nothing of its to end
         if (mission.state == MissionSt::Running && mission.owner == slot) mission.heard_us = now; // (its game says it again every few seconds)
-        mission_set(slot, static_cast<MissionSt>(m.state & 7), m.stage, (m.state & kMissionCut) != 0, m.name, m.goal, now);
+        mission_set(c.world, slot, static_cast<MissionSt>(m.state & 7), m.stage, (m.state & kMissionCut) != 0, m.name, m.goal, now);
     }
 
     void on_chat(Client& c, int slot, Reader& r, uint64_t now) {
@@ -2605,8 +2711,8 @@ struct Server::Impl final : ScriptApi {
         if (!(m.meta == b.meta)) { b.meta = m.meta; b.meta_ver++; }
         if (c.hist_n && c.hist[(c.hist_n - 1) % kHistory].t_us == b.sample_us) {
             Past& last = c.hist[(c.hist_n - 1) % kHistory];
-            last = {b.sample_us, b.pos, b.vel, jump || last.jump};
-        } else c.hist[c.hist_n++ % kHistory] = {b.sample_us, b.pos, b.vel, jump};
+            last = {b.sample_us, b.pos, b.vel, jump || last.jump, pose_of(b)};
+        } else c.hist[c.hist_n++ % kHistory] = {b.sample_us, b.pos, b.vel, jump, pose_of(b)};
         if (arrival) { c.transit = false; c.place_world = c.world; later("arrive", {slot, static_cast<int>(c.world)}); }
         if (host < 0) elect_host(now);
         // (Further than anything moves between two samples, said to be a jump or not: it was not on the way.)
@@ -2970,7 +3076,7 @@ struct Server::Impl final : ScriptApi {
         if (const Owned& stood = owned[static_cast<size_t>(vi) * kMaxOwned + kParkedK]; v.car_sid != kNoLink) h.car = v.car_sid;
         else h.car = stood.active ? stood.sid : v.left_sid;
         h.health = static_cast<uint8_t>(v.dead ? 0 : std::clamp(v.health, 1, 100));
-        h.you = static_cast<uint8_t>((v.authority ? kYouAuthority : 0) | (vi == host ? kYouHost : 0));
+        h.you = static_cast<uint8_t>((v.authority ? kYouAuthority : 0) | (vi == host ? kYouHost : 0) | (v.covered ? kYouCovered : 0));
         encode(h, w);
         int count = 0;
         // A player who went to another world: gone for those it left, said twice.
@@ -3064,8 +3170,8 @@ struct Server::Impl final : ScriptApi {
             Client& c = clients[static_cast<size_t>(i)];
             if (!c.active) continue;
             bool was = c.authority;
-            c.authority = false;
-            if (!cfg.entities || !c.b.has_state || c.away || c.transit || turn_of(i) == 3) { if (was) remove_all_owned(i, now, true); continue; } // a game that is not running populates nothing
+            c.authority = c.covered = false;
+            if (!cfg.entities || !c.b.has_state || c.away || c.transit) { if (was) remove_all_owned(i, now, true); continue; } // a game that is not running populates nothing
             // Hysteresis: a player who gave way must be a fifth further off to take the street back.
             float rad = cfg.authority_radius * (was ? 1.0f : 1.2f);
             bool near_lower = false;
@@ -3074,8 +3180,21 @@ struct Server::Impl final : ScriptApi {
                 const Client& o = clients[static_cast<size_t>(j)];
                 near_lower = o.active && o.authority && o.world == c.world && (o.b.pos - c.b.pos).length2() < rad * rad;
             }
-            c.authority = !near_lower;
+            c.authority = !near_lower && turn_of(i) != 3;
             if (was && !c.authority) remove_all_owned(i, now, true); // its street goes; its parked car stays
+        }
+        // Who is not in charge of its street is told whether somebody fills it: only then does its
+        // game clear away its own. A game that shares does; a client without one if it lists any.
+        for (int i = 0; i < cfg.max_players; ++i) {
+            Client& c = clients[static_cast<size_t>(i)];
+            if (!c.active || c.authority || !c.b.has_state || c.transit) continue;
+            for (int j = 0; j < cfg.max_players && !c.covered; ++j) {
+                const Client& o = clients[static_cast<size_t>(j)];
+                if (j == i || !o.active || !o.authority || o.world != c.world || (o.b.pos - c.b.pos).length2() >= cfg.authority_radius * cfg.authority_radius * 1.44f) continue;
+                bool fills = turn_of(j) == 0;
+                for (int k = 0; k < kMissionK0 && !fills; ++k) fills = owned[static_cast<size_t>(j) * kMaxOwned + static_cast<size_t>(k)].active;
+                c.covered = fills;
+            }
         }
     }
 
@@ -3118,13 +3237,13 @@ struct Server::Impl final : ScriptApi {
                 // snapshots only, so a life that ended unseen would take nothing from it. Its game
                 // then dies too, and says so, and only then is it brought back: a game whose player
                 // never died would go on with the health it had, and the server with 100. One that
-                // has no such thing to say (a bot, a game with its shots switched off) is given a
-                // moment. A game that is loading has done neither yet.
-                const bool dies = c.ready.kind == ClientKind::Game && !c.ready.off && (c.ready.on & c.ready.can & ~c.ready.lost & kAbleShots);
-                if (now >= c.dead_until_us && !c.client_dead && !c.away && c.knows_us && (c.died || (!dies && now - c.knows_us >= 250'000))) revive(i, now);
-                else if (dies && second && !c.died && !c.away && c.knows_us && now - c.knows_us > 10'000'000 && !c.said_undead) {
-                    c.said_undead = true;
-                    logf("%s's game has not let its player die for 10 s: it stays dead here until it does", c.name.c_str());
+                // has no such thing to say (a bot, a game with its shots switched off, or one that
+                // has told us that it cannot) is given a moment. A game that is loading has done
+                // neither yet. Nobody waits for ever: 20 s after it knew, it is brought back anyway.
+                const bool dies = c.ready.kind == ClientKind::Game && !c.ready.off && (c.ready.on & c.ready.can & ~c.ready.lost & kAbleDying) && now - c.knows_us < 20'000'000;
+                if (now >= c.dead_until_us && !c.client_dead && !c.away && c.knows_us && (c.died || (!dies && now - c.knows_us >= 250'000))) {
+                    if (!c.died && c.ready.kind == ClientKind::Game) logf("%s is brought back without having died in its own game: that did not let it", c.name.c_str());
+                    revive(i, now);
                 }
             } else if (second && c.health < 100 && cfg.regen_per_s > 0 && now - std::min(now, c.last_hit_us) > static_cast<uint64_t>(std::max(cfg.regen_after_ms, 0)) * 1000) {
                 c.health = std::min(100, c.health + cfg.regen_per_s);
@@ -3153,12 +3272,15 @@ struct Server::Impl final : ScriptApi {
             e.b.sample_us = now; // it stands: never stale
             grid[cell_of(e.b.pos)].spots.push_back({e.b.pos, e.sid, e.world});
         }
-        if (mission.state != MissionSt::None && mission.state != MissionSt::Running && now - mission.ended_us > 15'000'000)
-            mission_set(mission.owner, MissionSt::None, 0, false, "", "", now, true); // its outcome has been shown long enough
-        // A player's mission its game has stopped speaking of is over (not while that game is on a loading screen).
-        if (mission.state == MissionSt::Running && mission.owner >= 0 && cfg.mission_quiet_s > 0 && !clients[static_cast<size_t>(mission.owner)].away && !clients[static_cast<size_t>(mission.owner)].transit &&
-            now - std::min(now, mission.heard_us) > static_cast<uint64_t>(cfg.mission_quiet_s) * 1'000'000)
-            mission_set(mission.owner, MissionSt::Over, mission.stage, false, mission.name, "no word from its game", now, true);
+        for (int w = 0; w <= kEverywhere; ++w) {
+            Mission& mission = missions[static_cast<size_t>(w)];
+            if (mission.state == MissionSt::None) continue;
+            if (mission.state != MissionSt::Running) { if (now - mission.ended_us > 15'000'000) mission_set(w, mission.owner, MissionSt::None, 0, false, "", "", now, true); continue; } // its outcome has been shown long enough
+            // A player's mission its game has stopped speaking of is over (not while that game is on a loading screen).
+            if (mission.owner >= 0 && cfg.mission_quiet_s > 0 && !clients[static_cast<size_t>(mission.owner)].away && !clients[static_cast<size_t>(mission.owner)].transit &&
+                now - std::min(now, mission.heard_us) > static_cast<uint64_t>(cfg.mission_quiet_s) * 1'000'000)
+                mission_set(w, mission.owner, MissionSt::Over, mission.stage, false, mission.name, "no word from its game", now, true);
+        }
         uint64_t t_grid = now_us(), t_rep = 0, t_rest = 0;
         stats.phase_us[1] += t_grid - now;
         for (int i = 0; i < cfg.max_players; ++i) {

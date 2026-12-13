@@ -92,6 +92,7 @@ struct ServerStats {
     uint64_t seats_contested = 0; // states of a passenger in a seat another one has
     uint64_t walls_asked = 0, walls_stopped = 0, walls_unseen = 0; // hits others' games were asked about; those a wall stopped; those nobody answered for in time
     uint64_t walls_moved = 0;  // hits that were forgotten because one of the two was moved to another world, left or died meanwhile
+    uint64_t walls_alone = 0, walls_busy = 0, walls_full = 0, walls_near = 0; // hits nobody was asked about: no game near that can tell; those near asked too much already; too many waiting; point blank
     uint64_t looks_sent = 0, looks_held = 0, looks_unanswered = 0; // questions about walls sent (repeats too); those a client's budget had no room for yet; games that never answered one
     std::vector<uint32_t> wall_us; // how long each verdict took, microseconds (the first 100,000)
     uint64_t harm_held = 0; // harm that waited for room in its owner's queue

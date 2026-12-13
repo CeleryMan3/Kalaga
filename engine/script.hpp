@@ -16,7 +16,7 @@
 //   use                            player id, mark id     (the player pressed the use key in a "use" mark; return false
 //                                  to say no: its game is told so)
 //   arrive                         player id, world       (after set_world: its game has followed, the player is there now)
-//   mission                        state ("running", "passed", "failed", "over", "none"), name, part, owner id (nil: a script's)
+//   mission                        state ("running", "passed", "failed", "over", "none"), name, part, owner id (nil: a script's), world (nil: everywhere)
 //   command                        name, the rest of the line (return true when handled)
 //
 //   join, var, chat, harm, use and command are answered on the spot. The others are told at the end
@@ -48,10 +48,12 @@
 //   thing_remove(id) things()      things(): tables id kind model x y z heading world
 //   save(key, value) saved(key)    the script's own data, saved with the world (nil deletes)
 //   now()                          seconds since the server started
-//   mission_start(name, goal)      the session's mission, kept by the server and shown to every player: one at a
-//   mission_stage(part, goal)      time; false when a player's game (or nothing) is running one. A script's
-//   mission_end(passed)            mission is the script's alone to move on and to end.
-//   mission()                      a table: state name part goal owner cutscene; nil when there is none
+//   mission_start(name, goal [, world])   a mission, kept by the server and shown to every player, or with `world` to
+//   mission_stage(part, goal [, world])   those in that world alone: one at a time in each world, or one everywhere.
+//   mission_end(passed [, world])         A script's comes before a player's game's, and is the script's alone to move
+//                                  on and to end; false when there is none of its own there, or another one is running
+//   mission([world])               a table: state name part goal owner cutscene world (nil: everywhere); nil when there is
+//                                  none. Without `world`: the one everywhere, else the first that runs
 //
 // A script sees Lua's base, table, string, math and utf8 libraries: no files, no
 // processes. One that runs too long or takes too much memory is stopped with an error.
@@ -87,7 +89,7 @@ struct ThingInfo {
 };
 struct MissionInfo {
     std::string state, name, goal;
-    int stage = 0, owner = -1;
+    int stage = 0, owner = -1, world = -1; // world -1: everywhere
     bool cutscene = false;
 };
 
@@ -105,8 +107,8 @@ public:
     virtual bool script_save(const std::string& key, const std::string* value) = 0; // null: delete
     virtual bool script_saved(const std::string& key, std::string& value) = 0;
     virtual double script_now() = 0;
-    virtual bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal) = 0; // state: start, stage, pass, fail
-    virtual bool script_mission(MissionInfo& out) = 0;
+    virtual bool script_mission_set(const std::string& state, int stage, const std::string& name, const std::string& goal, int world) = 0; // state: start, stage, pass, fail; world -1: everywhere
+    virtual bool script_mission(MissionInfo& out, int world) = 0;
     virtual bool script_set_world(int id, int world) = 0;
     virtual bool script_world_keep(int world, bool on) = 0;
     virtual bool script_mark_set(int id, const std::string& kind, Vec3 pos, float radius, const std::string& label, int world, int player) = 0; // player < 0: everyone

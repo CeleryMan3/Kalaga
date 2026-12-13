@@ -164,16 +164,18 @@ struct Script::Impl {
         return 1;
     }
     static int l_now(lua_State* L) { lua_pushnumber(L, self(L)->api.script_now()); return 1; }
-    static int l_mission_start(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mission_set("start", 0, str(L, 1), lua_isnoneornil(L, 2) ? std::string{} : str(L, 2))); return 1; }
+    static int world_arg(lua_State* L, int i) { if (lua_isnoneornil(L, i)) return -1; const int w = num(L, i); return w < 0 ? 256 : w; } // (256: no world, refused)
+    static int l_mission_start(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mission_set("start", 0, str(L, 1), lua_isnoneornil(L, 2) ? std::string{} : str(L, 2), world_arg(L, 3))); return 1; }
     static int l_mission_stage(lua_State* L) {
-        lua_pushboolean(L, self(L)->api.script_mission_set("stage", num(L, 1), {}, lua_isnoneornil(L, 2) ? std::string{} : str(L, 2)));
+        lua_pushboolean(L, self(L)->api.script_mission_set("stage", num(L, 1), {}, lua_isnoneornil(L, 2) ? std::string{} : str(L, 2), world_arg(L, 3)));
         return 1;
     }
-    static int l_mission_end(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mission_set(lua_toboolean(L, 1) ? "pass" : "fail", 0, {}, {})); return 1; }
+    static int l_mission_end(lua_State* L) { lua_pushboolean(L, self(L)->api.script_mission_set(lua_toboolean(L, 1) ? "pass" : "fail", 0, {}, {}, world_arg(L, 2))); return 1; }
     static int l_mission(lua_State* L) {
         MissionInfo m;
-        if (!self(L)->api.script_mission(m)) { lua_pushnil(L); return 1; }
-        lua_createtable(L, 0, 6);
+        if (!self(L)->api.script_mission(m, world_arg(L, 1))) { lua_pushnil(L); return 1; }
+        lua_createtable(L, 0, 7);
+        if (m.world >= 0) { lua_pushinteger(L, m.world); lua_setfield(L, -2, "world"); }
         lua_pushlstring(L, m.state.data(), m.state.size()); lua_setfield(L, -2, "state");
         lua_pushlstring(L, m.name.data(), m.name.size()); lua_setfield(L, -2, "name");
         lua_pushlstring(L, m.goal.data(), m.goal.size()); lua_setfield(L, -2, "goal");

@@ -262,6 +262,11 @@ struct Loose { Entity e; uint64_t model = 0, until_us = 0; };
 std::unordered_map<uint16_t, Loose> g_loose;
 uint8_t g_killed_life = 0;
 bool g_killed = false;        // the server said we are dead and we have acted on it
+// Whether this game let its player die of it. It may not (a moment its story protects, a trainer):
+// tried again, then said (kAbleDying), so that the server does not wait for a death that never comes.
+bool g_death_seen = false, g_death_failed = false;
+int g_death_tries = 0, g_hp_whole = 0; // g_hp_whole: the most health our player was seen to have
+uint64_t g_next_death_us = 0;
 // The world's time and weather: what the server says, what we said ourselves, what we applied.
 std::atomic<bool> g_world_dirty{false};
 std::string g_sent_time, g_sent_weather, g_applied_time, g_applied_weather;
@@ -1592,6 +1597,7 @@ void watch_thrown(Entity me, uint64_t now) {
         if (!t.gone_us && native::DOES_ENTITY_EXIST(t.e)) {
             const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(t.e));
             if (!mp::world_pos(at)) continue;
+            if (!t.at_us) g_core->launch_projectile(t.pid, at); // said with all that is said of it: where it began
             const float dt = t.at_us ? static_cast<float>(now - t.at_us) * 1e-6f : 0.0f;
             if (dt > 0.001f && dt < 1.0f) t.vel = t.vel * 0.5f + (at - t.pos) * (0.5f / dt);
             if (!t.vel.finite() || t.vel.length() > 290.0f) t.vel = {};
@@ -1637,7 +1643,7 @@ void watch_thrown(Entity me, uint64_t now) {
     }
 }
 
-// The session has one mission, kept by the server. This game cannot ask its own story what
+// Each world of the session has one mission, kept by the server. This game cannot ask its own story what
 // it is doing (this build has no such native that we know), so it goes by what it can see.
 // It used to take one script-made thing nearby for two seconds as a mission: that misfired
 // every few seconds, because the game's own ambient scripts (shops, gangs, random events,
@@ -2056,6 +2062,7 @@ mp::Ready readiness() {
     put(q.can, kAbleShots, has({0x32F80E5ECB9E97D7ull})); put(q.can, kAbleSight, g_can_los || g_can_los_coord); put(q.can, kAbleRays, g_can.ray); put(q.can, kAbleBullets, g_can.bullet); put(q.can, kAbleExplosions, g_can.explode);
     put(q.can, kAbleThrown, g_can_track_projectile); put(q.can, kAbleChat, true); put(q.can, kAbleControls, g_can.control); put(q.can, kAbleTags, g_can_project);
     put(q.can, kAbleStreet, g_can.parked && g_can.ambient); put(q.can, kAbleMissions, has({0xB24B442EEC7E6F09ull})); put(q.can, kAbleWorld, has({0x01F6A4A5A6E8B0E5ull}));
+    put(q.on, kAbleDying, s.shots); put(q.can, kAbleDying, has({0x742054EA53D89812ull, 0x7736AFC7CCE82124ull}) && !g_death_failed); // (its health can be set, and its death seen)
     put(q.can, kAbleLoading, g_can.loading || g_can.switching || g_can.faded);
     g_able_ever |= q.can;
     q.lost = g_able_ever & ~q.can;
@@ -2685,15 +2692,28 @@ void frame() {
         if (g_damage_life != g_core->life() || g_core->dead() || me_dead) g_pending_damage = 0;
         if (g_pending_damage > 0) {
             int hp = native::GET_ENTITY_HEALTH(me);
+            g_hp_whole = std::max(g_hp_whole, hp);
             native::SET_ENTITY_HEALTH(me, hp > g_pending_damage ? hp - g_pending_damage : 0);
             g_pending_damage = 0;
         }
         // Health is the server's: when it says we are dead, we are, once per death. (Our own
         // game can show us alive again before the server does: it is not killed twice.)
-        if (!g_core->dead()) g_killed = false;
-        else if (!g_killed || g_killed_life != g_core->life()) {
+        if (me_dead && g_killed) { g_death_seen = true; g_death_failed = false; }
+        if (!g_core->dead()) {
+            if (g_killed && !g_death_seen && !me_dead && g_hp_whole > 0) { // brought back without having died: whole here too
+                native::SET_ENTITY_HEALTH(me, g_hp_whole);
+                log("the server brought you back; this game had not let you die");
+            }
+            g_killed = false;
+        } else if (!g_killed || g_killed_life != g_core->life()) {
             g_killed = true; g_killed_life = g_core->life();
-            if (!me_dead) { native::SET_ENTITY_HEALTH(me, 0); log("the server says you are dead"); }
+            g_death_seen = me_dead; g_death_tries = 0; g_next_death_us = now;
+            if (!me_dead) log("the server says you are dead");
+        }
+        if (g_killed && !g_death_seen && now >= g_next_death_us) { // five times, a second apart
+            g_next_death_us = now + 1'000'000;
+            if (g_death_tries < 5) { ++g_death_tries; native::SET_ENTITY_HEALTH(me, 0); }
+            else if (!g_death_failed) { g_death_failed = true; g_next_ready_us = 0; log("this game does not let its player die: the server is told"); }
         }
     }
 
@@ -2728,24 +2748,31 @@ void frame() {
     if (going_off()) return; // a native it stands on faulted just now: what it read may be zeros
     // --- the street: ours out, or the others' in place of ours ---
     const bool authority = g_core->authority();
+    // Ours is held back only where another game really fills it: one that cannot share its street,
+    // alone or beside a client without a game, keeps its own to itself.
+    const bool theirs = !authority && g_core->street_elsewhere();
+    static int told_street = -1;
+    if (const int is = authority ? 0 : theirs ? 1 : 2; told_street != is) {
+        told_street = is;
+        log(is == 0 ? "this game populates the street here" : is == 1 ? "another player's game populates the street here: ours is held back" : "nobody's game shares a street here: ours stays, for us alone");
+    }
     if (authority != g_was_authority) {
         g_was_authority = authority;
-        log(authority ? "this game populates the street here" : "another player's game populates the street here: ours is held back");
         for (int k = 0; k < mp::kMissionK0; ++k) { Mine& m = g_mine[k]; uint8_t gen = m.gen; m = Mine{}; m.gen = gen; } // a mission's things stay listed
     }
     if (g_cfg.street && g_cfg.quiet_street) { // what else this game would put on a street that is another's
-        if (g_quiet != int(!authority)) {
-            g_quiet = int(!authority);
-            if (g_can.trains) native::SET_RANDOM(native::kRandomTrains, authority);
-            if (g_can.boats) native::SET_RANDOM(native::kRandomBoats, authority);
-            if (g_can.cops) native::SET_RANDOM(native::kRandomCops, authority);
+        if (g_quiet != int(theirs)) {
+            g_quiet = int(theirs);
+            if (g_can.trains) native::SET_RANDOM(native::kRandomTrains, !theirs);
+            if (g_can.boats) native::SET_RANDOM(native::kRandomBoats, !theirs);
+            if (g_can.cops) native::SET_RANDOM(native::kRandomCops, !theirs);
         }
-        if (!authority) {
+        if (theirs) {
             if (g_can.parked) native::SET_DENSITY_THIS_FRAME(native::kParkedDensity, 0.0f);
             if (g_can.ambient) native::SET_DENSITY_THIS_FRAME(native::kAmbientDensity, 0.0f);
         }
     }
-    if (g_cfg.street && !authority) {
+    if (g_cfg.street && theirs) {
         native::NO_STREET_POPULATION_THIS_FRAME();
         if (g_cfg.clear_street && now >= g_next_clear_us) { g_next_clear_us = now + 1'000'000; clear_street(me, my_car, pos); }
     }

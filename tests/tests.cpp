@@ -1077,15 +1077,15 @@ static void test_blast() {
     run(500);
     CHECK(r.c[0].core->connected() && r.c[1].core->connected() && r.c[1].core->health() == 100);
     ClientCore& me = *r.c[0].core;
-    me.send_projectile(2, ShotKind::Exploded, 0, 0x77, {10, 0, 0}, {}); // it never flew: shown, not scored
+    me.send_projectile(2, ShotKind::Exploded, 0, 0x77, {10, 0, 0}, {}); // it never flew: neither shown nor scored
     run(200);
-    CHECK(bursts == 1 && damage == 0 && r.c[1].core->health() == 100);
+    CHECK(bursts == 0 && damage == 0 && r.c[1].core->health() == 100);
     me.send_projectile(1, ShotKind::Flying, 0, 0x77, {5, 0, 0}, {20, 0, 0});
     run(100);
     me.send_projectile(1, ShotKind::Exploded, 0, 0x77, {9, 0, 0}, {}); // a metre from the other player: 60 * (1 - 1/6)
     me.send_projectile(1, ShotKind::Exploded, 0, 0x77, {9, 0, 0}, {});
     run(250);
-    CHECK(bursts == 2 && damage == 50 && r.c[1].core->health() == 50 && r.c[0].core->health() == 100);
+    CHECK(bursts == 1 && damage == 50 && r.c[1].core->health() == 50 && r.c[0].core->health() == 100);
     me.send_projectile(3, ShotKind::Flying, 0, 0x77, {5, 0, 0}, {});
     run(100);
     me.send_projectile(3, ShotKind::Exploded, 0, 0x77, {100, 0, 0}, {}); // far from where it last was
@@ -1167,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 17);
+    CHECK(kProtocol == 18);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -2015,8 +2015,8 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 17);
-    pkt[2] = 16; // the build before this one: its states are laid out differently, so it is told to update, not let in
+    static_assert(kProtocol == 18);
+    pkt[2] = 17; // the build before this one: its states are laid out differently, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     n = raw.recv(in, sizeof in, from);
@@ -4874,6 +4874,132 @@ static void test_mixed_targets() {
     }
 }
 
+// What the review of protocol 17 found.
+static void test_review17() {
+    { // a shot is judged by how its target stood when it was fired, not when it arrives
+        Party g(2, [](ServerConfig& c) { c.regen_per_s = 0; c.walls = false; });
+        g[0].pos = {0, 0, 0}; g[1].pos = {20, 0, 0};
+        const auto shot_before = [&](uint8_t ped, uint8_t flags, float height) { // fired, then the target changes, then the shot arrives
+            g[1].detail.ped = 0; g[1].flags = 0; g[1].meta.model2 = 0; g.run(400);
+            const int had = g.c(1).health();
+            const uint64_t at = now_us();
+            g.run(20);
+            g[1].detail.ped = ped; g[1].flags = flags; if (flags) g[1].meta.model2 = 0x99;
+            g.run(150);
+            g.c(0).send_fire(at, {0, 0, height}, {1, 0, 0});
+            g.run(120);
+            const int lost = had - g.c(1).health();
+            g.c(0).send_fire(now_us(), {0, 0, height}, {1, 0, 0}); // and one at what it is now
+            g.run(120);
+            return std::make_pair(lost, had - lost - g.c(1).health());
+        };
+        CHECK(shot_before(kPedRagdoll, 0, 0.3f) == std::make_pair(20, 0));
+        CHECK(shot_before(kPedCover, 0, 0.6f) == std::make_pair(20, 0));
+        CHECK(shot_before(0, kFlagVehicle, -0.87f) == std::make_pair(20, 0));
+    }
+    { // a thing too fast to be heard of near the hand, and one whose flight is lost whole
+        Party g(2, [](ServerConfig& c) { c.regen_per_s = 0; c.walls = false; });
+        g[0].pos = {0, 0, 0}; g[1].pos = {50, 0, 0};
+        g.run(400);
+        g.c(0).launch_projectile(1, {1, 0, 0}); g.run(150);
+        g.c(0).send_projectile(1, ShotKind::Flying, 0, 0x77, {40, 0, 0}, {250, 0, 0}); g.run(40);
+        g.c(0).send_projectile(1, ShotKind::Exploded, 3, 0x77, {46, 0, 0}, {}); g.run(250);
+        const int left = g.c(1).health();
+        CHECK(g.ends(1, ShotKind::Flying) == 1 && g.ends(1, ShotKind::Exploded) == 1 && left < 100);
+        g.c(0).launch_projectile(2, {1, 0, 0}); g.run(200);
+        g.c(0).send_projectile(2, ShotKind::Exploded, 3, 0x77, {46, 0, 0}, {}); g.run(250); // nothing was heard of its flight
+        CHECK(g.ends(1, ShotKind::Exploded) == 2 && g.c(1).health() < left);
+        // One that begins nowhere near the hand, or got there faster than anything flies, is shown to nobody.
+        g.c(0).send_projectile(3, ShotKind::Flying, 0, 0x77, {40, 0, 0}, {}); g.run(50);
+        g.c(0).send_projectile(3, ShotKind::Exploded, 0, 0x77, {48, 0, 0}, {}); g.run(150);
+        g.c(0).launch_projectile(4, {1, 0, 0});
+        g.c(0).send_projectile(4, ShotKind::Exploded, 0, 0x77, {120, 0, 0}, {}); g.run(50);
+        CHECK(g.ends(1, ShotKind::Flying) == 1 && g.ends(1, ShotKind::Exploded) == 2 && g.finish().blasts == 2);
+    }
+    { // each world has its own mission; one goes with the player whose game runs it
+        Party g(3, [](ServerConfig& c) {
+            c.script_text = R"lua(
+                on("mission", function(state, name, part, owner, world) log("told", state, name, world) end)
+                on("command", function(name, rest)
+                    if name == "party" then log("party", mission_start("Party", "", 7), mission_start("Party", "", 7)) return true end
+                    if name == "all" then log("all", mission_end(true, 7), mission_start("All", "")) return true end
+                    if name == "which" then local m, n = mission(5), mission(6) log("which", m and m.name, m and m.world, n and n.name) return true end
+                end)
+            )lua";
+        });
+        const auto name = [&](int i) { return g.c(i).mission().state == MissionSt::Running ? g.c(i).mission().name : std::string("-"); };
+        g.run(300);
+        g.server->command("world p1 5"); g.run(400);
+        g.c(0).report_mission(MissionSt::Running, 0, false, "First", "get there"); g.run(300);
+        CHECK(name(0) == "First" && name(1) == "-" && name(2) == "First");
+        g.c(1).report_mission(MissionSt::Running, 0, false, "Second", ""); g.run(300);
+        CHECK(name(0) == "First" && name(1) == "Second" && name(2) == "First");
+        g.server->command("which"); g.run(100);
+        CHECK(g.logged("which Second 5 nil") == 1 && g.logged("told running First 0") == 1 && g.logged("told running Second 5") == 1);
+        g.server->command("world p2 5"); g.run(400);
+        CHECK(name(2) == "Second"); // who comes is shown what runs there
+        g.add("late", {9, 0, 0}); g.run(400);
+        CHECK(name(3) == "First");
+        g.server->command("world p1 6"); g.run(400); // its host goes on: the mission with it
+        CHECK(name(1) == "Second" && name(2) == "-" && name(0) == "First");
+        g.server->command("world p1 0"); g.run(400); // where another one runs: its own is over
+        CHECK(name(1) == "First" && name(0) == "First");
+        g.c(0).report_mission(MissionSt::Passed, 0, false, "First", ""); g.run(300);
+        CHECK(g.c(3).mission().state == MissionSt::Passed && g.c(2).mission().state != MissionSt::Passed);
+        g.server->command("world p2 7"); g.run(300);
+        g.server->command("party"); g.run(200);
+        CHECK(g.logged("party true false") == 1 && name(2) == "Party" && name(0) == "-");
+        g.c(0).report_mission(MissionSt::Running, 0, false, "Third", ""); g.run(300);
+        CHECK(name(0) == "Third" && name(2) == "Party");
+        g.server->command("all"); g.run(300);
+        CHECK(g.logged("all true true") == 1);
+        for (int i = 0; i < 4; ++i) CHECK(name(i) == "All");
+    }
+    { // a game that cannot let its player die says so, and is brought back without
+        Party g(2, [](ServerConfig& c) { c.respawn_ms = 300; c.walls = false; c.hit_damage = 100; });
+        g[1].has_game({}); g[1].pos = {10, 0, 0};
+        g.run(400);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 100); g.run(1000);
+        CHECK(g.c(1).dead());
+        Ready q;
+        q.kind = ClientKind::Game; q.build = 1; q.on = kAbleAll; q.lost = kAbleDying; q.can = kAbleAll & ~kAbleDying;
+        g.c(1).report_ready(q); g.run(700);
+        CHECK(!g.c(1).dead() && g.logged("without having died") == 1);
+    }
+    { // a game is told to clear its own street only where somebody fills it
+        Party g(2);
+        Ready bot, q;
+        bot.kind = ClientKind::Headless;
+        q.kind = ClientKind::Game; q.build = 1; q.can = kAbleAll; q.on = kAbleAll & ~kAbleStreet;
+        g.c(0).report_ready(bot); g.c(1).report_ready(q);
+        g.run(700);
+        CHECK(g.c(0).authority() && !g.c(1).authority() && !g.c(1).street_elsewhere()); // a bot that lists nothing
+        g[0].list = {listed(3, Kind::Ped, 0x50, {4, 4, 0})};
+        g.run(500);
+        CHECK(g.c(1).street_elsewhere() && !g.c(0).street_elsewhere());
+        g[1].pos = {900, 0, 0}; g[1].flags = kFlagTeleport; g.run(60); g[1].flags = 0; g.run(500);
+        CHECK(!g.c(1).street_elsewhere() && !g.c(1).authority());
+        g.run(800); // (one jump a second)
+        q.on = kAbleAll;
+        g.c(0).report_ready(q); g[0].list.clear(); g[1].pos = {3, 0, 0}; g[1].flags = kFlagTeleport; g.run(60); g[1].flags = 0; g.run(700);
+        CHECK(g.c(0).authority() != g.c(1).authority() && g.c(0).street_elsewhere() == g.c(1).authority() && g.c(1).street_elsewhere() == g.c(0).authority()); // a game that shares fills it, whatever it lists just now
+    }
+    { // a hit nobody was asked about is counted, by why
+        Party g(3, [](ServerConfig& c) { c.hit_damage = 0; });
+        g[1].pos = {10, 0, 0}; g[2].pos = {5, 5, 0};
+        g.run(400);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 100); g.run(100);
+        g[2].has_game([](const LookMsg&) { return Sight::Open; }); g.run(200);
+        g[0].pos = {9, 0, 0}; g.run(1200);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 100); g.run(100);
+        for (int i = 0; i < 70; ++i) { g.c(0).send_fire(now_us(), {7, 0, 0}, {1, 0, 0}, 100); g.run(52); }
+        const ServerStats& st = g.finish();
+        CHECK(st.walls_alone == 1 && st.walls_near == 1 && st.walls_busy == 0 && st.walls_full == 0);
+        CHECK(st.hits + st.walls_stopped + st.walls_moved == st.walls_asked + st.walls_alone + st.walls_near + st.walls_busy + st.walls_full);
+        CHECK(st.wall_us.capacity() >= 100'000);
+    }
+}
+
 // A client without a game has no street to show: a game near it has it, whoever came first.
 static void test_street_needs_a_game() {
     Party g(2);
@@ -5035,6 +5161,7 @@ int main() {
     test_walk_late();
     test_review16();
     test_mixed_targets();
+    test_review17();
     test_review15();
     test_gait();
     test_engine_health();

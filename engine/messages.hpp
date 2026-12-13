@@ -80,7 +80,7 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 17;
+constexpr uint8_t kProtocol = 18;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
@@ -298,7 +298,9 @@ struct SnapshotHeader {
 // the new one. Until a state of the new epoch comes it is shown nowhere and nothing hits it.
 inline uint32_t wire_token(uint32_t token, uint8_t epoch) { return token ^ (static_cast<uint32_t>(epoch) << 24); }
 // kYouHost: this client is the session's host: its game's time and weather are everyone's.
-enum : uint8_t { kYouAuthority = 1, kYouHost = 2 };
+// kYouCovered: another player's game populates the street here (not the authority, and no such
+// player near: nobody does, and this game keeps its own street to itself).
+enum : uint8_t { kYouAuthority = 1, kYouHost = 2, kYouCovered = 4 };
 struct EntityRecord {
     uint16_t id = 0;
     Vec3 pos, vel;
@@ -356,9 +358,10 @@ enum : uint32_t {
     kAbleCarDetails = 1u << 6, kAbleSteering = 1u << 7, kAbleWrecks = 1u << 8, kAbleShots = 1u << 9, kAbleBullets = 1u << 10, kAbleExplosions = 1u << 11,
     kAbleThrown = 1u << 12, kAbleSight = 1u << 13, kAbleChat = 1u << 14, kAbleControls = 1u << 15, kAbleTags = 1u << 16, kAbleStreet = 1u << 17,
     kAbleMissions = 1u << 18, kAbleWorld = 1u << 19, kAbleLoading = 1u << 20, kAbleRays = 1u << 21,
+    kAbleDying = 1u << 22, // its player dies there when the server says so
 };
 constexpr const char* kAbleNames[] = {"players", "cars", "seats", "enter-exit", "walk", "postures", "car-details", "steering", "wrecks", "shots", "bullets",
-                                      "explosions", "thrown", "sight", "chat", "controls", "tags", "street", "missions", "world", "loading", "rays"};
+                                      "explosions", "thrown", "sight", "chat", "controls", "tags", "street", "missions", "world", "loading", "rays", "dying"};
 constexpr int kAbleCount = static_cast<int>(sizeof kAbleNames / sizeof *kAbleNames);
 constexpr uint32_t kAbleAll = (1u << kAbleCount) - 1;
 inline std::string able_text(uint32_t bits) {
@@ -418,7 +421,11 @@ constexpr size_t kShotSize = 26;
 constexpr int kMaxShotsPerMsg = 44;
 static_assert(kPrefix + 1 + kMaxShotsPerMsg * kShotSize + kSealOverhead <= kMaxDatagram);
 struct ShotsMsg { uint8_t count = 0; Shot shots[kMaxShotsPerMsg]; };
-struct ProjectileMsg { uint32_t token = 0, seq = 0; uint8_t pid = 0; ShotKind kind = ShotKind::Flying; uint8_t aux = 0; uint32_t weapon = 0; Vec3 pos, vel; };
+// Each says where the thing was first seen and how long ago (`age_ms`; kNoAge: it was never seen
+// before it ended). Whichever of them arrives first tells the server of the launch, so a lost
+// packet, or a thing too fast to be heard of near the hand, leaves no flight without a beginning.
+constexpr uint16_t kNoAge = 0xFFFF;
+struct ProjectileMsg { uint32_t token = 0, seq = 0; uint8_t pid = 0; ShotKind kind = ShotKind::Flying; uint8_t aux = 0; uint32_t weapon = 0; Vec3 pos, vel; Vec3 from = {}; uint16_t age_ms = kNoAge; };
 
 constexpr size_t kSnapshotHeaderSize = 4 + 4 + 8 + 8 + 4 + 4 + 2 + 1 + 1 + 2 + 1 + 1 + 1 + 1 + 2 + 1;
 constexpr size_t kRecordSize = 20;
@@ -810,12 +817,14 @@ inline bool valid_projectile(const ProjectileMsg& m) {
 inline size_t encode(const ProjectileMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     if (!valid_projectile(m)) return 0;
     Writer w(b, cap); begin_client(w, Msg::Projectile, slot); w.u32(m.token); w.u32(m.seq);
+    w.f32(m.from.x); w.f32(m.from.y); w.f32(m.from.z); w.u16(m.age_ms);
     put_shot_body(w, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel);
     return w.size();
 }
 inline bool decode(ProjectileMsg& m, Reader& r) {
     m.token = r.u32(); m.seq = r.u32();
-    return get_shot_body(r, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel) && !r.left() && valid_projectile(m);
+    m.from.x = r.f32(); m.from.y = r.f32(); m.from.z = r.f32(); m.age_ms = r.u16();
+    return world_pos(m.from) && get_shot_body(r, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel) && !r.left() && valid_projectile(m);
 }
 
 // Printable UTF-8: no control characters (C0, DEL, C1), no overlong or surrogate forms, and
