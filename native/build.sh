@@ -13,7 +13,7 @@ CC="clang-cl --target=x86_64-pc-windows-msvc -fuse-ld=lld-link /nologo /O2 /MT /
 O=out; rm -rf $O; mkdir -p $O/obj $O/mh
 $CC -Wno-everything /FIintrin.h /c $M/src/buffer.c $M/src/hook.c $M/src/trampoline.c $M/src/hde/hde64.c /Fo$O/mh/
 $CC -Wno-everything /c ../third_party/monocypher/monocypher.c /Fo$O/mh/
-$CC /std:c++20 /EHa /W3 /I$M/include /I../engine /I../third_party/monocypher /LD hook.cpp plugin.cpp ../engine/client_core.cpp ../engine/crypto.cpp \
+$CC /std:c++20 /EHa /W3 /DVMP_SOURCE=\"$(python3 ../tools/plugin_stamp.py)\" /I$M/include /I../engine /I../third_party/monocypher /LD hook.cpp plugin.cpp ../engine/client_core.cpp ../engine/crypto.cpp \
   $O/mh/buffer.obj $O/mh/hook.obj $O/mh/trampoline.obj $O/mh/hde64.obj $O/mh/monocypher.obj /Fo$O/obj/ /Fe$O/vicemp.dll \
   /link $LIB psapi.lib ws2_32.lib bcrypt.lib user32.lib gdi32.lib
 ls -la $O/vicemp.dll

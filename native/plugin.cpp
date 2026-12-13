@@ -105,6 +105,7 @@ struct Thrown {
     uint32_t weapon = 0;
     mp::Vec3 pos, vel, sent;
     uint64_t from_us = 0, at_us = 0, sent_us = 0;
+    bool past = false; // thrown in another of the server's worlds: nobody here is told of it
     uint64_t gone_us = 0, blast_us = 0; // when it was gone; when an explosion was first seen where it is (0: none)
 };
 std::array<Thrown, 8> g_thrown;
@@ -184,11 +185,12 @@ std::unordered_map<uint16_t, Puppet> g_puppets; // by id
 enum class Part { Body, Car, Driver };
 struct Making {               // a creation under way
     SpawnTask task;
-    int id = -1;               // what it is for; -1: none, -2: not wanted any more (what comes out is deleted)
+    int id = -1;               // what it is for; -1: none, -2: not wanted any more (what comes out is deleted), kForProbe: probe.hpp
     Part part = Part::Body;
     uint64_t model = 0;
     uint16_t car = mp::kNoLink;
 } g_making[4];                 // the game makes things over some frames (0.2 to 0.8 s seen): a crowd one by one would take minutes
+constexpr int kForProbe = -3;
 bool making(int id) { for (const Making& m : g_making) if (m.id == id) return true; return false; }
 bool making_any() { for (const Making& m : g_making) if (m.id != -1) return true; return false; }
 void unwant(int id) { for (Making& m : g_making) if (m.id == id) m.id = -2; }
@@ -881,6 +883,17 @@ void spawn_begin_wanted(uint64_t now) {
     m->car = w.part == Part::Car ? g_core->replicas()[w.id].meta.car : mp::kNoLink;
 }
 
+// What probe.hpp has made goes the same way as everything else: not wanted any more, it is deleted
+// when it comes out; past its time, it is set aside until it does.
+bool begin_for_probe(bool vehicle, uint64_t model, mp::Vec3 at, float heading) {
+    Making* m = std::find_if(std::begin(g_making), std::end(g_making), [](const Making& x) { return x.id == -1; });
+    if (m == std::end(g_making)) return false;
+    if (!(vehicle ? spawn_vehicle_begin(model, v3(at), heading, m->task) : spawn_ped_begin(model, v3(at), heading, m->task))) return false;
+    m->id = kForProbe; m->part = Part::Body; m->model = model; m->car = mp::kNoLink;
+    return true;
+}
+void probe_gets(Entity e); // not valid: the game made nothing
+
 void finish_one(Making& m, uint64_t now) {
     Entity e;
     const int st = spawn_poll(m.task, e);
@@ -891,6 +904,7 @@ void finish_one(Making& m, uint64_t now) {
     const uint16_t for_car = m.car;
     m.id = -1;
     if (std::none_of(std::begin(g_making), std::end(g_making), [&](const Making& x) { return x.id != -1 && x.model == made; })) release_model(made); // made (or refused): what was made holds its model itself
+    if (id == kForProbe) { probe_gets(st > 0 ? e : Entity{}); return; }
     if (st < 0) { g_spawn_retry_us = now + 1'000'000; if (id >= 0) spawn_failed(static_cast<uint16_t>(id), made, now); return; }
     if (id >= 0) g_spawn_fail.erase(static_cast<uint16_t>(id));
     const auto key = static_cast<uint16_t>(id);
@@ -1072,13 +1086,19 @@ float sight_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) {
     return std::max(shut, 0.5f);
 }
 constexpr int kRayMap = 1, kRayBullet = 31; // what a ray asks about: the map alone, which is the same in every game; all that stops a bullet
-float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir) { // me: what it goes out of (ourselves, or the car we shoot from)
+// `wall`: what stopped it is the map. (Everything else may stand a little differently in another game.)
+float bullet_reach(Entity me, mp::Vec3 from, mp::Vec3 dir, bool& wall) { // me: what it goes out of (ourselves, or the car we shoot from)
+    wall = false;
     if (g_can.ray) {
         bool hit = false;
         Vector3 at{};
         if (native::RAY(v3(from), v3(from + dir * 300.0f), kRayBullet, me, hit, at)) {
             const float d = hit ? (vec(at) - from).length() : 300.0f;
-            if (std::isfinite(d)) return std::clamp(d, 0.5f, 300.0f);
+            if (std::isfinite(d)) {
+                bool map = false;
+                if (hit && native::RAY(v3(from), v3(from + dir * (d + 0.2f)), kRayMap, me, map, at) && map) wall = std::fabs((vec(at) - from).length() - d) < 0.1f;
+                return std::clamp(d, 0.5f, 300.0f);
+            }
         }
     }
     return sight_reach(me, from, dir);
@@ -1432,8 +1452,9 @@ void draw_scene(Entity me, mp::Vec3 here, uint64_t now) {
             }
         }
         for (const auto& [s, heard] : g_flying) { // a thrown thing: a cross where it is by now
-            if (!heard || now - heard > 400'000) continue;
-            const mp::Vec3 at = s.origin + s.dir * (static_cast<float>(now - heard) * 1e-6f);
+            // What lies still or sticks somewhere is said twice a second, what flies far more often.
+            if (!heard || now - heard > (s.dir.length2() > 0 ? 400'000u : 1'600'000u)) continue;
+            const mp::Vec3 at = s.origin + s.dir * (static_cast<float>(std::min<uint64_t>(now - heard, 250'000)) * 1e-6f);
             float x, y;
             if ((!g_can_los_coord || native::CLEAR_LOS(me, v3(at))) && native::WORLD_TO_SCREEN(v3(at), x, y)) {
                 g_overlay.line(x - 0.003f, y, x + 0.003f, y, RGB(255, 181, 72));
@@ -1567,6 +1588,7 @@ void watch_thrown(Entity me, uint64_t now) {
     }
     for (Thrown& t : g_thrown) {
         if (!t.pid) continue;
+        if (t.past) { if (!native::DOES_ENTITY_EXIST(t.e)) t = Thrown{}; continue; }
         if (!t.gone_us && native::DOES_ENTITY_EXIST(t.e)) {
             const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(t.e));
             if (!mp::world_pos(at)) continue;
@@ -1597,11 +1619,17 @@ void watch_thrown(Entity me, uint64_t now) {
         else if (now - g_late_us > 5'000'000) { log("  no explosion within 25 m of there in 5 s"); g_late_us = 0; }
     }
     if (now < g_next_projectile_us) return;
+    const mp::Vec3 where = vec(native::GET_ENTITY_COORDS(me));
     for (size_t i = 0; i < g_thrown.size(); ++i) {
         const size_t at_i = (g_thrown_turn + i) % g_thrown.size();
         Thrown& t = g_thrown[at_i];
-        if (!t.pid || !t.at_us || t.gone_us || (t.sent_us && (t.pos - t.sent).length2() < 0.0025f)) continue; // it lies still: nothing new to say
-        g_core->send_projectile(t.pid, mp::ShotKind::Flying, 0, t.weapon, t.pos, t.vel);
+        if (!t.pid || t.past || !t.at_us || t.gone_us) continue;
+        // One that lies still or sticks to something is said again twice a second: for whoever comes
+        // near later, and so that it is not forgotten while it waits to go off.
+        const bool rests = t.sent_us && (t.pos - t.sent).length2() < 0.0025f;
+        if (rests && now - t.sent_us < 500'000) continue;
+        if (!rests && (t.pos - where).length2() > 140.0f * 140.0f && (t.pos - t.sent).length2() > 2.5f * 2.5f) continue; // carried off, too far from us: the server does not hear it
+        g_core->send_projectile(t.pid, mp::ShotKind::Flying, 0, t.weapon, t.pos, rests ? mp::Vec3{} : t.vel);
         t.sent = t.pos; t.sent_us = now;
         g_thrown_turn = (at_i + 1) % g_thrown.size();
         g_next_projectile_us = now + 40'000;
@@ -1737,6 +1765,11 @@ void new_session(uint64_t now) {
         g_traces[g_trace_at++ % g_traces.size()] = {s, heard};
     });
     g_core->set_mission_hook([](const mp::MissionView&) { g_mission_dirty = true; });
+    g_core->set_world_hook([](uint8_t) { // shots, blasts and thrown things heard of, and our own, are of the world we left
+        g_traces = {}; g_flying = {}; g_effects.clear();
+        for (Thrown& t : g_thrown) t.past = true;
+        g_blast_us = 0; g_late_us = 0;
+    });
     g_core->set_var_hook([](const std::string& key, const std::string&) {
         if (key == "time" || key == "weather") g_world_dirty = true;
         else if (key == "ev.warp") g_warp_dirty = true;
@@ -2087,6 +2120,20 @@ void probe_natives() {
     g_can.player_dead = native_exists(native::kPlayerDead) && native_exists(native::kPlayerIndex);
     g_can.teleport = native_exists(native::kTeleportActive); g_can.faded = native_exists(native::kScreenFadedOut);
 }
+
+// What this DLL is, for tools/friend_pack.py to read out of the file: its protocol and the sources it was built from.
+#ifndef VMP_SOURCE
+#define VMP_SOURCE "unknown"
+#endif
+struct BuildMark {
+    char text[33] = "vicemp-build protocol=000 source";
+    char source[sizeof VMP_SOURCE] = VMP_SOURCE;
+    constexpr BuildMark() {
+        text[22] = static_cast<char>('0' + mp::kProtocol / 100); text[23] = static_cast<char>('0' + mp::kProtocol / 10 % 10); text[24] = static_cast<char>('0' + mp::kProtocol % 10);
+        text[32] = '=';
+    }
+};
+extern "C" __declspec(dllexport) constinit const BuildMark vicemp_build{};
 
 // Everything this plugin changed in the game, put back: the controls, the weather, the mission
 // flag, trains, boats and police, what it made for the others. (Not the connection.) Each is a
@@ -2627,7 +2674,9 @@ void frame() {
                 const mp::Vec3 at = vec(native::GET_ENTITY_COORDS(me));
                 if (mp::world_pos(at) && f.finite()) {
                     const mp::Vec3 from = at + f * 0.6f + mp::Vec3{0, 0, 0.4f};
-                    g_core->send_fire(now, from, f, bullet_reach(my_car.valid() ? my_car : me, from, f), weapon);
+                    bool wall = false;
+                    const float reach = bullet_reach(my_car.valid() ? my_car : me, from, f, wall);
+                    g_core->send_fire(now, from, f, reach, weapon, wall);
                     g_bullet_us = now; // the server heard of this one
                 }
             }

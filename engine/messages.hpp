@@ -80,7 +80,7 @@
 namespace mp {
 
 constexpr uint16_t kMagic = 0x504D;
-constexpr uint8_t kProtocol = 16;
+constexpr uint8_t kProtocol = 17;
 constexpr uint8_t kVersionReply = 0x7F;
 constexpr size_t kMaxDatagram = 1200; // conservative: fits VPN encapsulation
 constexpr size_t kMaxName = 20;
@@ -384,8 +384,13 @@ struct FireMsg {
     uint32_t token = 0;
     uint64_t view_time = 0; // server time of the picture the shooter aimed at
     Vec3 origin, dir;
-    uint16_t reach_dm = 0; // decimetres to what the bullet hit in the shooter's game (0: it did not look)
+    uint16_t reach_cm = 0; // centimetres to what the bullet hit in the shooter's game (0: it did not look)
+    bool wall = false;     // what it hit is the map itself, which is the same in every game: nothing past it is hit
     uint32_t weapon = 0;   // as the game names it (0: not said): the other games fire the same
+    // Players near the line of fire who were drawn where they had been a moment before `view_time`
+    // (ClientConfig::walk_late), and how long before: each is judged by its own moment.
+    struct Late { uint16_t id = 0; uint8_t by = 0; } late[4]; // `by`: in steps of 2 ms
+    uint8_t late_n = 0;
 };
 // C->S Mission: what this client's game says of the mission it runs. The server keeps one
 // mission for the session; whoever started it is heard until it ends.
@@ -722,13 +727,19 @@ inline bool decode(ReliableMsg& m, Reader& r) {
 
 inline size_t encode(const FireMsg& m, uint16_t slot, uint8_t* b, size_t cap) {
     Writer w(b, cap); begin_client(w, Msg::Fire, slot); w.u32(m.token); w.u64(m.view_time);
-    w.f32(m.origin.x); w.f32(m.origin.y); w.f32(m.origin.z); w.f32(m.dir.x); w.f32(m.dir.y); w.f32(m.dir.z); w.u16(m.reach_dm); w.u32(m.weapon);
+    w.f32(m.origin.x); w.f32(m.origin.y); w.f32(m.origin.z); w.f32(m.dir.x); w.f32(m.dir.y); w.f32(m.dir.z); w.u16(m.reach_cm); w.u32(m.weapon);
+    w.u8(static_cast<uint8_t>(m.late_n | (m.wall ? 0x80 : 0)));
+    for (int i = 0; i < m.late_n; ++i) { w.u16(m.late[i].id); w.u8(m.late[i].by); }
     return w.size();
 }
 inline bool decode(FireMsg& m, Reader& r) {
     m.token = r.u32(); m.view_time = r.u64();
-    m.origin.x = r.f32(); m.origin.y = r.f32(); m.origin.z = r.f32(); m.dir.x = r.f32(); m.dir.y = r.f32(); m.dir.z = r.f32(); m.reach_dm = r.u16(); m.weapon = r.u32();
-    return r.ok() && r.left() == 0 && m.reach_dm <= 4000;
+    m.origin.x = r.f32(); m.origin.y = r.f32(); m.origin.z = r.f32(); m.dir.x = r.f32(); m.dir.y = r.f32(); m.dir.z = r.f32(); m.reach_cm = r.u16(); m.weapon = r.u32();
+    const uint8_t n = r.u8();
+    m.wall = (n & 0x80) != 0; m.late_n = n & 0x7F;
+    if (!r.ok() || m.late_n > 4 || (m.wall && !m.reach_cm)) return false;
+    for (int i = 0; i < m.late_n; ++i) { m.late[i].id = r.u16(); m.late[i].by = r.u8(); }
+    return r.ok() && r.left() == 0 && m.reach_cm <= 40000;
 }
 
 inline bool world_pos(Vec3 p) {

@@ -91,6 +91,9 @@ struct ServerStats {
     uint64_t save_tick_us = 0;  // what handing the last save to the saver cost the tick
     uint64_t seats_contested = 0; // states of a passenger in a seat another one has
     uint64_t walls_asked = 0, walls_stopped = 0, walls_unseen = 0; // hits others' games were asked about; those a wall stopped; those nobody answered for in time
+    uint64_t walls_moved = 0;  // hits that were forgotten because one of the two was moved to another world, left or died meanwhile
+    uint64_t looks_sent = 0, looks_held = 0, looks_unanswered = 0; // questions about walls sent (repeats too); those a client's budget had no room for yet; games that never answered one
+    std::vector<uint32_t> wall_us; // how long each verdict took, microseconds (the first 100,000)
     uint64_t harm_held = 0; // harm that waited for room in its owner's queue
     uint64_t harm_merged = 0, car_handovers = 0, vars_refused = 0; // harm reports folded into one per ped per tick; street cars taken over; host variables refused
     uint64_t stale_epoch = 0;  // messages of a world their sender had been moved out of

@@ -457,3 +457,24 @@ Server, bots and plugin must all be protocol 16.
 - **`mp-bench`** fails when shots, street life or thrown things it was asked for do not work, and judges its own lateness by how late (3 ms at p99), not by how often.
 
 Seen in the real game with `probe=1`: a car kept to a moving place is 0.02 to 0.14 m off; peds get in and out; engine, lights, tyres, windows, torn doors and wrecks show as told. Not right yet: the second front door does not open, and an engine set to half its health burns.
+
+## Added 2026-12-13 (protocol 17): walls to the centimetre, verdicts of one world, a DLL that says what it is
+
+Server, bots and plugin must all be protocol 17.
+
+- **A wall just in front of a body stops the bullet.** With a wall at 9.52 m and a player at 10 m, the hit counted: the server gave the shooter's reach a metre to spare, and asked the others about a line that ended half a metre before the body. A shot now says whether the map itself stopped it; then its reach is taken as it is. The others are asked about the way to the body, and no further, so a wall somebody leans on does not shield them from the front.
+- **A verdict is of one world.** Who is moved to another world while the others' games are asked is no longer hit, and an answer from a game that has been moved is not heard. The client drops the questions, shots and thrown things of the world it left.
+- **Questions about walls have a budget**: a quarter of what a client is sent in a tick, at least one, and they are repeated only when an answer could have come. `mp-bench --witnesses 60` has 60% of the players answer them.
+- **Who is hit among several.** A walker is drawn a moment late, a driver is not. A shot used to be judged by one moment for everybody; now it says how late each player near the line was drawn, and each is judged by its own. On top of the 300 ms the server goes back at most, that is up to 200 ms.
+- **Back to life** only when the game's own player has died; a game that does not let it die is named in the server's log after 10 s. Bots are given a moment, as before.
+- **The street** is given only to games that can share theirs (`street=1`, natives there, not lost to a fault).
+- **Thrown things that lie still** are said twice a second: whoever comes near later sees them, and they can still go off when their thrower is far away.
+- **The speed of a car** is asked for the car, not for its first bone (`GET_ENTITY_VELOCITY` takes a bone, -1 for the whole).
+- **`vicemp.dll` says its protocol and its sources**, and `tools/friend_pack.py` reads that out of the file: a DLL of another protocol, or of other sources than those here, is refused.
+- **The probe's ped and car** are made the way all others are, so one still being made when the connection goes is removed when it comes out.
+
+Tests: 21,508 checks, release and ASan + UBSan, 0 failed. Benchmark, 100 players, half of them shooting, 60%
+answering, on a machine busy with other work (so the generator marked the runs invalid): a verdict took
+34 ms, 50 ms at p99, over a 20 ms round trip; none went unanswered.
+
+Not run in the real game yet. Two real games have still never been connected to each other.

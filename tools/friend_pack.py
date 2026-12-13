@@ -12,6 +12,8 @@ the game. With --password the zip holds the password: give it only to the friend
 """
 import argparse, pathlib, re, sys, zipfile
 
+from plugin_stamp import stamp
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEXT = """Joining {server} (protocol {protocol})
 
@@ -57,10 +59,16 @@ def main():
         fail("the password must be one line")
     if not o.dll.is_file():
         fail(f"no {o.dll}: build it first (native/build.sh)")
-    newest = max(p.stat().st_mtime for d in ("native", "engine") for p in (ROOT / d).glob("*.?pp"))
-    if o.dll.stat().st_mtime < newest:
-        print("friend_pack: the DLL is older than its sources: run native/build.sh if the server is newer", file=sys.stderr)
-    protocol = re.search(r"kProtocol\s*=\s*(\d+)", (ROOT / "engine/messages.hpp").read_text())[1]
+    # What the DLL itself says it is: it must speak the protocol of the server built from this tree, and be built from it.
+    mark = re.search(rb"vicemp-build protocol=(\d{3}) source=([0-9a-z]+)\0", o.dll.read_bytes())
+    if not mark:
+        fail(f"{o.dll} does not say what protocol it speaks (built before protocol 17, or not vicemp): run native/build.sh")
+    protocol, source = int(mark[1]), mark[2].decode()
+    server = int(re.search(r"kProtocol\s*=\s*(\d+)", (ROOT / "engine/messages.hpp").read_text())[1])
+    if protocol != server:
+        fail(f"{o.dll} speaks protocol {protocol}, the server here {server}: run native/build.sh")
+    if source != stamp():
+        fail(f"{o.dll} was built from other sources than those here: run native/build.sh")
     ini = f"enabled=1\nserver={o.server}\nname={o.name}\npassword={o.password}\nserver_key={o.server_key}\ntrace=0\n"
     o.out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(o.out, "w", zipfile.ZIP_DEFLATED) as z:

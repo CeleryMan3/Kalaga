@@ -19,6 +19,8 @@
 //            [--busy]         what players do besides moving: aim and car switches that change, a horn,
 //                             a thrown thing every two seconds from the shooters, a chat line now and then
 //            [--npcs 0]       every player's game shares this many street pedestrians (at most 40)
+//            [--witnesses 0]  this many percent of the players are games that can be asked about walls: they look 60 times a
+//                             second and say the way is open. Reported: how long a verdict takes, and questions nobody answered
 //            [--carjack]      street authorities stand a car beside other players, who take it: how long the hand-over takes.
 //                             The run fails unless 20 were tried, 99% were given, and 95% of those within 250 ms and a round trip
 //            [--fixed-horizon] every replica is carried forward the connection's whole horizon (no adaptive shortening)
@@ -99,7 +101,8 @@ struct SimClient {
     Link up, down;
     bool was_connected = false, shooter = false;
     uint64_t measure_from_us = 0; // others' pictures of this player count from here (a moment after it joined)
-    uint64_t next_fire_us = 0, next_npc_us = 0, next_extra_us = 0;
+    uint64_t next_fire_us = 0, next_npc_us = 0, next_extra_us = 0, next_look_us = 0;
+    bool witness = false;
     uint64_t shots = 0, hits = 0;
     unsigned throws = 0;
     uint64_t ends_seen = 0; // --busy: things of others it was told went off
@@ -123,7 +126,7 @@ struct Args {
     double rtt_ms = 20, jitter_ms = 2, loss_pct = 0.1;
     uint64_t seed = 42;
     std::string scenario = "city", predict = "auto", server, out, send = "change";
-    double burst_ms = 0, churn_pct = 0, shooters_pct = 0;
+    double burst_ms = 0, churn_pct = 0, shooters_pct = 0, witness_pct = 0;
     bool busy = false, fixed_horizon = false, carjack = false;
     int npcs = 0, flood = 0;
     double up_ms = -1, down_ms = -1; // <0: half of the rtt
@@ -159,6 +162,7 @@ int main(int argc, char** argv) {
         else if (arg("--burst-ms")) a.burst_ms = std::atof(argv[++i]);
         else if (arg("--churn")) a.churn_pct = std::atof(argv[++i]);
         else if (arg("--shooters")) a.shooters_pct = std::atof(argv[++i]);
+        else if (arg("--witnesses")) a.witness_pct = std::atof(argv[++i]);
         else if (std::string(argv[i]) == "--busy") a.busy = true;
         else if (std::string(argv[i]) == "--carjack") a.carjack = true;
         else if (std::string(argv[i]) == "--fixed-horizon") a.fixed_horizon = true;
@@ -219,6 +223,7 @@ int main(int argc, char** argv) {
         c->up_us = (a.mirror && (i & 1) ? a.down_ms : a.up_ms) * 1000.0;
         c->down_us = (a.mirror && (i & 1) ? a.up_ms : a.down_ms) * 1000.0;
         c->shooter = uni(rng) * 100.0f < static_cast<float>(a.shooters_pct);
+        c->witness = a.witness_pct > 0 && uni(rng) * 100.0f < static_cast<float>(a.witness_pct); // (no draw without: the same run as before)
         c->npcs.resize(static_cast<size_t>(a.npcs));
         c->npc_gen.assign(static_cast<size_t>(a.npcs), 0);
         for (Agent& n : c->npcs) {
@@ -246,6 +251,11 @@ int main(int argc, char** argv) {
         raw->core->set_hit_hook([raw](uint16_t shooter, uint16_t) { if (shooter == raw->core->id()) raw->hits++; });
         raw->core->set_shot_hook([raw](const Shot& x, uint64_t) { if (x.kind == ShotKind::Exploded && x.shooter != raw->core->id()) raw->ends_seen++; });
         raw->was_connected = false;
+        if (raw->witness) {
+            Ready q;
+            q.kind = ClientKind::Game; q.build = 1; q.on = q.can = kAbleAll;
+            raw->core->report_ready(q);
+        }
     };
     if (a.carjack) a.npcs = std::min(a.npcs, kMissionK0 - 1);
     for (int i = 0; i < a.clients; ++i) make_core(i);
@@ -478,6 +488,10 @@ int main(int argc, char** argv) {
                     }
                     c.core->send_entities(local, list, static_cast<int>(n_list));
                 }
+                if (c.witness && now >= c.next_look_us) { // once a frame of its game
+                    c.next_look_us = now + 16'667;
+                    c.core->answer_looks(local, 12, [](const LookMsg&) { return Sight::Open; });
+                }
                 if (c.shooter && measuring && now >= c.next_fire_us && c.core->clock_ready()) { // at the nearest player, where this client draws it
                     c.next_fire_us = now + 500'000;
                     const auto& reps = c.core->replicas();
@@ -631,6 +645,13 @@ int main(int argc, char** argv) {
         std::printf("shots               %llu fired at where the target was drawn, %llu hit (%.1f%%); the server judged %llu\n", static_cast<unsigned long long>(shots_sent),
                     static_cast<unsigned long long>(shot_hits), shots_sent ? 100.0 * static_cast<double>(shot_hits) / static_cast<double>(shots_sent) : 0.0,
                     static_cast<unsigned long long>(ss.shots));
+    std::sort(ss.wall_us.begin(), ss.wall_us.end());
+    const auto verdict = [&](double p) { return ss.wall_us.empty() ? 0.0 : ss.wall_us[static_cast<size_t>(p * static_cast<double>(ss.wall_us.size() - 1))] / 1000.0; };
+    const double unseen_pct = ss.walls_asked ? 100.0 * static_cast<double>(ss.walls_unseen) / static_cast<double>(ss.walls_asked) : 0.0;
+    if (a.witness_pct > 0)
+        std::printf("walls               %llu hits asked about, verdict after ms p50 %.0f  p99 %.0f  max %.0f; %llu questions sent, %llu waited for room, %llu never answered; %.1f%% of the hits judged without any answer\n",
+                    static_cast<unsigned long long>(ss.walls_asked), verdict(0.5), verdict(0.99), verdict(1.0), static_cast<unsigned long long>(ss.looks_sent),
+                    static_cast<unsigned long long>(ss.looks_held), static_cast<unsigned long long>(ss.looks_unanswered), unseen_pct);
     if (a.churn_pct > 0)
         std::printf("leave and rejoin    %llu times, back in after ms p50 %.0f  p99 %.0f, %llu not back within 5 s\n", static_cast<unsigned long long>(churns),
                     rejoin.pct(0.5) * 1e3, rejoin.pct(0.99) * 1e3, static_cast<unsigned long long>(rejoin_failed));
@@ -671,6 +692,10 @@ int main(int argc, char** argv) {
     for (const auto& c : clients) ends_seen += c->ends_seen;
     const bool shots_ok = a.shooters_pct <= 0 || (shots_sent >= 20 && hit_pct >= 80.0);
     const bool street_ok = a.npcs <= 0 || (err_npc.n >= kMinSamples && err_npc.pct(0.95) <= 0.30);
+    // Most hits have someone near who answers, within a round trip, a frame of its game and two of ours.
+    const double verdict_ms = a.rtt_ms + 3 * a.jitter_ms + 80.0;
+    const bool walls_ok = a.witness_pct <= 0 || !server || (ss.walls_asked >= 20 && unseen_pct <= 1.0 && verdict(0.99) <= verdict_ms);
+    if (a.witness_pct > 0 && server) std::printf("targets: wall verdicts p99<=%.0f ms, unanswered<=1%% %s\n", verdict_ms, walls_ok ? "pass" : "FAIL");
     const bool busy_ok = !a.busy || ends_seen > 0;
     bool hand_ok = true;
     if (a.carjack) { // none tried is not "none failed"
@@ -703,5 +728,5 @@ int main(int argc, char** argv) {
         }
     }
     // 3: the load generator fell behind, the numbers mean nothing. 4: they mean something and a target was missed.
-    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok && hand_ok && shots_ok && street_ok && busy_ok ? 0 : 4;
+    return !gen_ok ? 3 : tick_ok && cover_ok && walk_ok && drive_ok && hand_ok && shots_ok && street_ok && busy_ok && walls_ok ? 0 : 4;
 }

@@ -333,29 +333,34 @@ void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count)
     } while (at < count);
 }
 
-void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, uint32_t weapon) {
+void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, uint32_t weapon, bool wall) {
     if (state_ != St::Active) return;
     FireMsg m;
     m.token = tok(); m.view_time = server_time(now);
-    // Someone on foot is drawn where it was a moment ago (walk_late): the shot is judged by that
-    // moment, if it is the one aimed at, i.e. the player nearest the line of fire.
-    if (cfg_.walk_late) {
-        const float len = dir.length();
-        float best = 1.5f * 1.5f, late = 0;
+    // Someone on foot is drawn where it was a moment ago (walk_late), someone who drives where it
+    // is now. Who of them is hit is the server's to say: it is told how late each one near the line
+    // of fire was drawn, the nearest to the muzzle first.
+    if (const float len = dir.length(); cfg_.walk_late && len >= 1e-3f) {
+        const Vec3 d = dir * (1.0f / len);
+        float at[4] = {};
         for (uint16_t id : live_) {
             const Replica& r = replicas_[id];
-            if (is_entity(id) || len < 1e-3f) continue;
-            const Vec3 to = render_pos(r, now) - origin, d = dir * (1.0f / len);
+            if (is_entity(id)) continue;
+            const auto by = static_cast<uint8_t>(std::clamp(std::lround(late_by(r, now) * 500.0f), 0l, 255l));
+            if (!by) continue;
+            const Vec3 to = render_pos(r, now) - origin;
             const float along = to.x * d.x + to.y * d.y + to.z * d.z;
-            if (along < 0) continue;
-            const float off2 = (to - d * along).length2();
-            if (off2 < best) { best = off2; late = late_by(r, now); }
+            if (along < -1.0f || (to - d * along).length2() > 2.5f * 2.5f) continue;
+            int k = m.late_n;
+            for (; k > 0 && at[k - 1] > along; --k) if (k < 4) { at[k] = at[k - 1]; m.late[k] = m.late[k - 1]; }
+            if (k >= 4) continue;
+            at[k] = along; m.late[k] = {id, by};
+            if (m.late_n < 4) ++m.late_n;
         }
-        m.view_time -= static_cast<uint64_t>(late * 1e6f);
     }
     m.origin = origin; m.dir = dir; m.weapon = weapon;
-    if (reach_m > 0 && std::isfinite(reach_m)) m.reach_dm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 10.0f), 1l, 4000l));
-    uint8_t b[64];
+    if (reach_m > 0 && std::isfinite(reach_m)) { m.reach_cm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 100.0f), 1l, 40000l)); m.wall = wall; }
+    uint8_t b[96];
     if (fire_again_us_ && fire_again_.token == tok()) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix); // the shot before this one, its second time
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
     fire_again_ = m; fire_again_us_ = now + 20'000;
@@ -741,6 +746,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         world_ = h.world; epoch_ = h.epoch; epoch_ctr_ = ctr;
         endings_.clear(); // what we threw is of the world we left
         fire_again_us_ = 0;
+        looks_.clear(); for (Seen& x : seen_) x = Seen{}; // what we were asked about was there, and what we answered
         claim_car_ = kNoLink;
         if (using_.tries) { const int mark = using_.m.mark; using_.tries = 0; if (on_use_) on_use_(mark, UseEnd::NotNow); }
         const std::vector<uint16_t> shown = live_;
@@ -749,6 +755,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
         say_owned_again();
         drop_signals(kNoLink);
         std::erase_if(asks_, [](const auto& a) { return signal_key(a.first); }); // what we signalled and nobody took was of there too
+        if (on_world_) on_world_(world_);
     }
     ride_ = is_entity(h.ride) ? h.ride : kNoLink; seat_ = ride_ == kNoLink ? 0 : h.seat;
     // Only the answer to the seat we say now: the states in flight said another.

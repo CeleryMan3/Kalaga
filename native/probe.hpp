@@ -20,7 +20,7 @@ struct Probe {
     uint64_t since_us = 0, last_us = 0;
     size_t step = 0;
     bool begun = false;
-    SpawnTask task;
+    Entity made;       // what has come out of a creation (Making::id kForProbe), not looked at yet
     uint64_t model = 0;
     Puppet pu, car; // its ped; its car (as the body of a street car)
     mp::Replica shown; // what the car is told to look like
@@ -28,8 +28,9 @@ struct Probe {
     float lane = 0, path = 0, off_sum = 0, off_worst = 0, jump_worst = 0, best = 0;
     int n = 0, walking = 0, running = 0, sprinting = 0;
 } g_probe;
-bool is_probe(Entity e) { return (g_probe.pu.body.valid() && e == g_probe.pu.body) || (g_probe.car.body.valid() && e == g_probe.car.body); }
-void delete_probe() { delete_entity(g_probe.pu.body); delete_entity(g_probe.car.body); if (g_probe.phase) g_probe.phase = 3; }
+bool is_probe(Entity e) { return (g_probe.made.valid() && e == g_probe.made) || (g_probe.pu.body.valid() && e == g_probe.pu.body) || (g_probe.car.body.valid() && e == g_probe.car.body); }
+void probe_gets(Entity e) { g_probe.made = e; }
+void delete_probe() { unwant(kForProbe); delete_entity(g_probe.made); delete_entity(g_probe.pu.body); delete_entity(g_probe.car.body); if (g_probe.phase) g_probe.phase = 3; }
 
 // The world around the player: what a ray hits first with several sets of flags, against what
 // the line of sight says, and what each costs. Returns the longest clear way, for the lane.
@@ -139,17 +140,16 @@ void probe_car(Entity me, uint64_t now) {
         if (!model) { if (now - p.since_us > 30'000'000) over("no car about to make another like it: done without one"); return; }
         if (!model_ready(model, now)) return;
         if (making_any()) return;
-        if (!spawn_vehicle_begin(model, v3(p.start + mp::Vec3{0, 0, 0.3f}), way, p.task)) return over("the game made no car: done");
+        if (!begin_for_probe(true, model, p.start + mp::Vec3{0, 0, 0.3f}, way)) return over("the game made no car: done");
         native::SET_ENTITY_COORDS_NO_OFFSET(p.pu.body, v3(p.start - p.dir * 3.0f));
         p.phase = 4; p.since_us = now;
         return;
     }
     if (p.phase == 4) {
         g_spawn_retry_us = now + 500'000;
-        Entity e;
-        const int st = spawn_poll(p.task, e);
-        if (st == 0) return;
-        if (st < 0) return over("the game made no car: done");
+        if (making(kForProbe)) return;
+        const Entity e = std::exchange(p.made, Entity{});
+        if (!e.valid()) return over("the game made no car: done");
         native::SET_ENTITY_AS_MISSION_ENTITY(e);
         log("probe: a car, as it is made: the game says it is %s; seats %d", !g_can.visible ? "(cannot tell)" : native::IS_ENTITY_VISIBLE(e) ? "drawn" : "not drawn", g_can.passengers ? native::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(e) + 1 : -1);
         if (g_can.visible) native::SET_ENTITY_VISIBLE(e, true);
@@ -272,17 +272,16 @@ void probe_frame(Entity me, mp::Vec3 here, uint64_t now) {
         p.start = here + p.dir * 1.5f;
         p.model = native::GET_ENTITY_MODEL(me);
         native::REQUEST_MODEL(p.model);
-        if (!spawn_ped_begin(p.model, v3(p.start), heading_along(p.dir.x, p.dir.y), p.task)) { log("probe: the game made no ped"); p.phase = 3; return; }
+        if (!begin_for_probe(false, p.model, p.start, heading_along(p.dir.x, p.dir.y))) { log("probe: the game made no ped"); p.phase = 3; return; }
         log("probe: a ped walks %.1f m and back, in front of you, for half a minute, then a car drives there: leave them room", p.lane);
         p.phase = 1; p.since_us = now;
         return;
     }
     if (p.phase == 1) {
         g_spawn_retry_us = now + 500'000; // one creation at a time
-        Entity e;
-        const int st = spawn_poll(p.task, e);
-        if (st == 0) return;
-        if (st < 0) { log("probe: the game made no ped"); p.phase = 3; return; }
+        if (making(kForProbe)) return;
+        const Entity e = std::exchange(p.made, Entity{});
+        if (!e.valid()) { log("probe: the game made no ped"); p.phase = 3; return; }
         native::SET_ENTITY_AS_MISSION_ENTITY(e);
         native::SET_ENTITY_INVINCIBLE(e, 1);
         log("probe: as it is made, the game says it is %s", !g_can.visible ? "(cannot tell)" : native::IS_ENTITY_VISIBLE(e) ? "drawn" : "not drawn");

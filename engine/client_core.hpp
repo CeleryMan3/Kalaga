@@ -156,7 +156,8 @@ public:
     // A shot along `dir` from `origin`. The server decides what it hit, against where the
     // others were when this client saw them, and answers with a hit event if any.
     // reach_m: how far the bullet went before the world stopped it, as the game says (0: not known).
-    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir, float reach_m = 0, uint32_t weapon = 0);
+    // `reach_m`: how far it got in this game (0: not known); `wall`: what stopped it there is the map itself.
+    void send_fire(uint64_t local_now_us, Vec3 origin, Vec3 dir, float reach_m = 0, uint32_t weapon = 0, bool wall = false);
     void lose_next(int n) { lose_ = n; } // for tests: the next n packets sent are lost on the way
     // One step in the life of a thrown or launched thing: `pid` is this game's number for it
     // (1..255, not used again while the last eight are remembered), Flying with its velocity
@@ -249,6 +250,7 @@ public:
     void set_var_hook(VarFn fn) { on_var_ = std::move(fn); }
     void set_harm_hook(HarmFn fn) { on_harm_ = std::move(fn); }
     void set_mission_hook(MissionFn fn) { on_mission_ = std::move(fn); }
+    void set_world_hook(std::function<void(uint8_t world)> fn) { on_world_ = std::move(fn); } // we were moved to another world: nothing heard of before is there
     void set_mark_hook(MarkFn fn) { on_mark_ = std::move(fn); }
     void set_given_hook(GivenFn fn) { on_given_ = std::move(fn); }
     void set_car_hook(CarFn fn) { on_car_ = std::move(fn); }
@@ -296,6 +298,7 @@ private:
     VarFn on_var_;
     HarmFn on_harm_;
     MissionFn on_mission_;
+    std::function<void(uint8_t)> on_world_;
     MarkFn on_mark_;
     GivenFn on_given_;
     CarFn on_car_;

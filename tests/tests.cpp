@@ -1167,7 +1167,7 @@ static void test_metadata_first_copy_lost() {
 }
 
 static void test_sync2_wire() {
-    CHECK(kProtocol == 16);
+    CHECK(kProtocol == 17);
     uint8_t b[kMaxDatagram]{};
     auto read = [&]<typename T>(T& m, size_t n, size_t prefix) {
         Reader r(b + prefix, n - prefix);
@@ -1656,11 +1656,11 @@ static void test_harm_after_many_replicas() {
 static void test_shot_judging() {
     uint8_t b[128];
     FireMsg f, back;
-    f.token = 9; f.view_time = 77; f.origin = {1, 2, 3}; f.dir = {0, 1, 0}; f.reach_dm = 123;
+    f.token = 9; f.view_time = 77; f.origin = {1, 2, 3}; f.dir = {0, 1, 0}; f.reach_cm = 123; f.wall = true; f.late_n = 2; f.late[0] = {7, 90}; f.late[1] = {9, 1};
     size_t n = encode(f, 5, b, sizeof b);
     Reader rd(b + kClientPrefix, n - kClientPrefix);
-    CHECK(decode(back, rd) && back.reach_dm == 123 && back.token == 9);
-    f.reach_dm = 4001;
+    CHECK(decode(back, rd) && back.reach_cm == 123 && back.token == 9 && back.wall && back.late_n == 2 && back.late[0].id == 7 && back.late[0].by == 90 && back.late[1].id == 9);
+    f.reach_cm = 40001;
     n = encode(f, 5, b, sizeof b);
     Reader rd2(b + kClientPrefix, n - kClientPrefix);
     CHECK(!decode(back, rd2));
@@ -2015,8 +2015,8 @@ static void test_version_and_noise() {
     int n = raw.recv(in, sizeof in, from);
     CHECK(n == 4 && in[2] == kProtocol && in[3] == kVersionReply);
     CHECK(raw.recv(in, sizeof in, from) < 0);
-    static_assert(kProtocol == 16);
-    pkt[2] = 15; // the build before this one: its states are laid out differently, so it is told to update, not let in
+    static_assert(kProtocol == 17);
+    pkt[2] = 16; // the build before this one: its states are laid out differently, so it is told to update, not let in
     raw.send(pkt, sizeof pkt, r.sa);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     n = raw.recv(in, sizeof in, from);
@@ -4480,7 +4480,7 @@ static void test_walls() {
         const auto shoot = [&](int ms = 250) { const int had = g.c(1).health(); g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 300); g.run(ms); return had - g.c(1).health(); };
         CHECK(shoot() == 0 && g[2].looked == 1 && g[3].looked == 1 && g[4].looked == 1); // all say: a wall
         CHECK(g[0].looked == 0 && g[1].looked == 0); // those with a side are not asked
-        CHECK(!last.body && near_to(last.from, {0, 0, 0}) && last.to.x > 8.5f && last.to.x < 9.6f);
+        CHECK(!last.body && near_to(last.from, {0, 0, 0}) && last.to.x > 9.55f && last.to.x < 9.8f);
         g[3].eyes = open;
         CHECK(shoot() == 0); // two against one
         g[4].eyes = open;
@@ -4750,6 +4750,130 @@ static void test_walk_late() {
     CHECK(t.finish().hits == 1);
 }
 
+// What the review of protocol 16 found.
+static void test_review16() {
+    const auto wall_at = [](float x) { return [x](const LookMsg& m) { return (m.from.x < x) != (m.to.x < x) ? Sight::Wall : Sight::Open; }; };
+    { // a wall just in front of the body: 9.52 m away, the one behind it at 10
+        Party g(3, [](ServerConfig& c) { c.regen_per_s = 0; c.max_client_kbps = 70; }); // (a line with room for one question a tick)
+        for (int i = 0; i < 3; ++i) g[i].has_game(wall_at(9.52f));
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0}; g[2].pos = {5, 6, 0};
+        g.run(400);
+        const auto shoot = [&](float reach, bool wall) { const int had = g.c(1).health(); g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, reach, 0, wall); g.run(300); return had - g.c(1).health(); };
+        CHECK(shoot(9.52f, true) == 0 && g[2].looked == 0); // the shooter's own game says so: nobody is asked
+        CHECK(shoot(9.52f, false) == 0 && g[2].looked == 1); // it does not say what it was: the witness sees it
+        CHECK(shoot(300, false) == 0 && g[2].looked == 2);   // it claims a clear line
+        g[2].eyes = wall_at(10.3f);
+        CHECK(shoot(10.3f, true) == 20); // the wall it leans on is behind it
+        CHECK(shoot(9.7f, true) == 0);   // one it leans on from the other side is not
+        const ServerStats& st = g.finish();
+        CHECK(st.walls_asked == 3 && st.walls_stopped == 2 && st.looks_sent >= 3 && st.wall_us.size() == 3);
+    }
+    { // a verdict is of one world: the shooter is taken to another one meanwhile, then the witness is
+        Party g(3, [](ServerConfig& c) { c.regen_per_s = 0; });
+        g[0].has_game({}); g[1].has_game({}); g[2].has_game({}); // asked, the witness says nothing
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0}; g[2].pos = {5, 6, 0};
+        g.run(400);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 300); g.run(40);
+        g.server->command("world p0 5"); g.run(600);
+        CHECK(g.c(1).health() == 100);
+        g.server->command("world p0 0"); g.run(600);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 300); g.run(40);
+        g.server->command("world p2 5"); g.run(400, [&] { return g.c(2).world() == 5; });
+        CHECK(g.c(2).world() == 5);
+        g[2].eyes = [](const LookMsg&) { return Sight::Wall; }; // it would look in the world it is in now
+        g.run(500);
+        CHECK(g[2].looked == 0 && g.c(1).health() == 80);
+        CHECK(g.finish().walls_moved == 1);
+    }
+    { // a game that shares no street is not put in charge of one
+        Party g(2);
+        Ready q;
+        q.kind = ClientKind::Game; q.build = 1; q.can = kAbleAll; q.on = kAbleAll & ~kAbleStreet;
+        const int first = g.c(0).id() < g.c(1).id() ? 0 : 1, second = 1 - first;
+        g.c(first).report_ready(q);
+        g[second].has_game({});
+        g.run(700);
+        CHECK(!g.c(first).authority() && g.c(second).authority());
+        q.on = kAbleAll; q.lost = kAbleStreet;
+        g.c(second).report_ready(q);
+        g.run(700);
+        CHECK(!g.c(first).authority() && !g.c(second).authority());
+        q.lost = 0;
+        g.c(first).report_ready(q);
+        g.run(700);
+        CHECK(g.c(first).authority());
+    }
+    { // a game is brought back to life when its player has died there, not before; a bot after a moment
+        Party g(3, [](ServerConfig& c) { c.respawn_ms = 300; c.walls = false; c.hit_damage = 100; });
+        Ready bot;
+        bot.kind = ClientKind::Headless;
+        g[1].has_game({}); g.c(2).report_ready(bot);
+        g[0].pos = {0, 0, 0}; g[1].pos = {10, 0, 0}; g[2].pos = {0, 10, 0};
+        g.run(400);
+        g.c(0).send_fire(now_us(), g[0].pos, {1, 0, 0}, 100); g.run(100);
+        g.c(0).send_fire(now_us(), g[0].pos, {0, 1, 0}, 100); g.run(100);
+        CHECK(g.c(1).dead() && g.c(2).dead());
+        g.run(1500);
+        CHECK(g.c(1).dead() && !g.c(2).dead());
+        g[1].flags = kFlagDead; g.run(200);
+        CHECK(g.c(1).dead());
+        g[1].flags = 0; g.run(300);
+        CHECK(!g.c(1).dead() && g.c(1).health() == 100);
+    }
+    { // what lies still goes on being shown, also when who left it there is far away, and goes off there
+        Party g(2, [](ServerConfig& c) { c.walls = false; });
+        g[1].pos = {12, 0, 0};
+        g.run(300);
+        const auto at = [&](ShotKind k) { g.c(0).send_projectile(7, k, 0, 0x77, {9, 0, 0}, {}); };
+        at(ShotKind::Flying); g.run(100);
+        g[0].pos = {400, 0, 0}; g[0].flags = kFlagTeleport; g.run(60); g[0].flags = 0; g.run(200);
+        const int had = g.ends(1, ShotKind::Flying);
+        at(ShotKind::Flying); g.run(150);
+        CHECK(had == 1 && g.ends(1, ShotKind::Flying) == 2);
+        at(ShotKind::Exploded); g.run(400);
+        CHECK(g.ends(1, ShotKind::Exploded) == 1 && g.c(1).health() < 100 && g.finish().violations == 0);
+    }
+}
+
+// Drawn a moment late or not, each is judged where it was drawn: someone who runs, behind
+// someone who drives across the line of fire; and over a connection that is slow one way.
+static void test_mixed_targets() {
+    for (const uint64_t up_us : {uint64_t{0}, uint64_t{255'000}}) {
+        Party t(1, [](ServerConfig& sc) { sc.walls = false; sc.regen_per_s = 0; });
+        ClientConfig cc;
+        cc.name = "late"; cc.walk_late = true;
+        t.add("late", {0, -20, 0}, &cc);
+        t.add("car", {0, -8, 0});
+        t[2].flags = kFlagVehicle; t[2].meta.model2 = 0x99;
+        t.run(1000);
+        // Both go along x: the one on foot at 6 m/s, 20 m off, the car at 15 m/s, 12 m off. The line
+        // goes through the runner as drawn; a fifth of a second before, the car stood on it.
+        const uint64_t t0 = now_us();
+        t[0].said = t[2].said = false;
+        int fired = 0;
+        uint64_t at = 0;
+        Vec3 o, d;
+        const auto car_x = [](float s) { return 15.0f * (s - 1.2f); };
+        for (uint64_t now = t0; now - t0 < 2'600'000; now = now_us()) {
+            const float s = static_cast<float>(now - t0) * 1e-6f;
+            t.c(0).send_state(now, {6 * (s - 1.4f), 0, 0}, {6, 0, 0}, 0, 0, {}, {});
+            t.c(2).send_state(now, {car_x(s), -8, 0}, {15, 0, 0}, 0, kFlagVehicle, t[2].meta, {});
+            t.run(12);
+            now = now_us();
+            const Replica *man = t.seen(1, 0), *car = t.seen(1, 2);
+            if (!at && man && car && s > 0.8f) {
+                const Vec3 m = t.c(1).render_pos(*man, now), c = t.c(1).render_pos(*car, now);
+                o = t[1].pos; d = (m - o) * (1.0f / (m - o).length());
+                const float off = c.x - (o.x + d.x * (c.y - o.y) / d.y); // the car has gone past the line, 1 to 3 m
+                if (off > 1.0f && off < 3.0f) { at = now; CHECK(t.c(1).late_by(*man, now) > 0.1f && t.c(1).late_by(*car, now) == 0); }
+            }
+            if (at && !fired && now - at >= up_us) { t.c(1).send_fire(at, o, d, 0, 0); fired = 1; } // (as it would come in, had it been that long on its way)
+        }
+        CHECK(fired && t.c(0).health() == 80 && t.c(2).health() == 100);
+        CHECK(t.finish().hits == 1);
+    }
+}
+
 // A client without a game has no street to show: a game near it has it, whoever came first.
 static void test_street_needs_a_game() {
     Party g(2);
@@ -4909,6 +5033,8 @@ int main() {
     test_walls();
     test_street_needs_a_game();
     test_walk_late();
+    test_review16();
+    test_mixed_targets();
     test_review15();
     test_gait();
     test_engine_health();

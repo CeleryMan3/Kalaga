@@ -124,6 +124,24 @@ bool segments_within(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2, float radius, float& s)
     return ((p1 + d1 * s) - (p2 + d2 * t)).length2() <= radius * radius;
 }
 
+// The ray from `o` along `d` (of length 1) against an upright capsule (the line a..b, a below b):
+// `in` is how far it goes before it meets the capsule, `mid` how far to where it is nearest to
+// the line. False if it does not meet it within `far_m`.
+bool ray_meets(Vec3 o, Vec3 d, float far_m, Vec3 a, Vec3 b, float radius, float& in, float& mid) {
+    float s = 0;
+    if (!segments_within(o, o + d * far_m, a, b, radius, s)) return false;
+    mid = s * far_m;
+    auto inside = [&](float t) {
+        const Vec3 p = o + d * t;
+        return (p - Vec3{a.x, a.y, std::clamp(p.z, a.z, b.z)}).length2() <= radius * radius;
+    };
+    float out = 0;
+    in = mid;
+    if (inside(0)) { in = 0; return true; }
+    for (int i = 0; i < 16; ++i) { const float half = (out + in) * 0.5f; (inside(half) ? in : out) = half; } // (how far it is off only falls up to `mid`)
+    return true;
+}
+
 // The moving part of anything that is replicated: a player, or something a player owns.
 struct Body {
     bool has_state = false;
@@ -318,6 +336,7 @@ struct Client {
     Vec3 blast_pos;           // where its last explosion was: what it may say that explosion hurt
     uint64_t delay_us = 0;    // how long its packets take to get here, smoothed: taken as the way back too
     int owned_n = 0;
+    size_t ask_bytes = 0;     // of questions about walls, since its last tick's sending: they count against the next
     size_t tick_bytes = 0;    // sent to it this tick, of every kind: one budget (see tick)
     // health (see ServerConfig)
     int health = 100;
@@ -325,6 +344,7 @@ struct Client {
     uint16_t hurt = 0; // what others took of its health in this life, in all (SnapshotHeader::hurt)
     bool dead = false, client_dead = false; // dead for everyone / its own game says it is
     bool died = false;                      // its own game has been dead in this death
+    bool said_undead = false;               // it was logged that its game does not let it die
     uint64_t knows_us = 0;                  // when it first said that it knows of this death (StateMsg::heard)
     uint64_t dead_until_us = 0, last_hit_us = 0, joined_us = 0, life_since_us = 0;
     // an address this session's packets started to come from, until it answers a PathCheck
@@ -1227,7 +1247,7 @@ struct Server::Impl final : ScriptApi {
     void set_dead(int slot, int killer, uint64_t now) {
         Client& c = clients[static_cast<size_t>(slot)];
         if (!c.active || c.dead) return;
-        c.dead = true; c.health = 0; c.died = c.client_dead; c.knows_us = 0;
+        c.dead = true; c.health = 0; c.died = c.client_dead; c.knows_us = 0; c.said_undead = false;
         c.dead_until_us = now + static_cast<uint64_t>(std::max(cfg.respawn_ms, 0)) * 1000;
         c.b.flags |= kFlagDead;
         if (c.b.flags & kFlagVehicle) c.b.detail = car_only(c.b.detail); else { c.b.detail = {}; if (c.b.meta.look.known) { c.b.meta.look = {}; c.b.meta_ver++; } }
@@ -1765,38 +1785,52 @@ struct Server::Impl final : ScriptApi {
         stats.shots++;
         c.shot_us = now;
         c.fired[c.fired_n++ % 4] = {m.view_time ? m.view_time : 1, m.origin, m.dir};
-        // What stopped the bullet in the shooter's game stops it here, with a body's width to
-        // spare: the server has no map, so a wall is only known to the game that drew it.
-        const float range = m.reach_dm ? std::min(cfg.fire_range, static_cast<float>(m.reach_dm) * 0.1f + 1.0f) : cfg.fire_range;
-        Vec3 end = m.origin + dir * range;
+        // What stopped the bullet in the shooter's game stops it here. A wall of the map is where it
+        // is in every game: whoever is hit is in front of it. Anything else (a car, the body itself)
+        // may stand a little differently here: a metre to spare.
+        const float said = static_cast<float>(m.reach_cm) * 0.01f;
+        const float range = m.reach_cm ? std::min(cfg.fire_range, said + (m.wall ? 0.02f : 1.0f)) : cfg.fire_range;
         int best = -1;
-        float best_s = 2.0f;
+        float best_in = 0, best_to = 0;
         for (int i = 0; i < cfg.max_players; ++i) {
             const Client& o = clients[static_cast<size_t>(i)];
             if (i == slot || !o.active || !o.b.has_state || o.dead || o.transit || o.world != c.world || shielded(o, now)) continue;
+            // The moment of the picture; for someone who was drawn a moment late, that much before it
+            // (at most 200 ms, on top of the 300 above: it is how it is drawn, not a slow connection).
+            uint64_t then = t;
+            for (int k = 0; k < m.late_n; ++k) if (m.late[k].id == i) {
+                const uint64_t by = std::min<uint64_t>(m.late[k].by * 2'000u, 200'000);
+                const uint64_t drawn = m.view_time - std::min(m.view_time, by);
+                then = std::clamp(drawn, now > 300'000 + by ? now - 300'000 - by : 0, now);
+                break;
+            }
             Vec3 p;
-            if (!position_at(o, t, p)) continue;
+            if (!position_at(o, then, p)) continue;
             float reach = range + 2.0f;
             if ((p - m.origin).length2() > reach * reach) continue;
-            float s;
             // A body is a capsule around the reported position (its middle): standing, 1.8 m tall
             // and 0.4 m in radius; behind cover, the lower half; on the ground, low and wide;
             // in a seat, what shows above the door.
-            float lo = -0.9f, hi = 0.9f, rad = 0.4f;
-            if (o.b.flags & kFlagVehicle) { lo = -0.4f; hi = 0.6f; rad = 0.45f; }
-            else if (o.b.detail.ped & kPedRagdoll) { lo = -0.9f; hi = -0.5f; rad = 0.6f; }
+            // `core`: the capsule is wider than the body in it. What stops a bullet before it is this
+            // near the middle line stood in front of the body; what it leans on does not.
+            float lo = -0.9f, hi = 0.9f, rad = 0.4f, core = 0.25f;
+            if (o.b.flags & kFlagVehicle) { lo = -0.4f; hi = 0.6f; rad = core = 0.45f; }
+            else if (o.b.detail.ped & kPedRagdoll) { lo = -0.9f; hi = -0.5f; rad = core = 0.6f; }
             else if (o.b.detail.ped & kPedCover) { hi = 0.0f; }
-            if (segments_within(m.origin, end, {p.x, p.y, p.z + lo}, {p.x, p.y, p.z + hi}, rad, s) && s < best_s) { best_s = s; best = i; }
+            float in = 0, mid = 0;
+            if (!ray_meets(m.origin, dir, std::max(range, 0.0f) + 1.0f, {p.x, p.y, p.z + lo}, {p.x, p.y, p.z + hi}, rad, in, mid)) continue;
+            const float to = std::max(in, mid - core); // at the body itself
+            if ((m.wall ? to : in) > range || (best >= 0 && in >= best_in)) continue;
+            best = i; best_in = in; best_to = to;
         }
-        const float reach = std::min(range * (best < 0 ? 1.0f : best_s), 400.0f);
+        const float reach = std::min(best < 0 ? (m.reach_cm ? std::min(said, cfg.fire_range) : range) : best_to, 400.0f);
         if (cfg.fire_range > 0) {
             shot_world[shot_count] = c.world;
             shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, ShotKind::Bullet, 0, 0, m.weapon, m.origin, dir, static_cast<uint16_t>(std::max(1.0f, std::round(reach * 10.0f)))};
         }
         if (best < 0) return;
-        // (To half a metre short of the body: it may lean on a wall.)
-        const float near_m = range * best_s - 0.5f;
-        strike(best, slot, cfg.hit_damage, false, (m.origin - c.b.pos).length2() > 4.0f ? c.b.pos + Vec3{0, 0, 0.6f} : m.origin, m.origin + dir * std::max(near_m, 0.0f), now);
+        // (The others are asked about the way to the body itself, and no further: it may lean on a wall.)
+        strike(best, slot, cfg.hit_damage, false, (m.origin - c.b.pos).length2() > 4.0f ? c.b.pos + Vec3{0, 0, 0.6f} : m.origin, m.origin + dir * best_to, now);
     }
 
     // ---- walls --------------------------------------------------------------------
@@ -1807,15 +1841,17 @@ struct Server::Impl final : ScriptApi {
     // the shooter's word (what stopped a bullet in its own game has stopped it already). For
     // a blast the one who threw it is asked too when nobody else is there: an honest game's
     // blast does not go through walls then.
+    // All of it is of one world: who is moved to another one meanwhile is no longer hit or heard.
+    // The questions come out of the same budget as all else a client is sent (ask_bytes).
     struct Doubt {
         uint32_t id = 0;
         int slot = -1, victim = -1;
         uint32_t slot_token = 0, victim_token = 0;
-        uint8_t life = 0, epoch = 0;
+        uint8_t life = 0, epoch = 0, slot_epoch = 0;
         int amount = 0, n = 0;
         LookMsg look;
-        uint64_t until_us = 0, asked_us = 0;
-        struct Witness { int slot = -1; uint32_t token = 0; bool said = false; Sight saw = Sight::Unknown; } w[3];
+        uint64_t since_us = 0, until_us = 0, asked_us = 0, again_us = 0;
+        struct Witness { int slot = -1; uint32_t token = 0; uint8_t epoch = 0; bool said = false; Sight saw = Sight::Unknown; } w[3];
     };
     std::vector<Doubt> doubts;
     uint32_t doubt_id = 0;
@@ -1835,27 +1871,29 @@ struct Server::Impl final : ScriptApi {
         d.look = {0, from, to, blast};
         if (cfg.walls && doubts.size() < kMaxDoubts && (blast || (to - from).length2() > 1.0f) && world_pos(from) && world_pos(to)) {
             float dist[3] = {};
+            auto as_witness = [&](int i) { const Client& o = clients[static_cast<size_t>(i)]; return Doubt::Witness{i, o.token, o.epoch, false, Sight::Unknown}; };
             for (int i = 0; i < cfg.max_players; ++i) {
                 Client& o = clients[static_cast<size_t>(i)];
                 if (i == slot || i == victim || !can_look(o, d.look, v.world, now)) continue;
-                float at = (o.b.pos - to).length2();
-                int who = i;
-                for (int k = 0; k < 3; ++k) { // the nearest three
-                    if (k == d.n) { d.w[d.n++] = {who, clients[static_cast<size_t>(who)].token, false, Sight::Unknown}; dist[k] = at; break; }
-                    if (at < dist[k]) { std::swap(at, dist[k]); std::swap(who, d.w[k].slot); d.w[k].token = clients[static_cast<size_t>(d.w[k].slot)].token; }
-                }
+                const float at = (o.b.pos - to).length2();
+                int k = std::min(d.n, 3);
+                for (; k > 0 && dist[k - 1] > at; --k) if (k < 3) { dist[k] = dist[k - 1]; d.w[k] = d.w[k - 1]; } // the nearest three
+                if (k >= 3) continue;
+                dist[k] = at; d.w[k] = as_witness(i);
+                d.n = std::min(d.n + 1, 3);
             }
-            if (!d.n && blast && can_look(clients[static_cast<size_t>(slot)], d.look, v.world, now)) d.w[d.n++] = {slot, c.token, false, Sight::Unknown};
+            if (!d.n && blast && can_look(clients[static_cast<size_t>(slot)], d.look, v.world, now)) d.w[d.n++] = as_witness(slot);
         }
         if (!d.n) { stats.hits++; hurt(victim, slot, amount, now); return; }
         stats.walls_asked++;
         if (++doubt_id == 0) ++doubt_id;
         d.id = d.look.id = doubt_id;
         d.slot = slot; d.victim = victim; d.slot_token = c.token; d.victim_token = v.token;
-        d.life = v.life; d.epoch = v.epoch; d.amount = amount;
+        d.life = v.life; d.epoch = v.epoch; d.slot_epoch = c.epoch; d.amount = amount; d.since_us = now;
         uint64_t way = 0;
         for (int k = 0; k < d.n; ++k) { Client& o = clients[static_cast<size_t>(d.w[k].slot)]; ++o.look_n; way = std::max(way, o.delay_us); }
         d.until_us = now + std::clamp<uint64_t>(2 * way + 120'000, 150'000, 400'000); // there and back, and a slow frame
+        d.again_us = std::clamp<uint64_t>(2 * way + 30'000, 50'000, 150'000);          // not before an answer could be here
         ask(d, now);
         doubts.push_back(d);
     }
@@ -1865,32 +1903,52 @@ struct Server::Impl final : ScriptApi {
         const size_t n = encode(d.look, b, sizeof b);
         for (int k = 0; k < d.n; ++k) {
             Client& o = clients[static_cast<size_t>(d.w[k].slot)];
-            if (!d.w[k].said && o.active && o.token == d.w[k].token) send_sealed(o, b, n);
+            if (d.w[k].said || !o.active || o.token != d.w[k].token || o.epoch != d.w[k].epoch || o.transit) continue;
+            // At most a quarter of a tick's budget goes on questions (or one of them); one there is no room for is
+            // asked the next time round, if it still matters then.
+            if (o.ask_bytes && o.ask_bytes + n + kPrefix + kSealOverhead > tick_budget() / 4) { stats.looks_held++; continue; }
+            const size_t before = o.tick_bytes;
+            send_sealed(o, b, n);
+            o.ask_bytes += o.tick_bytes - before;
+            stats.looks_sent++;
         }
     }
     void on_saw(Client& c, int slot, Reader& r, uint64_t now) {
         SawMsg m;
         if (!decode(m, r) || !mine(c, m.token)) { stats.bad_packets++; return; }
+        if (!current(c, m.token)) return; // said of the world it was in before
         for (size_t i = 0; i < doubts.size(); ++i) {
             Doubt& d = doubts[i];
             if (d.id != m.id) continue;
-            for (int k = 0; k < d.n; ++k) if (d.w[k].slot == slot && d.w[k].token == c.token && !d.w[k].said) { d.w[k].said = true; d.w[k].saw = m.saw; settle(i, now); break; }
+            for (int k = 0; k < d.n; ++k)
+                if (d.w[k].slot == slot && d.w[k].token == c.token && d.w[k].epoch == c.epoch && !d.w[k].said) { d.w[k].said = true; d.w[k].saw = m.saw; settle(i, now); break; }
             return;
         }
     }
     // Decides it, if it can be: true when it is gone from the list.
     bool settle(size_t i, uint64_t now) {
         const Doubt d = doubts[i];
-        int walls = 0, open = 0, waits = 0;
-        for (int k = 0; k < d.n; ++k) { if (!d.w[k].said) ++waits; else if (d.w[k].saw == Sight::Wall) ++walls; else if (d.w[k].saw == Sight::Open) ++open; }
-        if (waits && now < d.until_us && walls <= open + waits && open < walls + waits) return false; // those still to answer could turn it
-        doubts[i] = doubts.back(); doubts.pop_back();
-        if (!walls && !open) stats.walls_unseen++;
-        if (walls > open) { stats.walls_stopped++; return true; }
+        const auto forget = [&] { doubts[i] = doubts.back(); doubts.pop_back(); };
         const Client& c = clients[static_cast<size_t>(d.slot)];
         const Client& v = clients[static_cast<size_t>(d.victim)];
-        // (Meanwhile either may have left, or the one who was hit died, or moved to another world.)
-        if (!c.active || c.token != d.slot_token || !v.active || v.token != d.victim_token || v.life != d.life || v.epoch != d.epoch || v.dead || v.transit) return true;
+        // Either may have left meanwhile or been moved to another world, or the one who was hit died.
+        if (!c.active || c.token != d.slot_token || c.epoch != d.slot_epoch || !v.active || v.token != d.victim_token || v.life != d.life || v.epoch != d.epoch || v.dead || v.transit) {
+            stats.walls_moved++;
+            forget();
+            return true;
+        }
+        int walls = 0, open = 0, waits = 0, silent = 0;
+        for (int k = 0; k < d.n; ++k) {
+            const Client& o = clients[static_cast<size_t>(d.w[k].slot)];
+            if (d.w[k].said) { walls += d.w[k].saw == Sight::Wall; open += d.w[k].saw == Sight::Open; }
+            else if (o.active && o.token == d.w[k].token && o.epoch == d.w[k].epoch) { ++waits; ++silent; } // (who has gone elsewhere is not waited for)
+        }
+        if (waits && now < d.until_us && walls <= open + waits && open < walls + waits) return false; // those still to answer could turn it
+        forget();
+        if (now >= d.until_us) stats.looks_unanswered += static_cast<uint64_t>(silent);
+        if (stats.wall_us.size() < 100'000) stats.wall_us.push_back(static_cast<uint32_t>(now - d.since_us));
+        if (!walls && !open) stats.walls_unseen++;
+        if (walls > open) { stats.walls_stopped++; return true; }
         stats.hits++;
         hurt(d.victim, d.slot, d.amount, now);
         return true;
@@ -1898,7 +1956,7 @@ struct Server::Impl final : ScriptApi {
     void settle_all(uint64_t now) {
         for (size_t i = 0; i < doubts.size();) {
             if (settle(i, now)) continue;
-            if (now - doubts[i].asked_us >= 50'000) ask(doubts[i], now);
+            if (now - doubts[i].asked_us >= doubts[i].again_us) ask(doubts[i], now);
             ++i;
         }
     }
@@ -1970,11 +2028,13 @@ struct Server::Impl final : ScriptApi {
             // A thing starts its flight at the hand that threw it, and is not heard of first far
             // off; then it flies no faster than anything flies, from where it was last.
             if (flew && (m.pos - flew->pos).length() > 10.0f + 300.0f * static_cast<float>(now - flew->us) * 1e-6f) { stats.violations++; return; }
-            if ((m.pos - c.b.pos).length2() <= (flew ? 150.0f * 150.0f : 30.0f * 30.0f)) {
+            // (What lies still or sticks to something stays where it is, however far its thrower goes.)
+            const bool rests = flew && (m.pos - flew->pos).length2() <= 3.0f * 3.0f;
+            if (rests || (m.pos - c.b.pos).length2() <= (flew ? 150.0f * 150.0f : 30.0f * 30.0f)) {
                 if (!flew) flew = &*std::min_element(std::begin(c.flew), std::end(c.flew), [](const auto& a, const auto& b) { return a.us < b.us; });
                 *flew = {m.pid, m.pos, now};
             }
-            if ((m.pos - c.b.pos).length2() > 150.0f * 150.0f) { stats.violations++; return; }
+            if (!rests && (m.pos - c.b.pos).length2() > 150.0f * 150.0f) { stats.violations++; return; }
             if (shot_count < static_cast<int>(std::size(shots))) {
                 shot_world[shot_count] = c.world;
                 shots[shot_count++] = {static_cast<uint16_t>(slot), c.b.gen, m.kind, m.pid, m.aux, m.weapon, m.pos, m.vel, 0};
@@ -1986,7 +2046,7 @@ struct Server::Impl final : ScriptApi {
         if (++c.end_n > 8) { stats.rate_limited++; return; } // (no answer: it is said again in a moment)
         (over != std::end(c.ended) ? *over : c.ended[c.ended_n++ % std::size(c.ended)]) = {m.pid, m.seq};
         bool taken = true;
-        if ((m.pos - c.b.pos).length2() > 150.0f * 150.0f) {
+        if ((m.pos - c.b.pos).length2() > 150.0f * 150.0f && !(flew && (m.pos - flew->pos).length2() <= 3.0f * 3.0f)) {
             stats.violations++;
             if (!flew) { done(false); return; }
             m.kind = ShotKind::Lost; m.aux = 0; m.pos = flew->pos; taken = false; // the others still have it in the air: it goes
@@ -2990,20 +3050,27 @@ struct Server::Impl final : ScriptApi {
     // (A client without a game has none to show: it only has what no game stands near.)
     void assign_authority(uint64_t now) {
         elect_host(now);
-        auto gameless = [&](int i) { return clients[static_cast<size_t>(i)].ready.kind == ClientKind::Headless; };
-        for (int turn = 0; turn < 2 * cfg.max_players; ++turn) { // the games first
+        // 0: a game that can share its street, 1: no game, 2: nobody has said yet what it is,
+        // 3: a game that does not (switched off, not in this build, or lost to a fault): never.
+        auto turn_of = [&](int i) {
+            const Ready& q = clients[static_cast<size_t>(i)].ready;
+            if (q.kind == ClientKind::Headless) return 1;
+            if (q.kind != ClientKind::Game) return 2;
+            return !q.off && (q.on & q.can & ~q.lost & kAbleStreet) ? 0 : 3;
+        };
+        for (int turn = 0; turn < 4 * cfg.max_players; ++turn) {
             const int i = turn % cfg.max_players;
-            if (gameless(i) != (turn >= cfg.max_players)) continue;
+            if (turn_of(i) != turn / cfg.max_players) continue;
             Client& c = clients[static_cast<size_t>(i)];
             if (!c.active) continue;
             bool was = c.authority;
             c.authority = false;
-            if (!cfg.entities || !c.b.has_state || c.away || c.transit) { if (was) remove_all_owned(i, now, true); continue; } // a game that is not running populates nothing
+            if (!cfg.entities || !c.b.has_state || c.away || c.transit || turn_of(i) == 3) { if (was) remove_all_owned(i, now, true); continue; } // a game that is not running populates nothing
             // Hysteresis: a player who gave way must be a fifth further off to take the street back.
             float rad = cfg.authority_radius * (was ? 1.0f : 1.2f);
             bool near_lower = false;
             for (int j = 0; j < cfg.max_players && !near_lower; ++j) {
-                if (gameless(j) == gameless(i) ? j >= i : gameless(j)) continue; // it comes after this one
+                if (turn_of(j) == turn_of(i) ? j >= i : turn_of(j) > turn_of(i)) continue; // it comes after this one
                 const Client& o = clients[static_cast<size_t>(j)];
                 near_lower = o.active && o.authority && o.world == c.world && (o.b.pos - c.b.pos).length2() < rad * rad;
             }
@@ -3049,9 +3116,16 @@ struct Server::Impl final : ScriptApi {
             if (c.dead) {
                 // Not before its game knows: the last of its lost health is said in this life's
                 // snapshots only, so a life that ended unseen would take nothing from it. Its game
-                // then dies too, and says so; one that has no such thing to say (a bot) is given a
+                // then dies too, and says so, and only then is it brought back: a game whose player
+                // never died would go on with the health it had, and the server with 100. One that
+                // has no such thing to say (a bot, a game with its shots switched off) is given a
                 // moment. A game that is loading has done neither yet.
-                if (now >= c.dead_until_us && !c.client_dead && !c.away && c.knows_us && (c.died || now - c.knows_us >= 250'000)) revive(i, now);
+                const bool dies = c.ready.kind == ClientKind::Game && !c.ready.off && (c.ready.on & c.ready.can & ~c.ready.lost & kAbleShots);
+                if (now >= c.dead_until_us && !c.client_dead && !c.away && c.knows_us && (c.died || (!dies && now - c.knows_us >= 250'000))) revive(i, now);
+                else if (dies && second && !c.died && !c.away && c.knows_us && now - c.knows_us > 10'000'000 && !c.said_undead) {
+                    c.said_undead = true;
+                    logf("%s's game has not let its player die for 10 s: it stays dead here until it does", c.name.c_str());
+                }
             } else if (second && c.health < 100 && cfg.regen_per_s > 0 && now - std::min(now, c.last_hit_us) > static_cast<uint64_t>(std::max(cfg.regen_after_ms, 0)) * 1000) {
                 c.health = std::min(100, c.health + cfg.regen_per_s);
             }
@@ -3091,7 +3165,7 @@ struct Server::Impl final : ScriptApi {
             Client& c = clients[static_cast<size_t>(i)];
             if (!c.active) continue;
             const uint64_t r0 = now_us();
-            c.tick_bytes = 0;
+            c.tick_bytes = std::exchange(c.ask_bytes, 0);
             const size_t budget = tick_budget();
             // The reliable lanes first, in their order (session, combat, chat): what is not acked
             // is sent again every 100 ms, a few at a time, with at most half the tick's budget so
