@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     if (follow.empty() && (rc.take_cars || !trace.empty())) { std::fprintf(stderr, "--take-cars and --trace go with --replay NAME\n"); return 2; }
     if (!follow.empty() && follow != "any" && !valid_name(follow)) { std::fprintf(stderr, "--replay wants a player's name, or any\n"); return 2; }
     rc.offset = {offset, 0, 0};
+    rc.car_beside = 4.5f; // its car is another one than yours: not inside it
     Replay replay(rc);
     const auto began = std::chrono::steady_clock::now();
     auto clock_s = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };

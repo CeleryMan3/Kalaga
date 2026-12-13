@@ -60,6 +60,7 @@ struct Settings {
     bool real_bullets = true, explosions = true, ped_tasks = true, mission_state = true, chat_focus = true;
     int chat_key = 'T', use_key = 'E';
     // Protocol 10.
+    bool walk_late = true;
     bool away_state = true, marks = true, smooth_vehicles = true, smooth_peds = true, gait = true, quiet_street = true;
     bool time_scale = true, harden_puppets = true, check_models = true;
     float frame_budget_ms = 4.0f;
@@ -126,7 +127,7 @@ struct Can {
     // protocol 14
     bool boarding = false, engine = false;
     // protocol 15
-    bool visible = false, ray = false;
+    bool visible = false, ray = false, velocity = false;
 } g_can;
 EngineUnit g_engine_unit;
 uint32_t g_natives_seen = 0;    // natives_generation() when g_can was last filled in
@@ -172,6 +173,9 @@ struct Puppet {
     uint16_t board_sid = mp::kNoLink; // players on foot: the car they were last seen getting into
     uint64_t enter_us = 0, leave_us = 0; // when it was sent walking into, or out of, a car (as the game animates it)
     float task_heading = 0;
+    mp::Vec3 was_at, was_have; // on foot: where it was last put, and where the game then had it
+    uint64_t placed_us = 0;
+    float lift = 0; // how much higher this game stands it than its own game does
     uint64_t seen_us = 0; // when it was last checked that the game draws it
     float off = 0; // how far it has been from where it should be, summed: past a point it is put there outright
     int steer = -128; // a car: the wheel angle last set (degrees; -128 none yet)
@@ -328,6 +332,7 @@ void load_settings() {
                   "# Optional: the 'server key' line mp-server prints. When set, no other server is accepted.\nserver_key=\n"
                   "# Each of these can be switched off (0) if it misbehaves:\n"
                   "# walk: remote players and pedestrians walk on their own legs instead of sliding.\nwalk=1\n"
+                  "# walk_late: who walks is drawn a moment (about 0.1 to 0.2 s) late, on the way it really went; 0: guessed ahead to now, which shakes.\nwalk_late=1\n"
                   "# vehicles: a remote player in a car is shown in a car of that model.\nvehicles=1\n"
                   "# shots: your shots are sent to the server, and its hits take your health.\nshots=1\n"
                   "# visible_shots: draw remote shots and tracked projectiles.\nvisible_shots=1\n"
@@ -379,6 +384,7 @@ void load_settings() {
         else if (k == "model") g_cfg.model = strtoull(v.c_str(), nullptr, 16);
         else if (k == "driver_model" && !v.empty()) g_cfg.driver = model_key(v);
         else if (k == "walk") g_cfg.walk = v != "0";
+        else if (k == "walk_late") g_cfg.walk_late = v != "0";
         else if (k == "vehicles") g_cfg.vehicles = v != "0";
         else if (k == "shots") g_cfg.shots = v != "0";
         else if (k == "visible_shots") g_cfg.visible_shots = v != "0";
@@ -883,14 +889,27 @@ bool steer(Entity e, Puppet& pu, mp::Vec3 at, mp::Vec3 v, float gain, float most
 // some centimetres at the right gait, where steering it by the walk alone leaves it up to 4 m off
 // (the animation is what moves a ped here, and knows three speeds; a velocity does nothing). The
 // task is given again when the gait or the direction changes, or after 0.7 s.
-void drive_on_foot(Puppet& pu, const mp::Replica& r, mp::Vec3 at, float heading, uint64_t now, bool fresh) {
-    const mp::Vec3 v = fresh ? r.sample.vel : mp::Vec3{};
+struct EvenSums { double sum = 0; uint32_t n = 0; } g_even; // how far the speed walkers are seen to move at is from what it should be, frame by frame
+void drive_on_foot(Puppet& pu, const mp::Replica& r, mp::Vec3 at, mp::Vec3 v, float heading, uint64_t now) {
     const float speed = std::sqrt(v.x * v.x + v.y * v.y);
+    // Where the game has it now is what the last picture showed. It stands a ped on its own ground,
+    // up to 0.2 m from the height its own game said: put back to that each time, it would hop.
+    const mp::Vec3 have = vec(native::GET_ENTITY_COORDS(pu.body));
+    const bool on_ground = !(r.detail.ped2 & (mp::kPedJump | mp::kPedClimb | mp::kPedFall | mp::kPedSwim | mp::kPedChute));
+    const float dt = static_cast<float>(now - std::min(now, pu.placed_us)) * 1e-6f;
+    if (pu.placed_us && dt > 0.001f && dt < 0.25f && (have - pu.was_at).length2() < 1.0f) {
+        if (on_ground) pu.lift = std::clamp(pu.lift + (have.z - pu.was_at.z - pu.lift) * 0.15f, -0.35f, 0.35f);
+        const float dx = have.x - pu.was_have.x, dy = have.y - pu.was_have.y;
+        if (pu.pace > 0 && speed > 0.5f) { g_even.sum += std::fabs(std::sqrt(dx * dx + dy * dy) / dt - speed); g_even.n++; }
+    } else pu.lift = 0;
+    pu.was_at = at; pu.was_have = have; pu.placed_us = now;
+    if (on_ground) at.z += pu.lift;
     const int pace = g_cfg.walk ? gait(speed, pu.pace, g_cfg.gait ? r.detail.move & mp::kMoveGait : 0) : 0;
     if (pace == 0) {
         if (pu.pace != 0) native::CLEAR_PED_TASKS(pu.body);
         // Standing where it should: left alone, so the game plays its idle and it does not twitch.
-        const bool there = g_cfg.smooth_peds && g_cfg.walk && (vec(native::GET_ENTITY_COORDS(pu.body)) - at).length2() < 0.04f;
+        const float dx = have.x - at.x, dy = have.y - at.y;
+        const bool there = g_cfg.smooth_peds && g_cfg.walk && dx * dx + dy * dy < 0.04f && std::fabs(have.z - at.z) < (on_ground ? 0.4f : 0.2f);
         if (!there) {
             native::SET_ENTITY_COORDS_NO_OFFSET(pu.body, v3(at));
             native::SET_ENTITY_VELOCITY(pu.body, g_cfg.walk ? Vector3{} : v3(v));
@@ -898,7 +917,7 @@ void drive_on_foot(Puppet& pu, const mp::Replica& r, mp::Vec3 at, float heading,
         if (!there || std::fabs(mp::wrap_angle(native::GET_ENTITY_HEADING(pu.body) - heading)) > 0.05f) native::SET_ENTITY_HEADING(pu.body, heading);
     } else {
         const float along = heading_along(v.x, v.y);
-        if (pace != pu.pace || now - pu.task_us > 700'000 || std::fabs(mp::wrap_angle(along - pu.task_heading)) > 0.25f) {
+        if (pace != pu.pace || now - pu.task_us > 2'500'000 || std::fabs(mp::wrap_angle(along - pu.task_heading)) > 0.3f) {
             native::GoStraight g{};
             g.x = at.x + v.x / speed * 25.0f; g.y = at.y + v.y / speed * 25.0f; g.z = at.z;
             g.blend = static_cast<float>(pace); g.timeout_ms = 20000; g.heading = along;
@@ -1559,6 +1578,7 @@ void new_session(uint64_t now) {
     cc.password = g_cfg.password;
     cc.identity = g_cfg.identity;
     cc.server_key = g_cfg.server_key;
+    cc.walk_late = g_cfg.walk_late;
     uint64_t nonce = 0;
     mp::random_bytes(&nonce, sizeof nonce);
     g_core = std::make_unique<mp::ClientCore>(cc, nonce, [](const uint8_t* d, size_t n) {
@@ -1958,6 +1978,7 @@ void probe_natives() {
     g_can.wreck_show = native_exists(native::kSetEngineHealth) && native_exists(native::kUndriveable);
     g_can.steer = native_exists(native::kSteerBias);
     g_can.boarding = native_exists(native::kCarEntering) && native_exists(native::kSeatEntering);
+    g_can.velocity = native_exists(native::kGetVelocity);
     g_can.engine = native_exists(native::kEngineHealth) && native_exists(native::kSetEngineHealth);
     g_can.visible = native_exists(native::kVisible) && native_exists(native::kSetVisible); g_can.ray = native_exists(native::kRay) && native_exists(native::kRayResult);
     g_can.enter = native_exists(native::kEnterVehicle); g_can.leave = native_exists(native::kLeaveVehicle);
@@ -2390,6 +2411,11 @@ void frame() {
         mp::Vec3 v = (pos - g_prev_pos) * (1.0f / dt);
         if (v.length() > 150.0f) { v = {}; g_vel = {}; g_jumped = true; g_car_turn = 0; } // a teleport or a load, not motion
         g_vel = g_vel + (v - g_vel) * 0.5f;                               // one frame's difference is noisy
+        // In a vehicle the game's own number is the exact one: taken as long as it is of that size and way.
+        if (g_can.velocity && my_car.valid()) {
+            const mp::Vec3 said = vec(native::GET_ENTITY_VELOCITY(my_car));
+            if (std::isfinite(said.length2()) && (said - g_vel).length() < 2.0f + g_vel.length() * 0.4f) g_vel = said;
+        }
         const float w = mp::wrap_angle(heading - g_prev_heading) / dt;
         if (dt > 0.001f && std::isfinite(w) && std::fabs(w) < 10.0f) g_car_turn += (w - g_car_turn) * 0.3f;
     } else {
@@ -2807,7 +2833,7 @@ void frame() {
             pu.pace = 0;
         } else {
             pu.ragdoll_us = 0;
-            drive_on_foot(pu, r, at, h, now, fresh);
+            drive_on_foot(pu, r, at, fresh ? g_core->render_vel(r, now) : mp::Vec3{}, h, now);
             const uint8_t began = g_cfg.ped_states && g_cfg.ped_tasks && !ent ? static_cast<uint8_t>(r.detail.ped2 & ~pu.ped2) : 0;
             if ((began & mp::kPedJump) && g_can.task_jump) { native::TASK_JUMP(pu.body); pu.task_us = now; }
             else if ((began & mp::kPedClimb) && g_can.task_climb) { native::TASK_CLIMB(pu.body); pu.task_us = now; }
@@ -2862,6 +2888,8 @@ void frame() {
         g_frame_max_ms = 0;
         if (g_off.n || g_off.missing) log("status: what is shown is %.2f m from where it should be on average, %.2f m at worst (id %u); %u looks found something not made yet", g_off.n ? g_off.sum / g_off.n : 0.0, static_cast<double>(g_off.worst), g_off.worst_id, g_off.missing);
         g_off = {};
+        if (g_even.n) log("status: from frame to frame who walks here moves %.2f m/s faster or slower than it should, on average (%u looks)", g_even.sum / g_even.n, g_even.n);
+        g_even = {};
         if (g_trace_file) fflush(g_trace_file);
         log("status: rtt %.1f ms, %d players and %d street or mission things shown, %s (sharing %d street, %d mission), health on the server %d%s, me at %.1f %.1f %.1f heading %.2f rad%s", g_core->rtt_ms(), players, street,
             authority ? "street authority" : "street from another game", g_shared, g_shared_mission, g_core->health(), g_core->host() ? ", host" : "", pos.x, pos.y, pos.z, heading,

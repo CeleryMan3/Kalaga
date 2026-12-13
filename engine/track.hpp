@@ -1,6 +1,5 @@
 // The path of one thing as its samples tell it, kept for a while, and where it was at a moment
-// between two of them. The replay of a player (replay.hpp) and the buffered way of drawing
-// replicas (ClientConfig::buffer_ms) both read it. No clock, no I/O.
+// between two of them. The replay of a player (replay.hpp) reads it. No clock, no I/O.
 #pragma once
 #include "predictor.hpp"
 

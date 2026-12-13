@@ -140,6 +140,8 @@ inline void SET_ENTITY_COORDS_NO_OFFSET(Entity e, Vector3 p, bool keep_tasks = f
     invoke<void>(0x53E25C7ADC65CCAEull, e, p, keep_tasks ? 1 : 0, keep_tasks ? 1 : 0, 0, -1.0f);
 }
 inline void SET_ENTITY_HEADING(Entity e, float h) { invoke<void>(0xBA3B9AE430D463F9ull, e, h); }
+constexpr uint64_t kGetVelocity = 0x27306B56B7FA2D4Eull;
+inline Vector3 GET_ENTITY_VELOCITY(Entity e) { return invoke<Vector3>(kGetVelocity, e); }
 inline void SET_ENTITY_VELOCITY(Entity e, Vector3 v) { invoke<void>(0x91692E90E3664484ull, e, v); }
 inline void SET_ENTITY_INVINCIBLE(Entity e, int on) { invoke<void>(0x3BD903475A3C78C9ull, e, on); }
 inline void SET_ENTITY_AS_MISSION_ENTITY(Entity e) { invoke<void>(0xF7D1A79123E63D77ull, e, 1, 1); }

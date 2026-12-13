@@ -13,6 +13,7 @@ namespace mp {
 struct ReplayConfig {
     float delay_s = 3.0f;
     Vec3 offset{2, 0, 0};       // beside the path, not on it: two bodies in one place push each other about
+    float car_beside = 0;       // at the wheel: this far to the right of the path instead (0: by `offset` too)
     bool take_cars = false;     // on foot beside a car someone left: get in, drive it a few metres and back, and leave it
     float drive_s = 2.0f;       // how long each way
 };
@@ -90,6 +91,7 @@ public:
             flags = kFlagVehicle;
             want = Mode::Borrowing;
         } else if (want == Mode::Driving) {
+            if (cfg_.car_beside > 0) at = s.pos + Vec3{std::cos(heading), std::sin(heading), 0} * cfg_.car_beside;
             if (mode_ != Mode::Driving || orig_car_ != x->meta.car || car_model_ != x->meta.model2) board(local_now_us, core, x->meta, at);
             settle_claim(local_now_us, core);
             meta.model2 = car_model_; meta.car = claim_; meta.look = x->meta.look;

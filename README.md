@@ -426,7 +426,8 @@ The plugin ran in the game with a replay bot as the other player. No native faul
 - **Bullets stopped 5 m away.** The line-of-sight native the plugin measured a bullet's reach with says "blocked" at 5 m in the open, and at bushes. A ray through the world does it now (one call, about 20 microseconds).
 - **The names over the picture** were shown through a window the size of the screen, sent anew each frame. Now only the part with something on it is; the status line says what it costs, and how many frames a second the game runs.
 - **An empty street.** A client without a game (a bot) could be put in charge of a street. Games come first now.
-- **`probe=1`** in `vicemp.ini` measures these in the game: how a ped walks for what it is told, how closely it keeps to a moving place, what rays hit. Half a minute, once, into `vicemp.log`.
+- **`probe=1`** in `vicemp.ini` measures these in the game: how a ped walks for what it is told, how closely it keeps to a moving place, what rays hit. Then the same with a car: keeping it to a moving place, a ped getting in and out, and whether engine, lights, doors, tyres, windows and damage show as told. Two minutes, once, into `vicemp.log`.
+- **`tools/friend_pack.py`** makes the zip a friend needs to join from another PC: the DLL, an ini with your server's address and key, and instructions.
 
 **Walls.** The server still has no map, but the games have. Before a shot or a blast costs a player health, the server asks the games of up to three others within 120 m whether a wall of the map is in the way (`Look`, `Saw`); neither the shooter nor the victim is asked. If most of those who answer see a wall, it did not happen.
 

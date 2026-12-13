@@ -96,7 +96,7 @@ void probe_place(const ProbeStep& s, float t, mp::Vec3& at, mp::Vec3& v) {
 
 // The same for a car: how closely it keeps to a place that moves, a ped getting in and out of
 // it, and whether what it is told to look like is what the game then says it looks like.
-struct CarStep { const char* name; int how; float a, b, seconds; }; // how 0: kept to a moving place (its speed, its circle); 1: the ped gets in; 2: out; 3: put in as a passenger; 4: kCarLooks[a]
+struct CarStep { const char* name; int how; float a, b, seconds; }; // how 0: kept to a moving place (its speed, its circle); 1: the ped gets in; 2: out; 3: put in as a passenger; 4: kCarLooks[a]; 5: one value set on a whole car, then read for a while (a: 0 body, 1 engine, 2 door; b: to what, or which door)
 struct CarLook {
     const char* name;
     void (*ask)(mp::Replica&);
@@ -121,7 +121,11 @@ constexpr CarStep kCarSteps[] = {
     {"at 4 m/s", 0, 4, 0, 5}, {"at 10 m/s", 0, 10, 0, 5}, {"in a circle at 4 m/s", 0, 4, 6, 6},
     {"", 1, 0, 0, 7}, {"", 2, 0, 0, 5}, {"", 3, 0, 0, 2}, {"", 2, 0, 0, 5},
     {"", 4, 0, 0, 1.5f}, {"", 4, 1, 0, 1.5f}, {"", 4, 2, 0, 1.5f}, {"", 4, 3, 0, 2}, {"", 4, 4, 0, 2}, {"", 4, 5, 0, 1.5f}, {"", 4, 6, 0, 1.5f}, {"", 4, 7, 0, 1.5f}, {"", 4, 8, 0, 1.5f},
-    {"", 4, 9, 0, 1.5f}, {"", 4, 10, 0, 2}, {"", 4, 11, 0, 2},
+    {"", 4, 9, 0, 1.5f}, {"", 4, 10, 0, 2},
+    {"body", 5, 0, 0.9f, 3}, {"body", 5, 0, 0.6f, 3}, {"body", 5, 0, 0.3f, 3},
+    {"engine", 5, 1, 0.9f, 4}, {"engine", 5, 1, 0.7f, 4}, {"engine", 5, 1, 0.5f, 4}, {"engine", 5, 1, 0.3f, 4}, {"engine", 5, 1, 0.1f, 4},
+    {"door", 5, 2, 0, 3}, {"door", 5, 2, 1, 3}, {"door", 5, 2, 2, 3}, {"door", 5, 2, 3, 3}, {"door", 5, 2, 4, 3}, {"door", 5, 2, 5, 3},
+    {"", 4, 11, 0, 2},
 };
 void probe_car(Entity me, uint64_t now) {
     Probe& p = g_probe;
@@ -208,6 +212,32 @@ void probe_car(Entity me, uint64_t now) {
         if (t < s.seconds) return;
         read_vehicle(car, {}, d, look);
         log("probe: a car told: %s: %s (on %02x open %02x; body %u engine %u; broken %02x tyres %02x windows %02x)", l.name, l.is(d, look) ? "so it is" : "NOT SO", d.on, d.open, look.health, look.engine, look.broken, look.tyres, look.windows);
+    } else if (s.how == 5) {
+        static char line[400];
+        static int at, next;
+        static constexpr float kWhen[] = {0.0f, 0.1f, 0.3f, 0.8f, 1.5f, 2.5f, 3.9f};
+        const int door = static_cast<int>(s.b);
+        const auto read = [&] {
+            if (s.a == 2) at += snprintf(line + at, sizeof line - at, " %.1fs %.2f%s", t, native::DOOR_OPEN_RATIO(car, door), native::DOOR_BROKEN(car, door) ? " (off)" : "");
+            else at += snprintf(line + at, sizeof line - at, " %.1fs body %.2f engine %.2f%s", t, native::BODY_HEALTH(car), native::VEHICLE_ENGINE_HEALTH(car), native::IS_ENTITY_ON_FIRE(car) ? " on fire" : "");
+            at = std::min(at, static_cast<int>(sizeof line) - 1);
+        };
+        if (!p.begun) {
+            p.begun = true; at = 0; next = 1; line[0] = 0;
+            if (s.a == 2 && !native::HAS_DOOR(car, door)) { log("probe: door %d: this car has none", door); ++p.step; p.since_us = 0; return; }
+            if (s.a != 2) native::REPAIR_VEHICLE(car);
+            read();
+            if (s.a == 0) native::SET_BODY_HEALTH(car, s.b);
+            else if (s.a == 1) native::SET_VEHICLE_ENGINE_HEALTH(car, s.b);
+            else native::OPEN_DOOR(car, door);
+            at += snprintf(line + at, sizeof line - at, " | set:");
+            read();
+            return;
+        }
+        if (next < static_cast<int>(std::size(kWhen)) && t >= kWhen[next]) { while (next < static_cast<int>(std::size(kWhen)) && t >= kWhen[next]) ++next; read(); }
+        if (t < s.seconds) return;
+        log("probe: %s %.1f:%s", s.name, s.b, line);
+        if (s.a == 2) native::SHUT_DOOR(car, door); else native::REPAIR_VEHICLE(car);
     } else {
         const bool in = native::IS_PED_IN_ANY_VEHICLE(p.pu.body) && native::GET_VEHICLE_PED_IS_USING(p.pu.body) == car;
         if (!p.begun) {
@@ -300,7 +330,7 @@ void probe_frame(Entity me, mp::Vec3 here, uint64_t now) {
         mp::Replica r;
         r.sample.vel = v;
         at.z = have.z; // (the ground is the game's)
-        drive_on_foot(p.pu, r, at, heading_along(v.x, v.y), now, true);
+        drive_on_foot(p.pu, r, at, v, heading_along(v.x, v.y), now);
     }
     if (counts) {
         ++p.n;

@@ -3584,12 +3584,12 @@ struct Party {
         parse_addr("127.0.0.1", server->port(), sa);
         for (int i = 0; i < n; ++i) { add("p" + std::to_string(i), {static_cast<float>(i) * 3, 0, 0}); run(120); }
     }
-    Player& add(const std::string& name, Vec3 pos) {
+    Player& add(const std::string& name, Vec3 pos, const ClientConfig* as = nullptr) {
         p.push_back(std::make_unique<Player>());
         Player& x = *p.back();
         CHECK(x.sock.open("127.0.0.1", 0));
         x.pos = pos;
-        ClientConfig cc;
+        ClientConfig cc = as ? *as : ClientConfig{};
         cc.name = name;
         x.core = std::make_unique<ClientCore>(cc, now_us() ^ (p.size() << 40), [&x, a = sa](const uint8_t* d, size_t k) { x.sock.send(d, k, a); });
         x.core->set_shot_hook([&x](const Shot& s, uint64_t) { x.shots.push_back(s); });
@@ -4542,6 +4542,99 @@ static void test_walls() {
     CHECK(parse_header(far, t) && !decode(mb, far));
 }
 
+// Someone on foot whose game runs at 20 uneven frames a second, and whose speed is worked out
+// from them: drawn ahead of its newest sample the picture shakes; drawn a moment late
+// (walk_late) it moves evenly, on its way, and stops where it stopped.
+static void test_walk_late() {
+    Party t(1, [](ServerConfig& sc) { sc.walls = false; });
+    ClientConfig cc;
+    cc.name = "late"; cc.walk_late = true;
+    t.add("late", {3, 0, 0}, &cc);
+    t.add("ahead", {6, 0, 0});
+    t.run(800);
+    CHECK(t.seen(1, 0) && t.seen(2, 0));
+    std::mt19937 rng(7);
+    auto way = [](float s) { return Vec3{1.6f * s, 2.0f * std::sin(s * 0.4f), 0.15f * std::sin(s)}; }; // where it is after `s` seconds
+    t[0].said = false;
+    const uint64_t t0 = now_us();
+    uint64_t next = t0, was_us = t0;
+    Vec3 was = way(0), vel;
+    struct Seen { uint64_t t; Vec3 at; };
+    std::vector<Seen> shown_at[2];
+    uint64_t look_us = t0;
+    double late_sum = 0, off_worst = 0; int late_n = 0;
+    while (now_us() - t0 < 6'000'000) {
+        const uint64_t now = now_us();
+        if (now >= next) { // one frame of its game: the place is that of the frame's start, the time when the plugin gets to it
+            const float s = static_cast<float>(now - t0) * 1e-6f;
+            const Vec3 at = way(s);
+            const uint64_t took = std::max<uint64_t>(now - was_us, 5000);
+            vel = vel + ((at - was) * (1e6f / static_cast<float>(took)) * (0.6f + 0.8f * static_cast<float>(rng() % 100) * 0.01f) - vel) * 0.5f;
+            was = at; was_us = now;
+            t.c(0).send_state(now, at, vel, 0, 0, {}, {});
+            next = now + 30'000 + rng() % 40'000;
+        }
+        t.run(1);
+        if (now >= look_us) {
+            look_us += 16'667;
+            for (int k = 0; k < 2; ++k) if (const Replica* r = t.seen(k + 1, 0)) {
+                const Vec3 p = t.c(k + 1).render_pos(*r, now);
+                if (now - t0 > 1'500'000) shown_at[k].push_back({now, p});
+                if (!k && now - t0 > 1'500'000) {
+                    const float late = t.c(1).late_by(*r, now);
+                    late_sum += late; late_n++;
+                    off_worst = std::max(off_worst, static_cast<double>((p - way(static_cast<float>(now - t0) * 1e-6f - late)).length()));
+                }
+            }
+        }
+    }
+    // How unevenly it moves: the speed from one picture to the next against the mean over eleven.
+    auto uneven = [](const std::vector<Seen>& v) {
+        double sum = 0; int n = 0;
+        for (size_t i = 6; i + 6 < v.size(); ++i) {
+            auto speed = [&](size_t a, size_t b) { return static_cast<double>((v[b].at - v[a].at).length()) / (static_cast<double>(v[b].t - v[a].t) * 1e-6); };
+            const double d = speed(i - 1, i) - speed(i - 6, i + 5);
+            sum += d * d; ++n;
+        }
+        return n ? std::sqrt(sum / n) : 99.0;
+    };
+    const double late = uneven(shown_at[0]), ahead = uneven(shown_at[1]);
+    std::printf("note: a walker at 1.6 m/s is drawn with its speed off by %.2f m/s (drawn ahead: %.2f), %.0f ms late, %.2f m off its way at worst\n", late, ahead, late_n ? late_sum / late_n * 1000 : 0, off_worst);
+    CHECK(shown_at[0].size() > 100 && late < 0.35 && late < ahead * 0.5);
+    CHECK(late_n && late_sum / late_n < 0.25 && off_worst < 0.25);
+    // It stops: drawn there soon after, and it stays.
+    const Vec3 end = was;
+    for (int i = 0; i < 12; ++i) { t.c(0).send_state(now_us(), end, {}, 0, 0, {}, {}); t.run(50); }
+    const Replica* r = t.seen(1, 0);
+    CHECK(r && near_to(t.c(1).render_pos(*r, now_us()), end, 0.05f) && t.c(1).render_vel(*r, now_us()).length() < 0.1f);
+    // A jump is not walked: it is there at once.
+    t.c(0).send_state(now_us(), end + Vec3{100, 0, 0}, {}, 0, kFlagTeleport, {}, {});
+    t.run(100);
+    r = t.seen(1, 0);
+    CHECK(r && near_to(t.c(1).render_pos(*r, now_us()), end + Vec3{100, 0, 0}, 0.05f));
+    // A shot at what is drawn hits, though it is drawn late: it runs past at 6 m/s, and the
+    // shooter stands 20 m to the side.
+    const Vec3 from = end + Vec3{100, 0, 0};
+    t[1].pos = from + Vec3{6, -20, 0};
+    t[1].flags = kFlagTeleport; t.run(60); t[1].flags = 0; t.run(1200);
+    const uint64_t run0 = now_us();
+    bool fired = false;
+    for (uint64_t now = run0; now - run0 < 1'800'000; now = now_us()) {
+        const float s = static_cast<float>(now - run0) * 1e-6f;
+        t.c(0).send_state(now, from + Vec3{6 * s, 0, 0}, {6, 0, 0}, 0, 0, {}, {});
+        t.run(15);
+        r = t.seen(1, 0);
+        if (!fired && s > 1.2f && r) {
+            const uint64_t at = now_us();
+            const Vec3 o = t[1].pos, d = t.c(1).render_pos(*r, at) - o;
+            t.c(1).send_fire(at, o, d * (1.0f / d.length()), 0, 0);
+            CHECK(t.c(1).late_by(*r, at) * 6.0f > 0.4f); // judged by now it would miss
+            fired = true;
+        }
+    }
+    CHECK(t.finish().hits == 1);
+}
+
 // A client without a game has no street to show: a game near it has it, whoever came first.
 static void test_street_needs_a_game() {
     Party g(2);
@@ -4700,6 +4793,7 @@ int main() {
     test_boarding();
     test_walls();
     test_street_needs_a_game();
+    test_walk_late();
     test_gait();
     test_engine_health();
     if (!temp_dir().empty()) std::filesystem::remove_all(temp_dir());

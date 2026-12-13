@@ -336,7 +336,24 @@ void ClientCore::send_entities(uint64_t now, const OwnedEntity* list, int count)
 void ClientCore::send_fire(uint64_t now, Vec3 origin, Vec3 dir, float reach_m, uint32_t weapon) {
     if (state_ != St::Active) return;
     FireMsg m;
-    m.token = tok(); m.view_time = server_time(now); m.origin = origin; m.dir = dir; m.weapon = weapon;
+    m.token = tok(); m.view_time = server_time(now);
+    // Someone on foot is drawn where it was a moment ago (walk_late): the shot is judged by that
+    // moment, if it is the one aimed at, i.e. the player nearest the line of fire.
+    if (cfg_.walk_late) {
+        const float len = dir.length();
+        float best = 1.5f * 1.5f, late = 0;
+        for (uint16_t id : live_) {
+            const Replica& r = replicas_[id];
+            if (is_entity(id) || len < 1e-3f) continue;
+            const Vec3 to = render_pos(r, now) - origin, d = dir * (1.0f / len);
+            const float along = to.x * d.x + to.y * d.y + to.z * d.z;
+            if (along < 0) continue;
+            const float off2 = (to - d * along).length2();
+            if (off2 < best) { best = off2; late = late_by(r, now); }
+        }
+        m.view_time -= static_cast<uint64_t>(late * 1e6f);
+    }
+    m.origin = origin; m.dir = dir; m.weapon = weapon;
     if (reach_m > 0 && std::isfinite(reach_m)) m.reach_dm = static_cast<uint16_t>(std::clamp(std::lround(reach_m * 10.0f), 1l, 4000l));
     uint8_t b[64];
     if (fire_again_us_ && fire_again_.token == tok()) send_sealed(b, encode(fire_again_, id_, b, sizeof b), kClientPrefix); // the shot before this one, its second time
@@ -359,14 +376,63 @@ void ClientCore::send_projectile(uint8_t pid, ShotKind kind, uint8_t aux, uint32
     send_sealed(b, encode(m, id_, b, sizeof b), kClientPrefix);
 }
 
+// Samples come at uneven moments and their times are a frame's, not the movement's own:
+// the place drawn is the mean of five along this much of the path, which evens that out.
+constexpr float kWalkSpread = 0.04f;
+
+// Where it was at `t_us`. Past its newest sample: carried forward from that, which is what the
+// server takes us to do when it sends nothing.
+WalkPath::Step ClientCore::walked(const Replica& r, uint64_t t_us) const {
+    const WalkPath& w = r.path;
+    if (t_us >= w.back(0).t_us) return {t_us, predict(r.sample, t_us, Model::Velocity, horizon_of(r)), r.sample.heading};
+    for (int i = 1; i < w.n; ++i) {
+        const WalkPath::Step &a = w.back(i), &b = w.back(i - 1);
+        if (a.t_us > t_us) continue;
+        const float u = static_cast<float>(t_us - a.t_us) / static_cast<float>(b.t_us - a.t_us);
+        return {t_us, a.pos + (b.pos - a.pos) * u, wrap_angle(a.heading + wrap_angle(b.heading - a.heading) * u)};
+    }
+    return w.back(w.n - 1);
+}
+
+float ClientCore::late_by(const Replica& r, uint64_t now) const {
+    if (!walks_late(r)) return 0;
+    const WalkPath& w = r.path;
+    const float step = static_cast<float>(since(now, w.late_us)) * 1e-6f * 0.1f; // a tenth faster or slower than it walked: not seen
+    return w.late_was_s + std::clamp(w.want_s - w.late_was_s, -step, step) + kWalkSpread;
+}
+
+Vec3 ClientCore::plain_pos(const Replica& r, uint64_t now) const {
+    const uint64_t t = server_time(now);
+    if (!walks_late(r)) return predict(r.sample, t, cfg_.model, horizon_of(r));
+    const uint64_t mid = t - static_cast<uint64_t>(late_by(r, now) * 1e6f), half = static_cast<uint64_t>(kWalkSpread * 0.5e6f);
+    // (Around the first of them: positions are in the thousands, a sum of five would lose millimetres.)
+    const Vec3 at = walked(r, mid).pos;
+    Vec3 sum;
+    for (uint64_t k : {mid - 2 * half, mid - half, mid + half, mid + 2 * half}) sum = sum + (walked(r, k).pos - at);
+    return at + sum * 0.2f;
+}
+
+float ClientCore::plain_heading(const Replica& r, uint64_t now) const {
+    const uint64_t t = server_time(now);
+    if (!walks_late(r)) return predict_heading(r.sample, t, cfg_.model, horizon_of(r));
+    return walked(r, t - static_cast<uint64_t>(late_by(r, now) * 1e6f)).heading;
+}
+
+Vec3 ClientCore::render_vel(const Replica& r, uint64_t now) const {
+    if (!walks_late(r)) return r.sample.vel;
+    const uint64_t mid = server_time(now) - static_cast<uint64_t>(late_by(r, now) * 1e6f);
+    constexpr uint64_t half = 100'000;
+    return (walked(r, mid + half).pos - walked(r, mid - half).pos) * (1.0f / (2 * half * 1e-6f));
+}
+
 Vec3 ClientCore::render_pos(const Replica& r, uint64_t now) const {
-    Vec3 p = predict(r.sample, server_time(now), cfg_.model, horizon_of(r));
+    Vec3 p = plain_pos(r, now);
     float age = static_cast<float>(since(now, r.offset_local_us)) * 1e-6f;
     return p + r.offset * std::exp(-cfg_.smoothing_rate * age);
 }
 
 float ClientCore::render_heading(const Replica& r, uint64_t now) const {
-    float h = predict_heading(r.sample, server_time(now), cfg_.model, horizon_of(r));
+    float h = plain_heading(r, now);
     float age = static_cast<float>(since(now, r.offset_local_us)) * 1e-6f;
     return wrap_angle(h + r.heading_offset * std::exp(-cfg_.smoothing_rate * age));
 }
@@ -636,6 +702,22 @@ void ClientCore::apply_reliable(const ReliableMsg& m, uint64_t ctr) {
     if (m.kind == RelKind::PlayerJoined) { rep.name = valid_name(m.name) ? m.name : std::string("player"); rep.joined = true; rep.gen = m.other & 7; rep.intro_ctr = ctr; }
 }
 
+// The newest sample joins the path of someone on foot, and says how late samples come.
+void ClientCore::walk_on(Replica& r, bool jump, uint64_t now) {
+    if (!cfg_.walk_late) return;
+    WalkPath& w = r.path;
+    if (jump || (r.sample.flags & kFlagVehicle)) w.clear();
+    if (r.sample.flags & kFlagVehicle) return;
+    if (w.n && r.sample.t_us > w.back(0).t_us && r.sample.t_us - w.back(0).t_us < 300'000) { // (it stood still before: no word on how often samples come)
+        const float is = late_by(r, now) - kWalkSpread;
+        const uint64_t t = server_time(now);
+        const float need = std::clamp(static_cast<float>(t - std::min(t, w.back(0).t_us)) * 1e-6f + 0.01f, 0.03f, 0.25f); // how old the one before was by now
+        w.late_was_s = is; w.late_us = now;
+        w.want_s += (need - w.want_s) * (need > w.want_s ? 0.3f : 0.02f); // up soon, down slowly
+    }
+    w.push({r.sample.t_us, r.sample.pos, r.sample.heading});
+}
+
 void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
     SnapshotHeader h;
     if (!decode(h, r)) return;
@@ -782,10 +864,11 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
                 const float want = std::clamp(1.5f - q, 0.2f, 1.0f);
                 rep.horizon_f = want < rep.horizon_f ? want : std::min(want, rep.horizon_f + 0.5f * gap_s); // down at once, back up over two seconds
             }
-            Vec3 after = predict(rep.sample, server_time(now), cfg_.model, horizon_of(rep));
+            walk_on(rep, jump, now);
+            Vec3 after = plain_pos(rep, now);
             rep.offset = before - after;
             rep.corrected_m = jump ? 0.0f : rep.offset.length();
-            rep.heading_offset = wrap_angle(heading_before - predict_heading(rep.sample, server_time(now), cfg_.model, horizon_of(rep)));
+            rep.heading_offset = wrap_angle(heading_before - plain_heading(rep, now));
             if (rep.offset.length2() > 25.0f || (s.flags & kFlagTeleport)) { rep.offset = {}; rep.heading_offset = 0; } // a jump: do not glide
         } else {
             rep.valid = true;
@@ -793,6 +876,7 @@ void ClientCore::on_snapshot(Reader& r, uint64_t now, uint64_t ctr) {
             rep.sample = s;
             rep.offset = {};
             rep.heading_offset = 0;
+            walk_on(rep, true, now);
         }
         rep.offset_local_us = now;
         rep.updated_local_us = now;

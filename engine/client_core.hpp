@@ -24,6 +24,10 @@ struct ClientConfig {
     std::string password;         // the server's password, if it has one
     std::string server_key;       // the server's public key in hex: when set, no other server is accepted
     std::string identity;         // this player's own secret key, 64 hex digits (empty: none): a server keeps a name's saved place for the key that first used it
+    // Who walks is drawn a moment late, on the way it really went, and not ahead of its newest
+    // sample: what a game says of a walker's speed shakes by half from frame to frame, and
+    // carrying that forward shakes the picture. Cars are always carried forward.
+    bool walk_late = false;
     bool adaptive_horizon = true; // shorten a replica's extrapolation while its motion proves hard to foresee (Replica::horizon_f)
 };
 
@@ -44,6 +48,20 @@ struct MarkView {
     Vec3 pos;
     float radius = 0;
     std::string label;
+};
+
+// The last places of someone on foot, and how late it is drawn (ClientConfig::walk_late): as
+// late as its samples come, so that there is nearly always a newer one to walk towards.
+struct WalkPath {
+    static constexpr int kMost = 24;
+    struct Step { uint64_t t_us = 0; Vec3 pos; float heading = 0; };
+    std::array<Step, kMost> step;
+    int n = 0, newest = -1;
+    float want_s = 0.1f, late_was_s = 0.1f; // how late it is to be drawn, and how late it was
+    uint64_t late_us = 0;                   // at this local time: in between it changes slowly
+    const Step& back(int i) const { return step[static_cast<size_t>((newest - i + kMost) % kMost)]; } // 0: the newest
+    void clear() { n = 0; newest = -1; }
+    void push(const Step& s) { newest = (newest + 1) % kMost; step[static_cast<size_t>(newest)] = s; n = std::min(n + 1, kMost); }
 };
 
 // A player (index = its slot) or something a player owns (index = the id the server gave it, from kEntityBase up).
@@ -67,6 +85,7 @@ struct Replica {
     // or the thing turns or speeds up hard (down to 50 ms), and grows back while it moves steadily.
     float err_m = 0;        // recent prediction error per second carried forward (moving average), m/s
     float horizon_f = 1.0f;
+    WalkPath path;
     float corrected_m = 0;  // how far the newest sample moved it from where it was drawn (teleports: 0)
 };
 
@@ -213,9 +232,12 @@ public:
 
     const Replicas& replicas() const { return replicas_; }             // by id
     const std::vector<uint16_t>& live() const { return live_; }        // the ids whose replica is valid: walk these
-    // Where to draw a replica now: prediction plus the decaying correction offset.
+    // Where to draw a replica now: prediction (or, on foot with walk_late, where it was a moment
+    // ago) plus the decaying correction offset.
     Vec3 render_pos(const Replica& r, uint64_t local_now_us) const;
     float render_heading(const Replica& r, uint64_t local_now_us) const;
+    Vec3 render_vel(const Replica& r, uint64_t local_now_us) const; // how fast what is drawn moves
+    float late_by(const Replica& r, uint64_t local_now_us) const;   // how long ago, in seconds, it was where it is drawn (0: carried forward to now)
     void set_record_hook(RecordFn fn) { on_record_ = std::move(fn); }
     void set_hit_hook(HitFn fn) { on_hit_ = std::move(fn); }
     void set_damage_hook(DamageFn fn) { on_damage_ = std::move(fn); }
@@ -252,6 +274,11 @@ public:
     float horizon_of(const Replica& r) const { return std::max(kMinHorizon, horizon() * r.horizon_f); }
     static constexpr float kMinHorizon = 0.05f;
 private:
+    bool walks_late(const Replica& r) const { return cfg_.walk_late && r.path.n > 0 && !(r.sample.flags & kFlagVehicle); }
+    Vec3 plain_pos(const Replica& r, uint64_t now) const;      // without the correction offset
+    float plain_heading(const Replica& r, uint64_t now) const;
+    WalkPath::Step walked(const Replica& r, uint64_t t_us) const;
+    void walk_on(Replica& r, bool jump, uint64_t now);
     void clear_replica(uint16_t id, bool forget = false);
     void hide_replica(uint16_t id);
 
